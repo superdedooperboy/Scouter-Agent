@@ -10,6 +10,21 @@ Hardening of the 1.17.1 fleet-trust controls after an independent auditor found 
 not enforced end to end. Reviewed over multiple rounds; no remaining release blockers. Both agents.
 Pairs with Mesh 0.7.72.
 
+### Detection
+
+- **TeamCity build-agent takeover (CVE-2026-136858), both agents.** Actively exploited, per watchTowr.
+  - The application-log scanner now raises a **high** alert on JetBrains' published indicator in
+    `teamcity-server.log`: a registration for an existing agent with a different authorization token.
+    The full log line isn't published, so the alert asks the analyst to check the token. An empty
+    token is expected; a non-empty one may be a takeover attempt.
+  - The scanner looks in more TeamCity install locations; add others with `--ia-log-file`.
+  - A new critical **advisory hunt** (`teamcity-agent-takeover-2026-12`) has three SQL + VQL hunts:
+    TeamCity servers and build agents on the host; logged impersonation attempts, from saved alerts
+    and live from current and rotated logs; and the `CVE-2026-136858-patch` plugin in the default data
+    directory. The plugin fixes the CVE without changing the reported version.
+  - No version check yet: where TeamCity records its version hasn't been confirmed on a live install.
+  - Mesh 0.7.72 carries the fleet-wide twin.
+
 ### Security
 
 - **Signed updates verify against the installed signer.** The `release-signers` anchor is captured

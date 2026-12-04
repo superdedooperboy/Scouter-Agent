@@ -4334,7 +4334,7 @@ function sensorCards(m){
   const il=m.ialog||{};
   if(il.enabled){
     push('Host inventory','Exploit-log scan', il.flagged?'warn':'ok', `${il.flagged||0} flagged`,
-         `Tail-scanning application logs for initial-access exploit traces · ${il.signatures||0} signature(s) (VulnCheck IAC) · ${il.scanned||0} log(s) last pass`);
+         `Tail-scanning application logs for initial-access exploit traces · ${il.signatures||0} signature(s) (VulnCheck IAC + vendor advisories) · ${il.scanned||0} log(s) last pass`);
   } else push('Host inventory','Exploit-log scan','off','—','Disabled with --no-ia-log-scan.');
   const ra=m.raccess||{};
   if(ra.enabled){ const svc=(ra.services_on||[]).length;

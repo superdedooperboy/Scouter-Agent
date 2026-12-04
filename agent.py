@@ -5217,6 +5217,86 @@ class InitialAccessFeed:
 # don't need — the dismissal persists per host, and dismissed advisories can be restored.
 ADVISORY_HUNTS = [
     {
+        "id": "teamcity-agent-takeover-2026-12", "severity": "critical", "published": "2026-12-03",
+        "title": "TeamCity build-agent takeover (CVE-2026-136858): unauthenticated agent impersonation",
+        "summary": "CVE-2026-136858 (CVSS 9.1) is an authentication bypass in TeamCity On-Premises agent registration: "
+            "anyone who can reach the server over HTTP(S) can pose as an existing build agent, with no account. "
+            "They then receive that agent's builds, read the build secrets, and can tamper with build results and "
+            "artifacts. Every On-Premises version is affected; fixed in 2026.1.7, 2026.2.3 and 2026.3, and a "
+            "security patch plugin (CVE-2026-136858-patch) covers 2021.2 and later without changing the reported "
+            "version. JetBrains has fixed TeamCity Cloud. watchTowr reports exploitation attempts in the wild a "
+            "day after disclosure; agent ids typically start at 1, so guessing one is no barrier. Until patched, "
+            "allow /app/agents and its subpaths only from known build-agent addresses at the reverse proxy. "
+            "JetBrains' only published indicator is a teamcity-server.log message about an existing agent with a "
+            "different authorization token: an empty token there is expected, a non-empty one may be a takeover "
+            "attempt. The real-time log scanner already raises that message as an alert; logs in a non-default "
+            "location (e.g. a Docker volume) need --ia-log-file. The plugin check assumes the default data "
+            "directory (~/.BuildServer); confirm under Administration > Plugins. These hunts find TeamCity on "
+            "this host, the logged impersonation attempts and the patch plugin.",
+        "references": ["https://www.helpnetsecurity.com/2026/12/03/teamcity-vulnerability-cve-2026-136858-fixed/",
+                       "https://blog.ostorlab.co/teamcity-build-agent-auth-bypass-cve-2026-136858.html",
+                       "https://attack.mitre.org/techniques/T1190/"],
+        "hunts": [
+            {"name": "TeamCity server or build agent on this host",
+             "why": "Where the exposure is: a TeamCity server (Tomcat/Java, port 8111 by default) is the target; a build "
+                    "agent is what an attacker impersonates. Patch or proxy-restrict every server this finds.",
+             "sql": "SELECT 'running' AS seen,\n"
+                    "       CASE WHEN lower(cmdline) LIKE '%buildserver.agent%' THEN 'build agent' ELSE 'server' END AS role,\n"
+                    "       name, exe, cmdline, user, datetime(last_seen,'unixepoch','localtime') AS t\n"
+                    "FROM processes\n"
+                    "WHERE lower(cmdline) LIKE '%teamcity%' OR lower(exe) LIKE '%teamcity%'\n"
+                    "UNION ALL\n"
+                    "SELECT 'listening :' || lport AS seen, 'server (default port)' AS role, proc_name AS name, exe,\n"
+                    "       '' AS cmdline, '' AS user, datetime(last_seen,'unixepoch','localtime') AS t\n"
+                    "FROM connections\n"
+                    "WHERE state = 'LISTEN' AND lport = '8111'\n"
+                    "ORDER BY t DESC",
+             "vql": "-- TeamCity processes running now (the server is Tomcat/Java; build agents run AgentMain)\n"
+                    "SELECT Pid, Name, Username, Exe, CommandLine,\n"
+                    "       if(condition=CommandLine =~ '(?i)buildserver.agent', then='build agent', else='server') AS Role\n"
+                    "FROM pslist()\n"
+                    "WHERE CommandLine =~ '(?i)teamcity' OR Exe =~ '(?i)teamcity'\n"
+                    "LIMIT 200"},
+            {"name": "Build-agent impersonation attempts logged by the TeamCity server",
+             "why": "The exploitation trace: JetBrains' indicator, from history (alerts the log scanner raised) and live "
+                    "from the current and rotated server logs. Read the token on each line; a non-empty token is the "
+                    "suspect case. A failed attempt may leave no line at all.",
+             "sql": "SELECT datetime(last_seen,'unixepoch','localtime') AS t, label, severity, triage_status,\n"
+                    "       substr(node_id, length('ia-log:CVE-2026-136858:') + 1) AS log_file, times_seen\n"
+                    "FROM alerts\n"
+                    "WHERE node_id LIKE 'ia-log:CVE-2026-136858:%'\n"
+                    "ORDER BY t DESC",
+             "vql": "-- every line, in the current and rotated server logs, where the server saw an existing agent's id\n"
+                    "-- with a different token; read the token on each line (empty = expected, non-empty = suspect)\n"
+                    "SELECT * FROM foreach(\n"
+                    "  row={ SELECT OSPath FROM glob(globs=[\n"
+                    "        '/Applications/TeamCity*/logs/teamcity-server.log*',\n"
+                    "        '/Users/*/Library/Logs/TeamCity/teamcity-server.log*',\n"
+                    "        '/Users/*/TeamCity/logs/teamcity-server.log*',\n"
+                    "        '/opt/{teamcity,TeamCity}/logs/teamcity-server.log*']) },\n"
+                    "  query={ SELECT OSPath, Line FROM parse_lines(filename=OSPath)\n"
+                    "          WHERE Line =~ '(?i)of the existing agent, but different authorization token' })\n"
+                    "LIMIT 500"},
+            {"name": "Is the CVE-2026-136858 security patch plugin installed?",
+             "why": "Remediation evidence: the patch plugin fixes this CVE without changing the reported version, so a "
+                    "version check alone would call a patched server vulnerable. No result means the plugin is not in the "
+                    "default data directory; check Administration > Plugins before treating the server as unpatched.",
+             "sql": "SELECT datetime(ts,'unixepoch','localtime') AS t, event, path, actor\n"
+                    "FROM file_events\n"
+                    "WHERE path LIKE '%CVE-2026-136858-patch%'\n"
+                    "UNION ALL\n"
+                    "SELECT datetime(last_seen,'unixepoch','localtime') AS t, 'seen' AS event, path, '' AS actor\n"
+                    "FROM files\n"
+                    "WHERE path LIKE '%CVE-2026-136858-patch%'\n"
+                    "ORDER BY t DESC",
+             "vql": "-- the JetBrains security patch plugin in a TeamCity data directory's plugins folder\n"
+                    "SELECT OSPath, Size, Mtime FROM glob(globs=[\n"
+                    "        '/Users/*/.BuildServer/plugins/CVE-2026-136858-patch*',\n"
+                    "        '/var/root/.BuildServer/plugins/CVE-2026-136858-patch*'])\n"
+                    "LIMIT 50"},
+        ],
+    },
+    {
         "id": "lolai-agent-lineage-2026-11", "severity": "high", "published": "2026-11-11",
         "title": "Living off AI — an attacker steering a trusted AI coding agent",
         "summary": "An installed, trusted AI coding agent (Claude Code, Cursor, Aider, Codex, Gemini CLI, "
@@ -6937,6 +7017,20 @@ IA_LOG_SIGNATURES = (
              {"all": [b"jetbrains.buildServer.agentServer.polling.Error.fromXml",
                       b"org.apache.commons.collections.keyvalue.TiedMapEntry",
                       b"org.apache.commons.dbcp2.BasicDataSource"]}]},
+    # CVE-2026-136858 (TeamCity build-agent takeover). JetBrains' only published indicator: the server logs
+    # this message when a registration claims an existing agent's id with a different token. An EMPTY token
+    # in that message is expected; a non-empty one may be a takeover attempt. The full line format is not
+    # published, so the token cannot be checked here: a hit is a lead and the note tells the analyst what
+    # to look at.
+    {"cve": "CVE-2026-136858", "name": "TeamCity build-agent impersonation (agent-registration auth bypass)",
+     "product": "TeamCity", "severity": "high", "mitre": "T1190", "files": ("teamcity-server.log",),
+     "source": "JetBrains advisory",
+     "note": ("JetBrains says an EMPTY authorization token in this message is expected; a NON-EMPTY token may "
+              "mean someone posed as one of your build agents to receive its builds and secrets. Open the log "
+              "line and check the token. Confirm the server runs 2026.1.7, 2026.2.3, 2026.3 or later, or has "
+              "the CVE-2026-136858-patch plugin. If it was a takeover, rotate every secret that agent's builds "
+              "could read and check recent build artifacts."),
+     "any": [{"iall": [b"of the existing agent, but different authorization token"]}]},
     {"cve": "CVE-2026-82329", "name": "JFrog Artifactory JWT 'kid' auth-bypass", "product": "Artifactory",
      "severity": "high", "mitre": "T1190", "files": (),
      "any": [{"all": [b"M2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJi"]},
@@ -7002,7 +7096,8 @@ def scan_log_data_for_ia(data, filename=""):
             if rxs and not all(r.search(data) for r in rxs):
                 continue
             return {"cve": sig["cve"], "name": sig["name"], "product": sig.get("product", ""),
-                    "severity": sig["severity"], "mitre": sig["mitre"]}
+                    "severity": sig["severity"], "mitre": sig["mitre"],
+                    "source": sig.get("source", "VulnCheck IAC"), "note": sig.get("note", "")}
     return None
 
 
@@ -7021,6 +7116,7 @@ IA_LOG_SCAN_GLOBS = (
     "/usr/local/var/log/nginx/*access*", "/opt/homebrew/var/log/nginx/*access*",
     "/Applications/TeamCity*/logs/teamcity-server.log",
     os.path.expanduser("~/Library/Logs/TeamCity/teamcity-server.log"),
+    "/Users/*/TeamCity/logs/teamcity-server.log", "/opt/[Tt]eam[Cc]ity/logs/teamcity-server.log",
 )
 
 
@@ -7086,6 +7182,8 @@ class IALogScanner:
         finding = "%s — %s" % (ia["cve"], ia["name"])
         txt = ("Initial-access exploit trace in an application log: %s (%s). The %s log shows the "
                "forensic signature of this exploit." % (finding, path, ia.get("product") or "server"))
+        if ia.get("note"):
+            txt += " " + ia["note"]
         return {"id": "ia-log:%s:%s" % (ia["cve"], path), "type": "file",
                 "label": "exploit log trace: %s" % base,
                 "score": score, "severity": sev,
@@ -7093,7 +7191,7 @@ class IALogScanner:
                 "detail": {"category": "ia-log", "path": path, "size": st.st_size,
                            "mtime": int(st.st_mtime), "cve": ia["cve"], "artifact": ia["name"],
                            "product": ia.get("product", ""), "finding": finding,
-                           "source": "VulnCheck IAC", "hashes": {"status": "n/a"}}}
+                           "source": ia.get("source") or "VulnCheck IAC", "hashes": {"status": "n/a"}}}
 
     def _collect(self):
         now, scanned, found = int(time.time()), 0, {}

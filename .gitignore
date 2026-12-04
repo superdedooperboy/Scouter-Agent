@@ -101,3 +101,10 @@ provenance-baseline.json
 # OSV ecosystem database downloaded at runtime for offline vuln matching
 osv-pypi.zip
 update-check.json
+# Self-update runtime state (staged-update record, its atomic-write temp files, the cross-process
+# update lock, response ledger + command ledger temp files) — never committed
+update-stage.json
+.stage-*
+.scouter-update.lock
+.respond-*
+.cmdledger-*

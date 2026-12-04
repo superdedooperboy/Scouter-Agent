@@ -44,9 +44,11 @@ Relevant to how urgently you should treat a report: a fix does not depend on eve
 noticing a release.
 
 - Agents enrolled in a mesh can be updated **from the console** — the mesh pushes an
-  `update` command, and the agent performs a fast-forward pull in its own checkout and
-  re-executes in place. An operator can roll a patch to a scope of hosts, or the whole
-  fleet, in one action.
+  `update` command; the agent fetches the release, verifies it is a commit signed by the
+  pinned release key (checked against the signer of the version *already installed*), applies
+  it as a fast-forward, and re-executes on health probation, rolling back automatically if the
+  new version doesn't come up healthy. An operator can roll a patch to a scope of hosts, or the
+  whole fleet, in one action. See [docs/release-signing.md](docs/release-signing.md).
 - Standalone agents are updated with `git pull` and a restart.
 - Release notes call out security fixes explicitly, and the console surfaces an
   update-available indicator.

@@ -1,5 +1,9 @@
 # Changelog
 
+> **Current releases are recorded in the repository's root [CHANGELOG.md](../CHANGELOG.md)**, which
+> covers both the macOS and Linux agents (they share version numbers). This file is kept for the early
+> Linux port's history and is no longer updated.
+
 All notable changes to Linux Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 

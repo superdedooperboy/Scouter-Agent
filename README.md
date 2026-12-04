@@ -202,6 +202,7 @@ web console, and the SIEM/SOAR and chat integration outputs — see
 | `--no-open` | off | Don't auto-open the browser. |
 | `--version` | — | Print the agent's version (e.g. `Mac Scouter 0.1.0`) and exit. |
 | `--no-update-check` | off | Don't check GitHub for a newer release on launch (for air-gapped / privacy-sensitive hosts). |
+| `--allow-unverified-update` | off | Apply Mesh-pushed updates even without a signed release (also `SCOUTER_ALLOW_UNVERIFIED_UPDATE=1`; only `1`/`true`/`yes`/`on` enable it). Only for a trusted, manually-mirrored source — see [release signing](docs/release-signing.md). |
 | `--no-sig` | off | Skip code-signature checks (faster; also avoids the OS's Apple signature lookups). |
 | `--no-hash` | off | Skip local MD5/SHA256 hashing of process binaries. |
 | `--vt-rpm N` | `4` | VirusTotal lookups per minute (free tier ≈ 4/min). |
@@ -680,6 +681,12 @@ every 2s, not per event) so a build storm can't thrash SQLite. Tune the ephemera
 `--esf-ephemeral-secs`; disable the whole collector with `--no-esf`. When run without `sudo` (or on a
 Mac without `eslogger`) it disables itself and the startup banner / `meta.esf` says why.
 
+If the `eslogger` stream stops or fails to start while the collector is enabled, Scouter restarts it
+with backoff and counts each restart; events dropped because the write buffer filled are counted too.
+A stream that keeps failing is reported as a **blind spot** — never as healthy, and never as "off",
+which is reserved for collectors you disabled. On a Mesh-managed host the fleet's Sensors view shows
+the restart and dropped-event counts alongside each sensor.
+
 ### Decoys (deception)
 
 Scouter plants **decoys** — bait credentials that no real user or service has a reason to use. Any use
@@ -1114,7 +1121,10 @@ cuts the Mac off the network — all traffic blocked except loopback, so the Sco
 but the host can't beacon, spread, or reach the internet. It loads a macOS `pf` ruleset (`set skip on
 lo0` + `block all`, plus an optional operator allowlist of IPs to keep reachable — e.g. a management
 host or your ntfy server). Fully reversible: *Lift isolation* restores the system default `pf`
-ruleset and `pf`'s prior on/off state. It needs Defensive mode + `sudo` (macOS only), is confirmed
+ruleset and `pf`'s prior on/off state. If the default ruleset can't be reloaded (for example a syntax
+error in `/etc/pf.conf`), the host is **still isolated** — Scouter says so, keeps the isolation state,
+and reports the lift as failed rather than claiming success; fix `/etc/pf.conf` and lift again. It
+needs Defensive mode + `sudo` (macOS only), is confirmed
 before it fires, notified, and audited; the header mode pill shows a 🛡isolated badge while active,
 and the state survives an agent restart. (Note: while isolated, ntfy push won't reach your devices
 unless you allowlist the server.)

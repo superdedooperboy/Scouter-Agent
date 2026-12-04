@@ -46,6 +46,7 @@ import bisect
 import calendar
 import collections
 import csv
+import fcntl
 import glob
 import gzip
 import errno
@@ -72,6 +73,7 @@ import struct
 import secrets
 import sys
 import queue
+import tempfile
 import threading
 import time
 import urllib.error
@@ -94,7 +96,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. linux-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.17.1"
+__version__ = "1.17.2"
 AGENT_PLATFORM = "Linux"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Linux Scouter"
@@ -18449,6 +18451,8 @@ _IN_DELETE = 0x00000200
 _IN_MOVED_FROM = 0x00000040
 _IN_MOVED_TO = 0x00000080
 _IN_NONBLOCK = 0x00000800
+_IN_Q_OVERFLOW = 0x00004000     # kernel event queue overflowed — events were lost
+_IN_IGNORED = 0x00008000        # the kernel REMOVED this watch (dir deleted / unmounted / watch dropped)
 
 # High-signal file loci. "always" dirs record any file that appears; "drops" dirs
 # (high churn) record only interesting file types.
@@ -18460,6 +18464,7 @@ RT_WATCH_ALWAYS_SYS = (
 )
 RT_WATCH_ALWAYS_USER = ("/.ssh", "/.config/autostart", "/.config/systemd/user")
 RT_WATCH_DROPS = ("/tmp", "/var/tmp", "/dev/shm")
+RT_WATCH_RETRY_SECS = 300           # re-try directories whose inotify watch could not be registered
 RT_INTERESTING_EXTS = (".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".php",
                        ".service", ".timer", ".desktop", ".so", ".ko", ".elf")
 
@@ -18492,7 +18497,16 @@ class RealtimeEvents:
         self.flagged_exec = {}                    # node id -> (ts, node)
         self.flagged_file = {}                    # node id -> (ts, node)
         self.live = collections.OrderedDict()     # pid -> exec info (for lifetime on exit)
-        self.counts = {"exec": 0, "exit": 0, "ephemeral": 0, "file": 0, "flagged_file": 0}
+        self.counts = {"exec": 0, "exit": 0, "ephemeral": 0, "file": 0, "flagged_file": 0, "dropped": 0}
+        self.last_event = 0            # wall-clock of the last real-time event handled — liveness (finding #5)
+        self.restarts = 0              # times the exec stream was restarted (finding #5 re-review)
+        self.file_restarts = 0         # times the inotify watcher was rebuilt (finding #5, round 3)
+        self.last_exec_event = 0       # per-source liveness: process coverage and file coverage are
+        self.last_file_event = 0       # reported INDEPENDENTLY on the sensor roster (round 3)
+        self.file_status = "starting…"
+        self.file_requested, self.file_unwatched = 0, []   # watch coverage (finding #5, round 4)
+        self._file_missing = []        # FULL list of unwatched dirs — the retry set (file_unwatched is display-capped)
+        self._ignored_wds = []         # watches the kernel removed since the last coverage update (round 5)
         self._exec_buf = []
         self._file_buf = []
         self.is_root = (os.geteuid() == 0)
@@ -18503,6 +18517,13 @@ class RealtimeEvents:
         else:
             self.enabled = True
             self.status = "starting…" if self.is_root else "files-only (exec events need sudo)"
+        # Structured per-source health (finding #5, round 3): off | needs_root | starting | live |
+        # restarting | failed. The roster reads these, not keywords in the status text.
+        if not self.enabled:
+            self.exec_state = self.file_state = "off"
+        else:
+            self.exec_state = "starting" if self.is_root else "needs_root"
+            self.file_state = "starting"
 
     @staticmethod
     def _homes():
@@ -18513,6 +18534,9 @@ class RealtimeEvents:
             pass
         homes |= {"/root"}
         return sorted(h for h in homes if os.path.isdir(h))
+
+    _RESTART_MAX = 8                   # consecutive failed (re)starts before giving up — then BLIND, not off
+    _RESTART_BACKOFF_CAP = 30          # seconds between restart attempts, capped
 
     # -- lifecycle --------------------------------------------------------
     def start(self):
@@ -18561,41 +18585,65 @@ class RealtimeEvents:
 
     # -- exec/exit source: kernel netlink process connector ---------------
     def _exec_source(self):
-        try:
-            s = None
-            s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_CONNECTOR)
-            s.bind((0, _CN_IDX_PROC))
-            # subscribe: nlmsghdr + cn_msg + op(PROC_CN_MCAST_LISTEN)
-            op = struct.pack("=I", _PROC_CN_MCAST_LISTEN)
-            cn = struct.pack("=IIIIHH", _CN_IDX_PROC, _CN_VAL_PROC, 0, 0, len(op), 0)
-            nlmsg = struct.pack("=IHHII", 16 + len(cn) + len(op), 3, 0, 0, os.getpid())
-            s.send(nlmsg + cn + op)
-            self._sock = s
-        except Exception as e:  # noqa: BLE001
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
-            with self.lock:
-                self.status = f"exec source unavailable ({e}); files-only"
-            return
-        with self.lock:
-            self.status = "live"
+        """Supervise the netlink exec/exit stream (finding #5 re-review): (re)connect, pump, and if it
+        ends while we still want it, back off and RESTART — counting each restart so a flapping sensor is
+        visible to the fleet. A connect that fails leaves status set with enabled STILL True (the roster
+        shows a blind/files-only spot, never a silent off). After too many consecutive failures we stop
+        retrying but keep enabled=True."""
+        consec = 0
         while not self._stop.is_set():
+            s = None
             try:
-                data = s.recv(8192)
-            except OSError:
+                s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_CONNECTOR)
+                s.bind((0, _CN_IDX_PROC))
+                # subscribe: nlmsghdr + cn_msg + op(PROC_CN_MCAST_LISTEN)
+                op = struct.pack("=I", _PROC_CN_MCAST_LISTEN)
+                cn = struct.pack("=IIIIHH", _CN_IDX_PROC, _CN_VAL_PROC, 0, 0, len(op), 0)
+                nlmsg = struct.pack("=IHHII", 16 + len(cn) + len(op), 3, 0, 0, os.getpid())
+                s.send(nlmsg + cn + op)
+                self._sock = s
+            except Exception as e:  # noqa: BLE001
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                with self.lock:
+                    self.status = f"exec source unavailable ({e}); files-only"
+                    self.exec_state = "restarting"
+                consec += 1
+            else:
+                with self.lock:
+                    self.status = "live"
+                    self.exec_state = "live"
+                saw = False
+                while not self._stop.is_set():
+                    try:
+                        data = s.recv(8192)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    saw = True                               # stream delivered bytes — it is alive
+                    try:
+                        self._parse_netlink(data)
+                    except Exception:  # noqa: BLE001 — one bad message must never kill the stream
+                        continue
+                consec = 0 if saw else consec + 1            # a stream that delivered something isn't flapping
+                with self.lock:
+                    if self.enabled and not self._stop.is_set():
+                        self.status = "stopped (exec stream ended)"
+                        self.exec_state = "restarting"
+            if self._stop.is_set():
                 break
-            if not data:
-                break
-            try:
-                self._parse_netlink(data)
-            except Exception:  # noqa: BLE001 — one bad message must never kill the stream
-                continue
-        with self.lock:
-            if self.enabled and not self._stop.is_set():
-                self.status = "stopped (exec stream ended)"
+            if consec > self._RESTART_MAX:
+                with self.lock:
+                    self.status = ("exec stream keeps failing — gave up after %d restarts; files-only"
+                                   % self.restarts)
+                    self.exec_state = "failed"               # process coverage BLIND; file coverage unaffected
+                return
+            self.restarts += 1
+            self._stop.wait(min(self._RESTART_BACKOFF_CAP, 2 ** min(consec, 5)))
 
     def _parse_netlink(self, data):
         off, total = 0, len(data)
@@ -18655,6 +18703,7 @@ class RealtimeEvents:
         packaged = 1 if exe.startswith(RT_SYSTEM_PREFIXES) else 0
         with self.lock:
             self.counts["exec"] += 1
+            self.last_event = self.last_exec_event = time.time()
             self.live[pid] = {"exe": exe, "cmdline": cmdline, "ppid": ppid, "uid": uid,
                               "packaged": packaged, "start": now}
             self.live.move_to_end(pid)
@@ -18664,6 +18713,9 @@ class RealtimeEvents:
                 self._exec_buf.append((
                     _hkey(pid, exe, int(now * 1000)), int(now), pid, ppid, exe, cmdline[:2000],
                     uid, None, packaged, int(now), int(now)))
+            else:
+                self.counts["dropped"] = self.counts.get("dropped", 0) + 1   # buffer full — event lost (finding #5)
+                self.counts["dropped_exec"] = self.counts.get("dropped_exec", 0) + 1
 
     def _on_exit(self, pid):
         if pid is None:
@@ -18727,36 +18779,144 @@ class RealtimeEvents:
         return always, drops
 
     def _file_source(self):
-        try:
-            self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
-            fd = self._libc.inotify_init1(_IN_NONBLOCK)
-            if fd < 0:
-                raise OSError(ctypes.get_errno(), "inotify_init1 failed")
-            self._ifd = fd
-        except Exception as e:  # noqa: BLE001
-            with self.lock:
-                if self.status.startswith(("live", "files-only", "starting")):
-                    self.status = self.status + f" · file watch off ({e})"
-            return
-        always, drops = self._watch_targets()
-        mask = _IN_CREATE | _IN_MOVED_TO | _IN_DELETE | _IN_MOVED_FROM
-        for d in always | drops:
-            try:
-                wd = self._libc.inotify_add_watch(fd, d.encode(), mask)
-                if wd >= 0:
-                    self._wd_dirs[wd] = (d, d in drops)
-            except Exception:  # noqa: BLE001
-                pass
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
+        """Supervise the inotify file watcher (finding #5, round 3): (re)build it and pump events; if init
+        fails or the watcher breaks, back off and REBUILD it — counting each rebuild — instead of exiting
+        for good (init failure) or spinning on a dead fd (the old `except OSError: continue`). After too
+        many consecutive failures, stop with file coverage marked 'failed' (BLIND), independently of the
+        process stream."""
+        consec = 0
         while not self._stop.is_set():
+            fd = None
             try:
-                if not poller.poll(1000):
-                    continue
-                buf = os.read(fd, 8192)
-            except OSError:
-                continue
-            self._parse_inotify(buf)
+                if self._libc is None:
+                    self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                fd = self._libc.inotify_init1(_IN_NONBLOCK)
+                if fd < 0:
+                    raise OSError(ctypes.get_errno(), "inotify_init1 failed")
+                self._ifd = fd
+            except Exception as e:  # noqa: BLE001
+                fd = None
+                with self.lock:
+                    self.file_status = f"file watch unavailable ({e})"
+                    self.file_state = "restarting"
+                consec += 1
+            else:
+                always, drops = self._watch_targets()
+                mask = _IN_CREATE | _IN_MOVED_TO | _IN_DELETE | _IN_MOVED_FROM
+                wanted = sorted(always | drops)
+                wds, ok_paths = {}, set()
+                wd_paths = {}                            # wd -> EVERY path registered under it (aliases)
+
+                def _add_watches(dirs):
+                    for d in dirs:
+                        try:
+                            wd = self._libc.inotify_add_watch(fd, d.encode(), mask)
+                            if wd >= 0:
+                                wds.setdefault(wd, (d, d in drops))   # event naming uses the first path
+                                wd_paths.setdefault(wd, set()).add(d)  # two paths to one inode share a wd
+                                ok_paths.add(d)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                _add_watches(wanted)
+                if not wds:
+                    # Zero successful registrations = NO file coverage, however healthy the fd looks
+                    # (finding #5, round 4: this used to report "live (0 dirs watched)"). Treat it as a
+                    # failed start: report it, back off, and retry.
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    self._ifd = None
+                    with self.lock:
+                        self.file_requested, self.file_unwatched = len(wanted), wanted[:20]
+                        self._file_missing = list(wanted)
+                        self.file_status = ("no directory could be watched (0 of %d requested)" % len(wanted))
+                        self.file_state = "restarting"
+                    consec += 1
+                    fd = None
+            if fd is not None:
+                self._wd_dirs = wds
+                self._file_coverage(wanted, ok_paths)
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                started, saw = time.time(), False
+                next_retry = time.time() + RT_WATCH_RETRY_SECS
+                while not self._stop.is_set():
+                    if self._ignored_wds:
+                        # The kernel removed these watches (round 5): drop them from coverage so a vanished
+                        # watch never counts as healthy, and put their paths back in the retry set.
+                        gone, self._ignored_wds = list(self._ignored_wds), []
+                        for wd in gone:
+                            wds.pop(wd, None)
+                            # Invalidate EVERY path that shared this descriptor (round 6) — an alias must
+                            # not stay counted as covered after the kernel dropped the watch.
+                            for path in wd_paths.pop(wd, set()):
+                                if not any(path in ps for ps in wd_paths.values()):
+                                    ok_paths.discard(path)
+                        self._wd_dirs = wds
+                        self._file_coverage(wanted, ok_paths)
+                        next_retry = min(next_retry, time.time() + 5)
+                        if not wds:
+                            break                        # every watch is gone — rebuild the watcher
+                    if self._file_missing and time.time() >= next_retry:
+                        _add_watches(list(self._file_missing))    # the FULL missing set, not the display list
+                        self._wd_dirs = wds
+                        self._file_coverage(wanted, ok_paths)
+                        next_retry = time.time() + RT_WATCH_RETRY_SECS
+                    try:
+                        if not poller.poll(1000):
+                            continue
+                        buf = os.read(fd, 8192)
+                    except BlockingIOError:
+                        continue                             # spurious wakeup — the watcher is fine
+                    except OSError:
+                        break                                # watcher fd is broken — rebuild it
+                    if not buf:
+                        break
+                    saw = True
+                    try:
+                        self._parse_inotify(buf)
+                    except Exception:  # noqa: BLE001 — one bad record must never kill the watcher
+                        continue
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self._ifd = None
+                # A watcher that delivered events, or simply ran a while, is not flapping.
+                consec = 0 if (saw or time.time() - started > 60) else consec + 1
+                if not self._stop.is_set():
+                    with self.lock:
+                        self.file_status = "file watch stopped (rebuilding)"
+                        self.file_state = "restarting"
+            if self._stop.is_set():
+                break
+            if consec > self._RESTART_MAX:
+                with self.lock:
+                    self.file_status = ("file watch keeps failing — gave up after %d rebuilds"
+                                        % self.file_restarts)
+                    self.file_state = "failed"
+                return
+            self.file_restarts += 1
+            self._stop.wait(min(self._RESTART_BACKOFF_CAP, 2 ** min(consec, 5)))
+
+    def _file_coverage(self, wanted, watched):
+        """Record how much of the requested file coverage is actually in place: 'live' only when every
+        requested directory is watched, 'partial' (a coverage gap, shown as blind with the missing
+        directories named) when only some are (finding #5, round 4)."""
+        missing = [d for d in wanted if d not in watched]
+        with self.lock:
+            self._file_missing = missing                     # full retry set
+            self.file_requested, self.file_unwatched = len(wanted), missing[:20]
+            if missing:
+                self.file_state = "partial"
+                self.file_status = ("partial: watching %d of %d directories (unwatched: %s%s)"
+                                    % (len(wanted) - len(missing), len(wanted), ", ".join(missing[:5]),
+                                       ", …" if len(missing) > 5 else ""))
+            else:
+                self.file_state = "live"
+                self.file_status = "live (%d dirs watched)" % len(wanted)
 
     def _parse_inotify(self, buf):
         off, total = 0, len(buf)
@@ -18767,6 +18927,14 @@ class RealtimeEvents:
             if nlen:
                 name = buf[off:off + nlen].split(b"\x00", 1)[0].decode("utf-8", "replace")
                 off += nlen
+            if mask & _IN_Q_OVERFLOW:
+                with self.lock:                               # the kernel dropped events — count the loss
+                    self.counts["dropped"] = self.counts.get("dropped", 0) + 1
+                    self.counts["dropped_file"] = self.counts.get("dropped_file", 0) + 1
+                continue
+            if mask & _IN_IGNORED:
+                self._ignored_wds.append(wd)                  # watch removed — coverage updated by the loop
+                continue
             info = self._wd_dirs.get(wd)
             if not info or not name:
                 continue
@@ -18785,10 +18953,14 @@ class RealtimeEvents:
         now = time.time()
         with self.lock:
             self.counts["file"] += 1
+            self.last_event = self.last_file_event = now
             if len(self._file_buf) < RT_BUF_CAP:
                 self._file_buf.append((
                     _hkey(path, kind, int(now * 1000)), int(now), kind, path[:1000],
                     "", None, int(now), int(now)))
+            else:
+                self.counts["dropped"] = self.counts.get("dropped", 0) + 1   # buffer full — event lost (finding #5)
+                self.counts["dropped_file"] = self.counts.get("dropped_file", 0) + 1
         if kind == "unlink":
             return                                          # deletions: history only (anti-forensics hunt)
         node = self._file_node(kind, path, now)
@@ -18839,7 +19011,27 @@ class RealtimeEvents:
                     "events": ("exec", "exit", "create", "unlink"),
                     "root": self.is_root, "counts": dict(self.counts),
                     "in_flight": len(self.live),
-                    "flagged": len(self.flagged_exec) + len(self.flagged_file)}
+                    "last_event": int(self.last_event) or None,
+                    "restarts": self.restarts,                       # finding #5 re-review: real restart/loss
+                    "dropped": self.counts.get("dropped", 0),        # counters, surfaced on the sensor roster
+                    "flagged": len(self.flagged_exec) + len(self.flagged_file),
+                    # Process and file coverage, reported INDEPENDENTLY (finding #5, round 3): a dead
+                    # netlink stream must not hide behind a live inotify watcher, or vice versa.
+                    "sources": {
+                        "exec": dict({"enabled": self.enabled, "health_state": self.exec_state,
+                                      "status": self.status,
+                                      "last_event": int(self.last_exec_event) or None,
+                                      "restarts": self.restarts,
+                                      "dropped": self.counts.get("dropped_exec", 0)},
+                                     **({"needs_root": ["exec/exit events (netlink cn_proc) need root"]}
+                                        if self.exec_state == "needs_root" else {})),
+                        "file": {"enabled": self.enabled, "health_state": self.file_state,
+                                 "status": self.file_status,
+                                 "coverage": {"requested": self.file_requested,
+                                              "unwatched": list(self.file_unwatched)},
+                                 "last_event": int(self.last_file_event) or None,
+                                 "restarts": self.file_restarts,
+                                 "dropped": self.counts.get("dropped_file", 0)}}}
 
 
 # ---------------------------------------------------------------------------
@@ -20229,6 +20421,11 @@ class Responder:
         self.settings_file = os.path.join(HERE, "response-settings.json")
         self.quarantine_dir = os.path.join(HERE, "quarantine")
         self.ledger = self._load_ledger()        # token -> active reversible containment
+        # Command-linked RECEIPTS (finding #4b, round 4): mesh command id -> {action, token}, written in the
+        # SAME save that records an action's effect, so an interrupted command can be reconciled by exact
+        # receipt rather than by guessing from the ledger. Bounded; persisted with the ledger.
+        self.receipts = self._load_receipts()
+        self._cmd_ctx = threading.local()        # the mesh command currently executing on this thread
         # Phase B — dry-run auto-response: "off" | "dry-run" (live deferred until measured).
         # Evaluates each snapshot's recommendations and LOGS what it WOULD do, never acting.
         self.auto_mode = "off"                           # "off" | "dry-run" | "live"
@@ -20392,7 +20589,17 @@ class Responder:
         self._audit("remote_containment", {}, "enabled" if self.remote_enabled else "disabled")
         return {"ok": True, "remote_enabled": self.remote_enabled}
 
-    def execute_remote(self, action, target=None, source="mesh"):
+    def execute_remote(self, action, target=None, source="mesh", command_id=None):
+        """Run one mesh-issued command (see _execute_remote). `command_id` links whatever effect it
+        records to that command (a receipt), for exact reconciliation after an interruption."""
+        ctx = self._cmd_ctx
+        ctx.cid, ctx.action = (str(command_id) if command_id else None), action
+        try:
+            return self._execute_remote(action, target, source)
+        finally:
+            ctx.cid = ctx.action = None
+
+    def _execute_remote(self, action, target=None, source="mesh"):
         """Run one mesh-issued REVERSIBLE containment command. Gated by mesh-connection/opt-in and the
         --no-response lock; restricted to the reversible set; audited with its origin. Reuses the same
         action impls (+ reversibility ledger) as local/undo actions, so everything stays undoable."""
@@ -20862,6 +21069,25 @@ class Responder:
         if res.get("ok"):
             self._ledger_remove(token)
         return res
+
+    def reconcile_remote(self, action, target=None, since=0, command_id=None):
+        """Decide whether an INTERRUPTED mesh command already took effect (finding #4b, round 4), by its
+        command-linked RECEIPT only: every action records `command id -> {action, token}` in the same
+        atomic save that records its effect (the ledger add for a forward action, the ledger removal for
+        an undo, the isolation state for isolate/unisolate). A receipt for exactly this command id AND
+        this action proves it landed, and its token is that action's own undo token. Anything else —
+        no receipt, or a receipt for a different action — is ambiguous: ('unknown', None), and the caller
+        reports the command as interrupted rather than guessing. Never acts; never raises."""
+        if not command_id:
+            return ("unknown", None)
+        try:
+            with self.lock:
+                r = self.receipts.get(str(command_id))
+            if not isinstance(r, dict) or r.get("action") != action:
+                return ("unknown", None)
+            return ("applied", r.get("token"))
+        except Exception:  # noqa: BLE001 — reconciliation must never take the agent down
+            return ("unknown", None)
 
     # ---- process actions ----
     def _act_process(self, action_id, spec, target):
@@ -21451,14 +21677,60 @@ class Responder:
         except (OSError, ValueError):
             return {}
 
-    def _save_ledger(self):
+    RECEIPTS_MAX = 1024
+
+    def _load_receipts(self):
         try:
-            tmp = self.state_file + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump({"active": self.ledger}, fh, indent=2)
+            with open(self.state_file) as fh:
+                d = json.load(fh) or {}
+            r = d.get("receipts") if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            r = None
+        out = collections.OrderedDict()
+        if isinstance(r, dict):
+            for cid, v in list(r.items())[-self.RECEIPTS_MAX:]:
+                if isinstance(v, dict) and v.get("action"):
+                    out[str(cid)] = {"action": str(v["action"]), "token": v.get("token"),
+                                     "op": v.get("op"), "ts": v.get("ts")}
+        return out
+
+    def _receipt_locked(self, op, token=None):
+        """If a mesh command is executing on this thread, record its receipt (call at the point the
+        action's effect is recorded, holding self.lock). Returns True when one was recorded."""
+        ctx = getattr(self, "_cmd_ctx", None)
+        cid = getattr(ctx, "cid", None) if ctx is not None else None
+        if not cid:
+            return False
+        self.receipts[str(cid)] = {"action": getattr(ctx, "action", None), "token": token, "op": op,
+                                   "ts": round(time.time(), 3)}
+        self.receipts.move_to_end(str(cid))
+        while len(self.receipts) > self.RECEIPTS_MAX:
+            self.receipts.popitem(last=False)
+        return True
+
+    def _save_ledger(self):
+        """Atomically persist the ledger (+ receipts): temp file, fsync, os.replace. A receipt is only as
+        durable as this write, so it must not be a plain overwrite (round 4)."""
+        tmp = None
+        try:
+            d = os.path.dirname(os.path.abspath(self.state_file)) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".respond-", dir=d)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"active": self.ledger,
+                           "receipts": dict(getattr(self, "receipts", {}) or {})}, fh, indent=2)
+                fh.flush()
+                _fsync_file(fh.fileno())
             os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+            tmp = None
+            return _fsync_dir(self.state_file)             # receipts durable only once the dir is synced
+        except (OSError, TypeError, ValueError):
+            return False
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     def _ledger_add(self, action_id, spec, target, name, match):
         token = uuid.uuid4().hex[:12]
@@ -21466,6 +21738,7 @@ class Responder:
             self.ledger[token] = {"token": token, "action": action_id, "label": spec["label"],
                                   "undo": spec.get("undo"), "kind": spec["kind"], "target": target,
                                   "match": match, "name": name, "since": round(time.time(), 3)}
+            self._receipt_locked("add", token)
             self._save_ledger()
         return token
 
@@ -21480,7 +21753,8 @@ class Responder:
                     if e.get("kind") == kind and e.get("match") == match]
             for t in gone:
                 self.ledger.pop(t, None)
-            if gone:
+            receipt = self._receipt_locked("remove")       # called only once the undo's effect landed
+            if gone or receipt:
                 self._save_ledger()
 
     def _ledger_has(self, kind, match):
@@ -21946,7 +22220,8 @@ def make_handler(cache):
             elif path == "/api/health":
                 self._send_json({"ok": True, "version": __version__, "euid": os.geteuid(),
                                  "privilege": "full" if os.geteuid() == 0 else "user",
-                                 "sig_enabled": not cache.no_sig})
+                                 "sig_enabled": not cache.no_sig,
+                                 "update_state": staged_update_state(HERE)})   # rollback health (#3)
             elif path == "/api/ext/pair-info":
                 self._ext_pair_info()                    # loopback HTML (Host already checked above)
             elif path == "/api/ext/config":
@@ -23809,6 +24084,9 @@ def breakglass_status(mesh_ok=None):
 
 
 MESH_SETTINGS_FILE = os.path.join(HERE, "mesh-settings.json")
+MESH_CMD_LEDGER_NAME = "mesh-cmd-ledger.json"                      # restart-durable command outcomes (finding #4b)
+MESH_CMD_LEDGER_MAX = 1024                                         # keep the newest N outcomes
+_CMD_RUNNING = "__running__"                                       # in-flight reservation marker (never persisted)
 
 
 CHAT_SETTINGS_FILE = os.path.join(HERE, "chat-notify.json")
@@ -24610,6 +24888,14 @@ class MeshReporter:
         self.last_ok = None
         self.last_error = None
         self.counts = {"sent": 0, "err": 0, "cmd_ok": 0, "cmd_err": 0, "hunt_ok": 0, "hunt_err": 0}
+        self._cmd_lock = threading.Lock()           # guards the command ledger across poll/ingest threads (#4b)
+        self._update_lock = threading.Lock()        # one update transaction per checkout (round 6)
+        self._cmd_outcomes = collections.OrderedDict()
+        self._cmd_inflight = collections.OrderedDict()   # id -> {action,target,ts}: started, outcome unrecorded
+        self._cmd_extra = {}                               # id -> structured outcome extras (update evidence)
+        self._cmd_ledger_file = os.path.join(                # beside the mesh settings (tests isolate it)
+            os.path.dirname(os.path.abspath(self.settings_file)), MESH_CMD_LEDGER_NAME)
+        self._load_cmd_ledger()
         self._started = False
         self._load()
         self.token = self.secrets.get(self.SECRET_ID) or ""
@@ -25109,6 +25395,7 @@ class MeshReporter:
             "agent": "linux-scouter",
             "platform": "Linux",
             "version": __version__,
+            "update_state": staged_update_state(HERE),   # pending/failed staged update (finding #3)
             "protocol": AGENT_PROTOCOL,
             "privilege": meta.get("privilege"),
             "mode": (resp.mode if resp else None),
@@ -25146,20 +25433,42 @@ class MeshReporter:
     _SENSOR_NAMES = [
         ("persist", "Persistence"), ("tcc", "TCC"), ("raccess", "Remote access"),
         ("accounts", "Accounts"), ("config", "Config posture"), ("shell", "Shell history"),
-        ("provenance", "Provenance"), ("webshell", "Web shell"), ("dns", "DNS"), ("esf", "ESF"),
+        ("provenance", "Provenance"), ("webshell", "Web shell"), ("dns", "DNS"),
+        ("realtime", "Real-time events"),   # Linux meta key is 'realtime' (netlink/inotify), not 'esf'
+        # When the real-time summary carries per-source health it is split into these two INDEPENDENT
+        # roster items (finding #5, round 3) and the combined item above is not emitted.
+        ("realtime_exec", "Real-time process events"), ("realtime_file", "Real-time file events"),
         ("ai_surface", "AI surface"), ("ai_audit", "AI audit"),
     ]
+    # An ENABLED collector whose own status text contains one of these is not actually collecting — a
+    # real, actionable blind spot — even though its enabled flag is set (finding #5 re-review).
+    _SENSOR_BAD_STATUS = ("stop", "fail", "error", "denied", "not permitted", "permission",
+                          "requires", "not found", "unavailable", "dead", "ended", "no access",
+                          "dying", "gave up", "restarting")
+    # Structured collector health (finding #5, round 3). A collector that reports `health_state` is judged
+    # on it; the keyword list above is only the fallback for collectors that don't.
+    _SENSOR_STATE_OK = ("live", "starting", "ok")
+    _SENSOR_STATE_BAD = ("restarting", "failed", "degraded", "stopped", "partial")
 
     def _sensor_health(self, meta):
         """Normalize the per-subsystem meta into {ok, off, blind, items[...]}:
-          - ok    : enabled and collecting (last = this snapshot's time)
-          - blind : enabled but privilege/access denies full collection (a real, actionable blind spot,
-                    e.g. persistence sources that need root) — this is "can't collect", not "idle"
+          - ok    : enabled and collecting (last = the collector's real last activity when it reports one)
+          - blind : enabled but privilege/access denies collection OR the collector's own status says its
+                    stream isn't live — a real, actionable blind spot, not "idle"
           - off   : disabled by configuration
         Reported every check-in so the fleet sees which sensors are dark on a host that is otherwise
         online. Best-effort and bounded."""
         epoch = meta.get("epoch")
         items, ok, off, blind = [], 0, 0, 0
+        rt = meta.get("realtime")
+        if isinstance(rt, dict) and isinstance(rt.get("sources"), dict):
+            # Process (netlink) and file (inotify) coverage are separate sensors — one being live must
+            # never mask the other being dark (finding #5, round 3).
+            meta = dict(meta)
+            meta.pop("realtime", None)
+            for src in ("exec", "file"):
+                if isinstance(rt["sources"].get(src), dict):
+                    meta["realtime_" + src] = rt["sources"][src]
         for key, label in self._SENSOR_NAMES:
             s = meta.get(key)
             if not isinstance(s, dict):
@@ -25168,14 +25477,38 @@ class MeshReporter:
                 off += 1
                 items.append({"name": label, "state": "off"})
                 continue
+            # Real last-successful-activity when the collector reports one; fall back to the snapshot
+            # clock only when it doesn't — don't pass the snapshot time off as liveness (finding #5).
+            last = s.get("last_ok") or s.get("last_event") or s.get("last_collect") or epoch
             nr = s.get("needs_root") or s.get("blind") or s.get("blind_spots")
-            if nr:
+            status = str(s.get("status") or s.get("health") or "")
+            hs = str(s.get("health_state") or "").lower()
+            if hs in self._SENSOR_STATE_BAD:
+                dead = not nr
+            elif hs in self._SENSOR_STATE_OK:
+                dead = False
+            else:
+                dead = (not nr) and any(w in status.lower() for w in self._SENSOR_BAD_STATUS)
+            if dead and not status:
+                status = hs
+            item = {"name": label, "last": last}
+            if s.get("restarts"):
+                item["restarts"] = s.get("restarts")
+            lost = s.get("dropped") if s.get("dropped") is not None else s.get("lost")
+            if lost:
+                item["lost"] = lost
+            if nr or dead:
                 blind += 1
-                detail = (", ".join(str(x) for x in nr) if isinstance(nr, (list, tuple)) else str(nr))[:200]
-                items.append({"name": label, "state": "blind", "detail": detail, "last": epoch})
+                if nr:
+                    item.update({"state": "blind",
+                                 "detail": (", ".join(str(x) for x in nr) if isinstance(nr, (list, tuple))
+                                            else str(nr))[:200]})
+                else:
+                    item.update({"state": "blind", "detail": status[:200]})
             else:
                 ok += 1
-                items.append({"name": label, "state": "ok", "last": epoch})
+                item["state"] = "ok"
+            items.append(item)
         return {"ok": ok, "off": off, "blind": blind, "degraded": blind > 0,
                 "privilege": meta.get("privilege"), "last_collect": epoch, "items": items}
 
@@ -25340,90 +25673,212 @@ class MeshReporter:
                 os._exit(1)
         threading.Thread(target=_do, daemon=True).start()
 
-    def _git_update(self, target):
-        """git pull --ff-only in the agent's checkout (optionally from a mesh-provided HTTPS repo). The
-        re-exec afterwards loads the new code. Fast-forward only, so a diverged/dirty checkout fails
-        cleanly instead of forcing. Returns {ok, result|error}."""
-        d = os.path.dirname(os.path.abspath(__file__))
+    def _git_update(self, target, command_id=None, checkout=None):
+        """ONE update transaction per checkout, through probation (finding #3, round 6). Git's FETCH_HEAD
+        and the rollback record are shared by the checkout, so a second update must never start while
+        another is fetching or still on health probation — it would replace the first update's record
+        mid-probation. Refuses (no git touched) when another update is in flight in this process, when a
+        prior update is still on probation, or when a prior rollback failed and needs attention."""
+        d = checkout or os.path.dirname(os.path.abspath(__file__))
+        if not self._update_lock.acquire(blocking=False):
+            return {"ok": False, "error": "another update is already running on this host — retry when it "
+                                          "finishes"}
+        try:
+            # Round 7: the per-process lock only serializes THIS agent's threads. One transaction per
+            # CHECKOUT needs a lock shared across processes, held for the whole transaction.
+            with _CheckoutLock(d, timeout=0) as lk:
+                if lk.unavailable:
+                    return {"ok": False, "error": "update refused: could not open this checkout's update lock "
+                            "(%s) — is the checkout writable?" % os.path.join(d, UPDATE_LOCK_FILE)}
+                if lk.contended:
+                    return {"ok": False, "error": "update refused: another agent process is updating this "
+                            "checkout — retry when it finishes"}
+                st = _read_stage_record(d)
+                state = _stage_state(st) if st else None
+                if state == "probation" and _read_health_witness(d, st) is not None:
+                    # A healthy decision that couldn't be published yet: publish it now rather than block
+                    # the next update until a restart (round 7).
+                    try:
+                        rc_h, head_now, _ = run(["git", "-C", d, "-c", "safe.directory=" + d,
+                                                 "rev-parse", "HEAD"], timeout=10)
+                    except Exception:  # noqa: BLE001
+                        rc_h, head_now = 1, ""
+                    ok_w, w = _promotable_witness(d, st, (head_now or "").strip() if rc_h == 0 else "")
+                    if ok_w and _write_stage_record(d, _healthy_record(st, w.get("healthy_at"))):
+                        _retire_witness(d, st)     # under the checkout lock (round 16)
+                        state = "healthy"
+                if state == "probation":
+                    return {"ok": False, "error": "update refused: update %s (command %s) is still on health "
+                            "probation — one update per host at a time; retry after it resolves"
+                            % (str(st.get("new_sha"))[:12], st.get("command_id") or "?")}
+                if state == "rollback_failed":
+                    return {"ok": False, "error": "update refused: the previous update's rollback FAILED (%s) — "
+                            "resolve it on the host before another update" % (st.get("rollback_error") or "?")}
+                if state == "rolling_back":
+                    return {"ok": False, "error": "update refused: the previous update is being rolled back "
+                            "— retry after it completes"}
+                return self._git_update_txn(target, command_id, d)
+        finally:
+            self._update_lock.release()
+
+    def _git_update_txn(self, target, command_id, d):
+        """Verified self-update. The code we load on re-exec becomes a ROOT daemon, so we never apply a
+        candidate before proving it is a release commit signed by a PINNED key — and, per the re-review
+        of finding #3, the trust anchor is captured from the INSTALLED version BEFORE any fetch, so a
+        malicious remote cannot ship its own signer file alongside a self-signed commit and have the
+        candidate vouch for itself. Flow: snapshot the installed signer → FETCH ONLY (working tree
+        untouched) → require a fast-forward → verify the fetched commit against the snapshotted anchor →
+        only then fast-forward the checkout. Nothing touches live files until verification passes.
+        Returns {ok, result|error}."""
         if not os.path.isdir(os.path.join(d, ".git")):
             return {"ok": False, "error": "not a git checkout — update manually (git pull) or redeploy"}
         url = str((target or {}).get("repo") or "").strip()
         if url and not url.lower().startswith("https://"):
             return {"ok": False, "error": "update repo must be an https URL"}
-        # Remember where we are, so a failed signature check or a broken new version can be rolled back
-        # to exactly this commit rather than left half-applied.
+        # TRUST ANCHOR: the pinned signer as it exists in the RUNNING version, copied out of the worktree
+        # before we fetch, so verification can never depend on a file the candidate itself ships.
+        anchor, anchor_detail = _release_anchor_snapshot(d)
+        if anchor is None and not ALLOW_UNVERIFIED_UPDATE:
+            return {"ok": False, "error": "update refused: " + anchor_detail +
+                    ". Set SCOUTER_ALLOW_UNVERIFIED_UPDATE=1 only for a trusted, manually-mirrored source."}
         try:
-            _, prev_sha, _ = run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
-            prev_sha = (prev_sha or "").strip()
-        except Exception:  # noqa: BLE001
-            prev_sha = ""
-        try:
-            _, br, _ = run(["git", "-C", d, "rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
-            branch = (br or "").strip() or "main"
-            cmd = ["git", "-C", d, "-c", "safe.directory=" + d, "pull", "--ff-only"]
-            if url:
-                cmd += [url, branch]
-            # A service has no terminal, so an authenticating remote makes git try to prompt and die
-            # with "could not read Username … Device not configured", which tells the operator
-            # nothing. Refuse to prompt, and translate the failure below into what it actually means.
-            rc, out, err = run(cmd, timeout=180, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": "git error: " + str(e)[:200]}
-        if rc != 0:
-            blob = ((err or out) or "").strip()
-            low = blob.lower()
-            if ("could not read username" in low or "authentication failed" in low
-                    or "terminal prompts disabled" in low or "invalid credentials" in low):
-                return {"ok": False, "error":
-                        "the update source needs credentials this agent does not have. It runs as a "
-                        "service with no terminal and no stored git login, so a private repository "
-                        "cannot be pulled. Point the fleet update source at a repository the endpoint "
-                        "can read without logging in, or give this host's service account a read-only "
-                        "git credential. (git said: %s)" % blob[:160]}
-            return {"ok": False, "error": "git pull failed: " + blob[:300]}
-        # Supply-chain gate: the code we just pulled becomes a ROOT daemon on re-exec, so verify it is a
-        # release commit signed by a pinned key BEFORE we trust it. On failure, roll the checkout back to
-        # the commit we were on and refuse — never re-exec into unverified code.
-        verified, detail = release_verify_head(d, allow_unverified=ALLOW_UNVERIFIED_UPDATE)
-        if not verified:
+            try:
+                _, prev_sha, _ = run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
+                prev_sha = (prev_sha or "").strip()
+            except Exception:  # noqa: BLE001
+                prev_sha = ""
+            try:
+                _, br, _ = run(["git", "-C", d, "rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
+                branch = (br or "").strip() or "main"
+            except Exception:  # noqa: BLE001
+                branch = "main"
+            # FETCH ONLY — bring the remote objects in without moving HEAD, the branch, or the tree.
+            fetch = ["git", "-C", d, "-c", "safe.directory=" + d, "fetch", "--no-tags",
+                     (url or "origin"), branch]
+            try:
+                # A service has no terminal, so an authenticating remote would make git try to prompt and
+                # die with "could not read Username"; refuse to prompt and translate the failure below.
+                rc, out, err = run(fetch, timeout=180, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": "git error: " + str(e)[:200]}
+            if rc != 0:
+                blob = ((err or out) or "").strip()
+                low = blob.lower()
+                if ("could not read username" in low or "authentication failed" in low
+                        or "terminal prompts disabled" in low or "invalid credentials" in low):
+                    return {"ok": False, "error":
+                            "the update source needs credentials this agent does not have. It runs as a "
+                            "service with no terminal and no stored git login, so a private repository "
+                            "cannot be pulled. Point the fleet update source at a repository the endpoint "
+                            "can read without logging in, or give this host's service account a read-only "
+                            "git credential. (git said: %s)" % blob[:160]}
+                return {"ok": False, "error": "git fetch failed: " + blob[:300]}
+            try:
+                _, cand, _ = run(["git", "-C", d, "rev-parse", "FETCH_HEAD"], timeout=10)
+                cand = (cand or "").strip()
+            except Exception:  # noqa: BLE001
+                cand = ""
+            if not cand:
+                return {"ok": False, "error": "update failed: could not resolve the fetched commit"}
+            if cand == prev_sha:
+                return {"ok": True, "result": "already up to date (%s)" % cand[:12],
+                        "candidate": cand, "staged": False}
+            # Fast-forward only: the candidate must descend from the version we are running. Refuse a
+            # diverged or rewritten history rather than force it.
             if prev_sha:
                 try:
-                    run(["git", "-C", d, "-c", "safe.directory=" + d, "reset", "--hard", prev_sha], timeout=60)
+                    rc_anc, _, _ = run(["git", "-C", d, "merge-base", "--is-ancestor", prev_sha, cand],
+                                       timeout=20)
                 except Exception:  # noqa: BLE001
-                    pass
-            return {"ok": False, "error": "update rejected: " + detail + ". The checkout was restored to "
-                    "the running version; set SCOUTER_ALLOW_UNVERIFIED_UPDATE=1 only for a trusted, "
-                    "manually-mirrored source."}
-        try:
-            _, new_sha, _ = run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
-            new_sha = (new_sha or "").strip()
-        except Exception:  # noqa: BLE001
-            new_sha = ""
-        # Stage it: if the new version can't come up cleanly, the next boot rolls it back automatically.
-        staged_update_begin(d, prev_sha, new_sha, None)
+                    rc_anc = 1
+                if rc_anc != 0:
+                    return {"ok": False, "error":
+                            "update refused: fetched commit %s is not a fast-forward of the running "
+                            "version (diverged or rewritten history); not applying." % cand[:12]}
+            # VERIFY the candidate against the INSTALLED anchor, before a single live file changes.
+            verified, detail = _release_verify_commit(d, cand, anchor,
+                                                      allow_unverified=ALLOW_UNVERIFIED_UPDATE)
+            if not verified:
+                return {"ok": False, "error": "update rejected: " + detail + ". Nothing was applied; the "
+                        "running version is unchanged. Set SCOUTER_ALLOW_UNVERIFIED_UPDATE=1 only for a "
+                        "trusted, manually-mirrored source."}
+            # RESERVE ROLLBACK STATE before anything live changes (finding #3 re-review): the record must
+            # be durably on disk BEFORE the fast-forward, or a crash between activation and the marker
+            # write would leave the new code running with no way back. If we can't persist it, we do not
+            # apply the update at all.
+            if not staged_update_begin(d, prev_sha, cand, None, command_id=command_id):
+                return {"ok": False, "error": "update refused: could not persist the rollback record to "
+                        "disk; not applying (the running version is unchanged)."}
+            # APPLY: fast-forward the checkout to the now-verified commit.
+            try:
+                rc_m, out_m, err_m = run(["git", "-C", d, "-c", "safe.directory=" + d,
+                                          "merge", "--ff-only", cand], timeout=60,
+                                         env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            except Exception as e:  # noqa: BLE001
+                staged_update_clear(d)              # nothing was activated — don't leave a stale marker
+                return {"ok": False, "error": "git apply error: " + str(e)[:200]}
+            if rc_m != 0:
+                staged_update_clear(d)              # ff-only refused — tree unchanged, drop the reserved marker
+                return {"ok": False, "error": "verified commit could not be applied (ff-only): "
+                        + (((err_m or out_m) or "").strip()[:200])}
+        finally:
+            _release_anchor_cleanup(anchor)
+        # The checkout now runs the new commit and the rollback record is already in place: if the new
+        # version can't come up cleanly AND healthy, the health watch (or the next boot) rolls it back.
         return {"ok": True, "result": ("updated (%s): %s — restarting (auto-rollback if it fails to come up)"
-                                       % (detail, (out or "").strip()[:240]))}
+                                       % (detail, "%s→%s" % (prev_sha[:12], cand[:12]))),
+                "candidate": cand, "staged": True}
 
     def _run_command(self, cmd):
         """Execute one mesh-issued command through the Responder (opt-in + reversible-only enforced
         there) and report the outcome back. Never raises — a bad command just reports an error."""
         cid = (cmd or {}).get("id")
+        # Idempotency (finding #4 + #4b re-review): the mesh redispatches a command it hasn't recorded a
+        # result for (a lost result POST), and poll and ingest run on SEPARATE threads, so the SAME id can
+        # arrive twice — even concurrently. Re-running a non-idempotent containment action is wrong. Claim
+        # the id ATOMICALLY before executing: if we already have an outcome, re-report it (no re-run); if
+        # another thread is executing it right now, do nothing (that run will report); only a brand-new id
+        # proceeds to execute. The outcome ledger is also persisted, so a redispatch AFTER a restart
+        # re-reports rather than re-executes.
+        _claim, _prior = self._cmd_reserve(cid)
+        if _claim == "done":
+            self._report_result(cid, _prior[0], _prior[1], _prior[2], extra=self._cmd_extra.get(cid))
+            return
+        if _claim == "running":
+            return                                      # a concurrent dispatch owns execution
+        if _claim == "interrupted":
+            self._reconcile_interrupted(cid, _prior)    # reconcile against endpoint state — never re-run blindly
+            return
         resp = getattr(self.cache, "responder", None)
         action = (cmd or {}).get("action")
         target = (cmd or {}).get("target")
         target = dict(target) if isinstance(target, dict) else {}
+        # Write-ahead (finding #4b, round 3) for every action whose effect survives a crash. restart and
+        # update are exempt: repeating them is safe (update re-verifies and reports "already up to date";
+        # restart only re-execs), and their outcome is recorded before the re-exec.
+        if cid is not None and action not in ("restart", "update"):
+            if not self._cmd_begin(cid, action, target):
+                self._report_result(cid, False, None, "could not durably record this command before running "
+                                    "it (check disk space / permissions on the agent directory) — not executed")
+                self.counts["cmd_err"] = self.counts.get("cmd_err", 0) + 1
+                return
         if action in ("restart", "update"):                  # mesh-issued management: re-exec (opt. after update)
             if not (resp and resp._accepts_remote()):
                 self._report_result(cid, False, None, "remote management not enabled on this host")
                 self.counts["cmd_err"] = self.counts.get("cmd_err", 0) + 1
                 return
             if action == "update":
-                res = self._git_update(target)
+                res = self._git_update(target, command_id=cid)
                 if not res.get("ok"):
                     self._report_result(cid, False, None, res.get("error"))
                     self.counts["cmd_err"] = self.counts.get("cmd_err", 0) + 1
                     return
-                self._report_result(cid, True, res.get("result") or "updated — restarting", None)
+                # Structured evidence for the Mesh (round 5): the FULL candidate commit and whether
+                # anything was staged. Completion is later decided against the staged record carrying
+                # this command id + this exact commit — never against free text.
+                self._report_result(cid, True, res.get("result") or "updated — restarting", None,
+                                    extra={"update": {"candidate": res.get("candidate"),
+                                                      "staged": bool(res.get("staged"))}})
             else:
                 self._report_result(cid, True, "restarting", None)
             self.counts["cmd_ok"] = self.counts.get("cmd_ok", 0) + 1
@@ -25459,7 +25914,7 @@ class MeshReporter:
             if not resp:
                 res = {"ok": False, "error": "no responder"}
             else:
-                res = resp.execute_remote(action, target, source="mesh")
+                res = resp.execute_remote(action, target, source="mesh", command_id=cid)
         except Exception as e:  # noqa: BLE001
             res = {"ok": False, "error": str(e)[:200]}
         key = "cmd_ok" if res.get("ok") else "cmd_err"
@@ -25467,10 +25922,153 @@ class MeshReporter:
         if cid:
             self._report_result(cid, bool(res.get("ok")), res.get("result"), res.get("error"))
 
-    def _report_result(self, command_id, ok, result=None, error=None):
+    def _cmd_ledger(self):
+        """Bounded per-command-id outcome memory, for idempotent redispatch handling (finding #4)."""
+        led = getattr(self, "_cmd_outcomes", None)
+        if led is None:
+            led = self._cmd_outcomes = collections.OrderedDict()
+        return led
+
+    def _load_cmd_ledger(self):
+        """Load restart-durable command OUTCOMES (finding #4b re-review), so a redispatch after an agent
+        restart re-reports the prior result instead of RE-EXECUTING a non-idempotent containment action.
+        Only completed outcomes are persisted; in-flight reservations are per-process and never stored."""
         try:
-            body = json.dumps({"command_id": command_id, "host_id": self.host_id, "ok": ok,
-                               "result": result, "error": error}).encode("utf-8")
+            with open(self._cmd_ledger_file) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        led = self._cmd_ledger()
+        for e in (data.get("outcomes") or []):
+            if isinstance(e, dict) and e.get("id") is not None:
+                led[e["id"]] = (bool(e.get("ok")), e.get("result"), e.get("error"))
+                if isinstance(e.get("extra"), dict):
+                    self._cmd_extra[e["id"]] = e["extra"]
+        while len(led) > MESH_CMD_LEDGER_MAX:
+            led.popitem(last=False)
+        # Commands a PREVIOUS process started but never recorded an outcome for (round 3): kept so a
+        # redispatch is reconciled against endpoint state instead of being re-executed blindly.
+        for e in (data.get("inflight") or [])[-MESH_CMD_LEDGER_MAX:]:
+            if isinstance(e, dict) and e.get("id") is not None and e["id"] not in led:
+                self._cmd_inflight[e["id"]] = {"action": e.get("action"),
+                                              "target": e.get("target") if isinstance(e.get("target"), dict) else {},
+                                              "ts": e.get("ts")}
+
+    def _save_cmd_ledger_locked(self):
+        """Persist completed outcomes atomically (temp + fsync + os.replace). Holds self._cmd_lock."""
+        led = self._cmd_ledger()
+        out = [dict({"id": cid, "ok": v[0], "result": v[1], "error": v[2]},
+                    **({"extra": self._cmd_extra[cid]} if cid in self._cmd_extra else {}))
+               for cid, v in led.items() if isinstance(v, tuple)]
+        infl = [{"id": cid, **rec} for cid, rec in self._cmd_inflight.items()]
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".cmdledger-",
+                                       dir=os.path.dirname(self._cmd_ledger_file) or ".")
+            with os.fdopen(fd, "w") as f:
+                json.dump({"outcomes": out, "inflight": infl}, f)
+                f.flush()
+                _fsync_file(f.fileno())
+            os.replace(tmp, self._cmd_ledger_file)
+            tmp = None
+            return _fsync_dir(self._cmd_ledger_file)      # write-ahead durable only once the dir is synced
+        except (OSError, TypeError, ValueError):
+            return False
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _cmd_reserve(self, command_id):
+        """Atomically claim a command id for execution (finding #4b re-review) so poll and ingest threads
+        can't both run the same command. Returns ('done', outcome) when an outcome already exists (caller
+        re-reports, no re-run), ('running', None) when another dispatch is executing it right now (caller
+        does nothing), or ('go', None) when the id is new (caller executes; it is now marked in-flight)."""
+        if command_id is None:
+            return ("go", None)
+        with self._cmd_lock:
+            led = self._cmd_ledger()
+            cur = led.get(command_id)
+            if isinstance(cur, tuple):
+                return ("done", cur)
+            if cur == _CMD_RUNNING:
+                return ("running", None)
+            if command_id in self._cmd_inflight:
+                # Started by a previous process, outcome never recorded → reconcile, never re-run blindly.
+                led[command_id] = _CMD_RUNNING
+                return ("interrupted", dict(self._cmd_inflight[command_id]))
+            led[command_id] = _CMD_RUNNING
+            led.move_to_end(command_id)
+            while len(led) > MESH_CMD_LEDGER_MAX:
+                led.popitem(last=False)
+            return ("go", None)
+
+    def _remember_cmd(self, command_id, ok, result, error, extra=None):
+        if command_id is None:
+            return
+        with self._cmd_lock:
+            led = self._cmd_ledger()
+            led[command_id] = (bool(ok), result, error)      # replaces the in-flight marker with the outcome
+            if extra:
+                self._cmd_extra[command_id] = extra          # e.g. the structured update ack — re-sent on redispatch
+            led.move_to_end(command_id)
+            while len(led) > MESH_CMD_LEDGER_MAX:
+                gone, _ = led.popitem(last=False)
+                self._cmd_extra.pop(gone, None)
+            self._cmd_inflight.pop(command_id, None)         # resolved — no longer in flight
+            self._save_cmd_ledger_locked()                   # restart-durable (finding #4b)
+
+    def _cmd_begin(self, command_id, action, target):
+        """Write-ahead (finding #4b, round 3): DURABLY record that this command is about to run, before
+        it runs, so a crash after its effect lands but before its outcome is saved leaves a record the
+        next process reconciles against endpoint state. Returns False if it can't be made durable — the
+        caller then refuses to execute rather than open an unreconcilable window."""
+        if command_id is None:
+            return True
+        with self._cmd_lock:
+            self._cmd_inflight[command_id] = {"action": action, "target": dict(target or {}),
+                                              "ts": time.time()}
+            while len(self._cmd_inflight) > MESH_CMD_LEDGER_MAX:
+                self._cmd_inflight.pop(next(iter(self._cmd_inflight)))
+            if self._save_cmd_ledger_locked():
+                return True
+            self._cmd_inflight.pop(command_id, None)
+            return False
+
+    def _reconcile_interrupted(self, command_id, rec):
+        """A redispatch of a command a previous process started but never recorded (round 3). Ask the
+        Responder whether its effect is ALREADY in place; if so report success without re-executing.
+        If that can't be confirmed, do NOT re-run it — report it as interrupted so the operator verifies
+        and re-issues. Either way an outcome is recorded, so this id is never reconciled twice."""
+        resp = getattr(self.cache, "responder", None)
+        verdict, token = ("unknown", None)
+        if resp is not None and hasattr(resp, "reconcile_remote"):
+            try:
+                verdict, token = resp.reconcile_remote(rec.get("action"), rec.get("target") or {},
+                                                       rec.get("ts") or 0, command_id=command_id)
+            except Exception:  # noqa: BLE001
+                verdict, token = ("unknown", None)
+        if verdict == "applied":
+            self._report_result(command_id, True,
+                                "already in effect — an earlier run was interrupted before its outcome was "
+                                "recorded; confirmed by this command's own receipt and NOT re-executed"
+                                + (" (undo token %s)" % token if token else ""), None)
+        else:
+            self._report_result(command_id, False, None,
+                                "interrupted: an earlier run of this command was cut off before its outcome "
+                                "was recorded, and its effect could not be confirmed on this host — it was NOT "
+                                "re-run automatically. Check the host and re-issue the command if still needed.")
+
+    def _report_result(self, command_id, ok, result=None, error=None, extra=None):
+        self._remember_cmd(command_id, ok, result, error, extra=extra)   # record BEFORE sending, so a lost ack still dedups
+        try:
+            payload = {"command_id": command_id, "host_id": self.host_id, "ok": ok,
+                       "result": result, "error": error}
+            if isinstance(extra, dict) and isinstance(extra.get("update"), dict):
+                payload["update"] = extra["update"]
+            body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
                 self.url + "/api/command-result", data=body, method="POST",
                 headers=self._mesh_headers())
@@ -25818,9 +26416,16 @@ UPDATE_STAGE_FILE = "update-stage.json"    # records prev/new commit for a stage
 UPDATE_MAX_BOOTS = 3                        # if the new version restarts this many times without confirming
 #                                            healthy, it is assumed broken and rolled back to prev_sha
 UPDATE_HEALTHY_SECS = 90                    # uptime after which a staged update is confirmed (marker dropped)
+UPDATE_HEALTH_PROBES = 5                    # bounded health probes before a staged update is actively rolled back
+UPDATE_RECORD_RETRIES = 30                  # after a HEALTHY decision, keep retrying to record it (never roll back)
+UPDATE_HEALTH_INTERVAL = 20                 # seconds between probes (≈100s probation window total)
 # Operator escape hatch for an air-gapped / manually-mirrored deployment that can't carry a signer file.
 # Off by default: an update that cannot be verified FAILS rather than silently trusting the remote.
-ALLOW_UNVERIFIED_UPDATE = bool(os.environ.get("SCOUTER_ALLOW_UNVERIFIED_UPDATE"))
+# Only an explicit affirmative (1/true/yes/on) disables signature verification. "0", "false", "no", "off" or
+# empty leave verification ON — a deployment that writes SCOUTER_ALLOW_UNVERIFIED_UPDATE=0 to be explicit
+# must never end up trusting unsigned code (same rule as _env_flag, which is defined further down).
+ALLOW_UNVERIFIED_UPDATE = str(os.environ.get("SCOUTER_ALLOW_UNVERIFIED_UPDATE", "")).strip().lower() in (
+    "1", "true", "yes", "on")
 
 
 def _update_stage_path(d):
@@ -25851,6 +26456,73 @@ def release_verify_head(d, allow_unverified=False):
                    "(%s)" % ((err or out or "").strip()[:160]))
 
 
+def _release_anchor_snapshot(d):
+    """Copy the pinned signer (`release-signers`) out of the INSTALLED checkout into a temp file BEFORE
+    any fetch, so the update's trust anchor is the running version's signer and cannot be swapped by a
+    file the candidate commit ships (finding #3, re-review). Returns (temp_path, detail) or (None, why)
+    when no signer is installed."""
+    src = os.path.join(d, RELEASE_SIGNERS_FILE)
+    if not os.path.exists(src):
+        return (None, "no pinned release signer (%s) present in the installed version — the update's "
+                      "authenticity cannot be verified" % RELEASE_SIGNERS_FILE)
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+        fd, tmp = tempfile.mkstemp(prefix="scouter-anchor-", suffix=".signers")
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        return (tmp, "pinned signer captured from the installed version")
+    except OSError as e:
+        return (None, "could not read the installed release signer: " + str(e)[:120])
+
+
+def _release_anchor_cleanup(anchor):
+    """Remove the temp trust-anchor copy. Best-effort; a leftover temp file is harmless."""
+    try:
+        if anchor and os.path.exists(anchor):
+            os.remove(anchor)
+    except OSError:
+        pass
+
+
+def _release_verify_commit(d, commit, signers_path, allow_unverified=False):
+    """Verify an ARBITRARY commit (the fetched candidate, not necessarily HEAD) against an EXPLICIT
+    signer file — the snapshotted installed anchor. `git verify-commit` exits 0 only for a good
+    signature from a key that signer file trusts. The crypto is git's own; nothing third-party is
+    imported. With no anchor this is unverifiable: a refusal unless the operator opted into unverified
+    updates."""
+    if not signers_path or not os.path.exists(signers_path):
+        return (bool(allow_unverified),
+                "no pinned release signer from the installed version — cannot verify the update")
+    try:
+        rc, out, err = run(["git", "-C", d, "-c", "gpg.format=ssh",
+                            "-c", "gpg.ssh.allowedSignersFile=" + signers_path,
+                            "verify-commit", commit], timeout=30)
+    except Exception as e:  # noqa: BLE001
+        return (bool(allow_unverified), "could not run git verify-commit: " + str(e)[:160])
+    if rc == 0:
+        return (True, "release commit verified against the installed pinned signer")
+    return (False, "the fetched commit is not signed by a pinned release key — refusing to apply "
+                   "(%s)" % ((err or out or "").strip()[:160]))
+
+
+def _update_health_probe(port, expect_version=None, timeout=5):
+    """A real health signal for a staged update: the agent's own HTTP server answers /api/health and
+    (optionally) reports the version we expect to be running. Confirms the new code actually came up and
+    is SERVING — not merely that the process survived a 90-second timer. Returns True/False, never
+    raises."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % int(port), timeout=timeout) as r:
+            d = json.loads((r.read().decode("utf-8", "replace") or "{}"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not d.get("ok"):
+        return False
+    if expect_version and str(d.get("version") or "") != str(expect_version):
+        return False
+    return True
+
+
 def release_source_sha256(d):
     """SHA-256 of the on-disk agent source — the artifact digest, for cross-checking against a manifest
     and for the audit trail of what a staged update actually installed."""
@@ -25861,21 +26533,839 @@ def release_source_sha256(d):
         return None
 
 
-def staged_update_begin(d, prev_sha, new_sha, new_version):
-    """Record that we are probationally running a freshly-pulled version, so a boot loop can roll back."""
+# Round 13: a filesystem that cannot sync a directory (EINVAL) cannot make a rename durable. That is
+# reported as NOT durable — rollback decisions defer, revocations report durable=False — unless the
+# operator explicitly opts into best-effort durability, which is then announced once, loudly.
+def _env_flag(name):
+    """True only for an explicit affirmative value (1/true/yes/on). Round 14: "0", "false", "no", "off" or
+    empty all mean OFF, so deployment configuration can set a switch to false safely."""
+    return str(os.environ.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+BEST_EFFORT_DURABILITY = _env_flag("SCOUTER_BEST_EFFORT_DURABILITY")
+_best_effort_warned = [False]
+# Round 14: stage-record path -> the record REVISION this process has seen a successful directory sync
+# for. A revision is trusted as durable ONLY if it is in here; the writer removes the entry BEFORE its
+# rename and re-adds the new revision only AFTER its own sync succeeds, and a fresh process starts with
+# nothing verified. _STAGE_IO_LOCK serializes that with every durability check.
+_STAGE_VERIFIED = {}
+_STAGE_IO_LOCK = threading.Lock()
+_UNSUPPORTED_SYNC_ERRNOS = tuple(e for e in (getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None),
+                                             errno.EINVAL, errno.ENOTTY) if e is not None)
+
+
+def _fsync_file(fd):
+    """Flush a file's data to stable storage. On macOS plain fsync() does not flush the drive's cache;
+    F_FULLFSYNC does, so it is used where available (round 12). Round 13: the fallback to plain fsync is
+    taken ONLY when F_FULLFSYNC is unsupported for this file/filesystem — a real I/O error (EIO …) is
+    raised, never masked by a weaker flush that then reports success."""
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+            return
+        except OSError as e:
+            if e.errno not in _UNSUPPORTED_SYNC_ERRNOS:
+                raise
+    os.fsync(fd)
+
+
+def _fsync_dir(path):
+    """Make a rename INTO `path`'s directory durable (round 12). A rename is an update to the directory,
+    and fsync(2) on the file does not persist it — only an fsync of the containing directory does. Returns
+    True once the directory is synced, False otherwise, so a caller that needs durability can defer.
+    Round 13: EINVAL (this filesystem can't sync a directory) is NOT durability — it returns False unless
+    SCOUTER_BEST_EFFORT_DURABILITY is set, in which case it returns True with a one-time warning."""
+    dpath = os.path.dirname(os.path.abspath(path)) or "."
     try:
-        with open(_update_stage_path(d), "w") as f:
-            json.dump({"prev_sha": prev_sha, "new_sha": new_sha, "version": new_version,
-                       "digest": release_source_sha256(d), "ts": time.time(), "boots": 0}, f)
+        fd = os.open(dpath, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
-        pass
+        return False
+    try:
+        _fsync_file(fd)
+        return True
+    except OSError as e:
+        if e.errno == errno.EINVAL and BEST_EFFORT_DURABILITY:
+            if not _best_effort_warned[0]:
+                _best_effort_warned[0] = True
+                try:
+                    sys.stderr.write("  ⚠ BEST-EFFORT DURABILITY: %s cannot sync a directory; renames are "
+                                     "NOT guaranteed to survive a power loss (SCOUTER_BEST_EFFORT_DURABILITY "
+                                     "is set).\n" % dpath)
+                except Exception:  # noqa: BLE001
+                    pass
+            return True
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
-def staged_update_mark_healthy(d):
-    """The new version has run cleanly through its probation window — commit it (drop the rollback marker)."""
+def _write_stage_record(d, rec):
+    """Atomically write the rollback record: temp file in the checkout, fsync, os.replace(). A crash
+    mid-write leaves the old record or none, never a truncated one. Returns True only once durable."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=d)
+        rec = dict(rec)
+        # Round 10: every write bumps a revision, so evidence derived from the record (a health witness)
+        # can be ordered against decisions recorded in it (a rollback) without comparing clocks.
+        rec["rev"] = int(rec.get("rev") or 0) + 1
+        # Round 15: a persisted identity UNIQUE to this write. Revisions restart with every new update, so
+        # (path, rev) can repeat across updates and processes; a write_id never does. Durability is
+        # cached — and record identity compared — by this, never by the revision.
+        rec["write_id"] = uuid.uuid4().hex
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+            f.flush()
+            _fsync_file(f.fileno())
+        path = os.path.abspath(_update_stage_path(d))
+        with _STAGE_IO_LOCK:
+            # Round 14: un-verify BEFORE the rename exposes the new record, and hold the lock through the
+            # directory sync, so no check can see the new record as durable until that sync succeeded.
+            _STAGE_VERIFIED.pop(path, None)
+            os.replace(tmp, _update_stage_path(d))
+            tmp = None
+            # Round 12: the rename is durable only once the checkout DIRECTORY is synced. Until then a power
+            # loss can discard it — so the write is not reported durable, and a rollback decision defers its
+            # reset rather than start resetting on a decision that might not survive.
+            if _fsync_dir(path):
+                _STAGE_VERIFIED[path] = rec["write_id"]
+                return True
+            return False
+    except OSError:
+        return False
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _read_stage_record(d):
+    try:
+        with open(_update_stage_path(d)) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def staged_update_begin(d, prev_sha, new_sha, new_version, command_id=None):
+    """Persist the rollback record and return True only once it is DURABLY on disk.
+
+    Written BEFORE the update is activated (finding #3): the caller must not fast-forward the checkout
+    unless this returns True, so an interrupted or failed marker write can never leave a freshly-merged
+    checkout running with no rollback state."""
+    _clear_health_witness(d)
+    return _write_stage_record(d, {"prev_sha": prev_sha, "new_sha": new_sha, "version": new_version,
+                                   "command_id": command_id, "ts": time.time(), "boots": 0})
+
+
+def staged_update_clear(d):
+    """Drop the rollback marker. Returns True when it is gone (removed now, or already absent)."""
     try:
         os.remove(_update_stage_path(d))
+        return True
+    except FileNotFoundError:
+        return True
     except OSError:
+        return False
+
+
+def _stage_state(st):
+    """The explicit recovery state of a rollback record:
+    probation | healthy | rolling_back (decision persisted, reset in progress — round 11) |
+    rollback_failed | rolled_back (a completed rollback, kept as a note)."""
+    s = str((st or {}).get("state") or "").lower()
+    if s in ("probation", "healthy", "rolling_back", "rollback_failed", "rolled_back"):
+        return s
+    return "rollback_failed" if (st or {}).get("rollback_failed") else "probation"
+
+
+def staged_update_state(d):
+    """The pending staged-update state for reporting (finding #3, round 3): None when nothing is pending,
+    else 'probation' or 'rollback_failed' with the recorded error — so a rollback that could not restore
+    the previous version is visible on the host's health and the fleet view, not only in a log."""
+    st = _read_stage_record(d)
+    if not st:
+        return None
+    state = _stage_state(st)
+    if state == "probation":
+        w = _read_health_witness(d, st)
+        if w and w.get("new_sha") == st.get("new_sha") and w.get("command_id") == st.get("command_id"):
+            state = "protected"         # decided healthy; outcome not yet published (round 8) — NOT success
+    elif state == "healthy" and not _healthy_durable(d, st):
+        state = "protected"             # visible but not yet durable (round 13) — NOT success
+    return {"state": state,
+            "prev_sha": st.get("prev_sha"), "new_sha": st.get("new_sha"),
+            "command_id": st.get("command_id"),
+            "boots": int(st.get("boots") or 0),
+            "rollback_attempts": int(st.get("rollback_attempts") or 0),
+            "error": st.get("rollback_error") or st.get("rollback_detail")}
+
+
+def _owns_record(st, expected_sha=None, command_id=None):
+    """Does this caller still own the update record (round 6)? A watcher or rollback acts only on the
+    record of ITS update — same full commit and, when known, the same command id — never on a record a
+    later update wrote."""
+    if not isinstance(st, dict):
+        return False
+    if expected_sha and str(st.get("new_sha") or "") != str(expected_sha):
+        return False
+    if command_id and st.get("command_id") != command_id:
+        return False
+    return True
+
+
+def _witness_dir():
+    """The PRIVATE directory that holds health witnesses (round 17): <tmp>/scouter-update-witness-<uid>,
+    created 0700 and re-validated on every use — a real directory (not a symlink), owned by this process's
+    user, with no group/world access. The shared temp dir is never listed, and a directory another user
+    planted under this name is refused (witness storage is then simply unavailable). None if unusable."""
+    p = os.path.join(tempfile.gettempdir(), "scouter-update-witness-%d" % os.geteuid())
+    try:
+        os.mkdir(p, 0o700)
+        _WITNESS_DIR_SYNCED.difference_update({k for k in _WITNESS_DIR_SYNCED if k[0] == p})   # created now
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        info = os.lstat(p)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o077):
+        return None
+    return p
+
+
+_WITNESS_DIR_SYNCED = set()   # private witness dirs whose entry in the temp dir this process has synced
+
+
+def _witness_dir_durable(wdir):
+    """Round 18: creating the private witness directory adds an entry to its PARENT (the temp dir); until
+    that parent is synced a host crash can lose the whole directory — and every witness in it. Sync the
+    parent once per process (the directory may also have been created by an earlier process whose sync
+    failed). Returns True once done."""
+    if not wdir:
+        return False
+    try:
+        info = os.lstat(wdir)
+    except OSError:
+        return False
+    # Round 19: keyed by the directory's IDENTITY (device + inode), not its path — a directory that was
+    # removed and recreated (or replaced) is a new entry in its parent and must be synced again.
+    key = (wdir, info.st_dev, info.st_ino)
+    if key in _WITNESS_DIR_SYNCED:
+        return True
+    if _fsync_dir(wdir):                       # syncs dirname(wdir) — the temp dir holding the entry
+        _WITNESS_DIR_SYNCED.add(key)
+        return True
+    return False
+
+
+def _health_witness_path(d):
+    """A HEALTHY decision's second home, OUTSIDE the checkout (round 6): if neither the outcome record nor
+    marker removal can be written in the checkout, this witness keeps startup from rolling back an update
+    that was already confirmed healthy. One per checkout, inside the private witness directory (round 17).
+    If that directory is unusable the path points into a location that does not exist, so writes fail and
+    reads find nothing — never a fallback to the shared temp directory."""
+    tag = hashlib.sha256(os.path.abspath(d).encode("utf-8")).hexdigest()[:16]
+    wdir = _witness_dir() or os.path.join(tempfile.gettempdir(), "scouter-update-witness-unavailable",
+                                          uuid.uuid4().hex)
+    return os.path.join(wdir, "scouter-update-healthy-%s.json" % tag)
+
+
+def _write_health_witness(d, st, locked=False):
+    # Round 10: a witness asserts "this update was decided HEALTHY". It must never be created from a record
+    # that already says the update is being (or was) rolled back — whatever path asks for one.
+    # Round 11: `locked` says it was written while HOLDING the checkout lock; only such a witness can ever
+    # override a rollback decision (an unlocked one only protects an update still on probation).
+    if not isinstance(st, dict) or _stage_state(st) in ("rolling_back", "rollback_failed", "rolled_back"):
+        return False
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".scouter-witness-",
+                                   dir=os.path.dirname(_health_witness_path(d)))   # 0600, in the private dir
+        with os.fdopen(fd, "w") as f:
+            json.dump({"checkout": os.path.abspath(d), "new_sha": (st or {}).get("new_sha"),
+                       "command_id": (st or {}).get("command_id"), "healthy_at": time.time(),
+                       # which record revision/state this healthy decision was derived from (round 10)
+                       "source_rev": int((st or {}).get("rev") or 0),
+                       "source_state": _stage_state(st),
+                       "locked": bool(locked)}, f)
+            f.flush()
+            _fsync_file(f.fileno())
+        os.replace(tmp, _health_witness_path(d))
+        tmp = None
+        # Durable only once the private directory is synced (round 12) AND the directory's own entry in its
+        # parent is synced (round 18) — otherwise a crash can lose the directory and the witness with it.
+        return (_fsync_dir(_health_witness_path(d))
+                and _witness_dir_durable(os.path.dirname(_health_witness_path(d))))
+    except OSError:
+        return False
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+_WITNESS_MAX_BYTES = 64 * 1024
+
+
+def _open_witness_safely(p):
+    """Open and validate a witness file from the SHARED temp directory (round 17). The open cannot follow a
+    symlink (O_NOFOLLOW) or block on a FIFO/device (O_NONBLOCK), and every check is made on the OPENED
+    descriptor, so the file can't be swapped between check and read: a regular file, owned by this
+    process's user, not group/world-writable, of bounded size. Returns the parsed dict or None."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o022)
+                or info.st_size > _WITNESS_MAX_BYTES):
+            return None
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _WITNESS_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        w = json.loads(b"".join(chunks).decode("utf-8"))
+        return w if isinstance(w, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _witness_claims(d):
+    """Moved-aside witness copies for this checkout (round 17): a cleanup that could not put a foreign
+    witness back KEEPS the copy, so it stays discoverable here. Returns [(path, witness)], newest first;
+    only copies that pass every safety check and belong to this checkout."""
+    base = os.path.basename(_health_witness_path(d)) + ".retire-"
+    tdir = os.path.dirname(_health_witness_path(d))
+    out = []
+    try:
+        names = [n for n in os.listdir(tdir) if n.startswith(base)]
+    except OSError:
+        return out
+    for n in names:
+        w = _open_witness_safely(os.path.join(tdir, n))
+        if w and w.get("checkout") == os.path.abspath(d):
+            out.append((os.path.join(tdir, n), w))
+    out.sort(key=lambda cw: float(cw[1].get("healthy_at") or 0), reverse=True)
+    return out
+
+
+def _read_health_witness(d, st=None):
+    """The witness, only if it is genuinely OURS (validated on the opened descriptor — round 17) and for this
+    checkout. A preserved moved-aside copy counts too (round 17), so a cleanup whose restore failed never
+    makes the evidence disappear.
+
+    Round 18: when `st` (a record) is given, return the NEWEST witness for THAT update — same commit and
+    command id — chosen across the primary AND every preserved copy. An older update's primary must never
+    hide the current update's preserved evidence. Every decision that compares a witness with a record
+    passes the record. Without `st`, the primary if valid, else the newest preserved copy."""
+    primary = _open_witness_safely(_health_witness_path(d))
+    if not (isinstance(primary, dict) and primary.get("checkout") == os.path.abspath(d)):
+        primary = None
+    if st is None:
+        if primary is not None:
+            return primary
+        claims = _witness_claims(d)
+        return claims[0][1] if claims else None
+    match = [w for _p, w in _matching_witnesses(d, st)]
+    return min(match, key=_witness_rank) if match else None   # the STRONGEST evidence (round 19)
+
+
+def _witness_rank(w):
+    """Order witnesses for the SAME update by how much they prove (round 19), strongest first: written while
+    holding the checkout lock; derived from a probation record; from the EARLIEST record revision (the
+    property that lets it predate a rollback decision); then newest. Only the strongest can be eligible to
+    stop a rollback, so selection and recovery both use this order — never "newest wins"."""
+    src = w.get("source_rev")
+    return (0 if w.get("locked") is True else 1,
+            0 if w.get("source_state") == "probation" else 1,
+            src if isinstance(src, int) else (1 << 62),
+            -float(w.get("healthy_at") or 0))
+
+
+def _matching_witnesses(d, st):
+    """Every witness (primary and preserved copies) for exactly st's update: [(path, witness)]."""
+    out = []
+    if not st or not st.get("new_sha"):
+        return out
+    path = _health_witness_path(d)
+    primary = _open_witness_safely(path)
+    if isinstance(primary, dict) and primary.get("checkout") == os.path.abspath(d):
+        out.append((path, primary))
+    out += _witness_claims(d)
+    return [(p, w) for p, w in out if w.get("new_sha") == st.get("new_sha")
+            and w.get("command_id") == st.get("command_id")]
+
+
+def _recover_witness_claims(d):
+    """Restore preserved witness evidence (round 17), under the checkout lock. Round 19: the copy promoted
+    into place is the STRONGEST witness for the CURRENT update (see _witness_rank) — it replaces the
+    primary only if it ranks strictly higher — and NO copy for the current update is ever deleted here, so
+    evidence eligible to stop a rollback can't be discarded in favor of a weaker one. Only copies for
+    OTHER updates are removed, and only once a witness for the current update is in place."""
+    claims = _witness_claims(d)
+    if not claims:
+        return
+    cur = _read_stage_record(d)
+    if not cur or not cur.get("new_sha"):
+        return
+
+    def relevant(w):
+        return w.get("new_sha") == cur.get("new_sha") and w.get("command_id") == cur.get("command_id")
+    path = _health_witness_path(d)
+    primary = _open_witness_safely(path)
+    if not (isinstance(primary, dict) and primary.get("checkout") == os.path.abspath(d)):
+        primary = None
+    rel = [(cp, w) for cp, w in claims if relevant(w)]
+    if rel:
+        best_path, best = min(rel, key=lambda cw: _witness_rank(cw[1]))
+        if primary is None or not relevant(primary) or _witness_rank(best) < _witness_rank(primary):
+            if primary is not None and relevant(primary):
+                return            # keep both rather than overwrite same-update evidence; selection ranks them
+            try:
+                os.replace(best_path, path)    # the primary held nothing for the current update
+            except OSError:
+                return
+            if not (_fsync_dir(path) and _witness_dir_durable(os.path.dirname(path))):
+                return
+            primary = best
+    if primary is None or not relevant(primary):
+        return                                 # no witness for the current update in place — keep everything
+    for cpath, w in _witness_claims(d):
+        if not relevant(w):                    # only OTHER updates' copies are stale
+            try:
+                os.remove(cpath)
+            except OSError:
+                pass
+
+
+def _clear_health_witness(d):
+    try:
+        os.remove(_health_witness_path(d))
+    except OSError:
+        pass
+    for cpath, _w in _witness_claims(d):             # and any preserved moved-aside copies (round 17)
+        try:
+            os.remove(cpath)
+        except OSError:
+            pass
+
+
+UPDATE_LOCK_FILE = ".scouter-update.lock"   # cross-process, checkout-scoped update lock (round 7)
+UPDATE_STARTUP_LOCK_SECS = 30               # startup waits this long for another process's recovery step
+
+
+class _CheckoutLock:
+    """An advisory lock SCOPED TO ONE CHECKOUT and shared ACROSS PROCESSES (finding #3, round 7):
+    fcntl.flock on a lock file inside the checkout, so two agent processes on the same checkout — not
+    just two threads of one — can never run overlapping update transactions or recovery steps.
+
+    After entering: `.acquired` → held; `.contended` → another holder kept it past `timeout`;
+    `.unavailable` → the lock file could not even be opened (e.g. the checkout is not writable). Callers
+    that only WRITE state proceed when unavailable (those writes fail on their own and recovery logic
+    already handles that); callers that would CHANGE the checkout refuse."""
+
+    def __init__(self, d, timeout=0.0):
+        self.path = os.path.join(d, UPDATE_LOCK_FILE)
+        self.timeout = timeout
+        self.fd = None
+        self.acquired = self.contended = self.unavailable = False
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            self.unavailable = True
+            return self
+        deadline = time.time() + max(0.0, self.timeout)
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.acquired = True
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    self.contended = True
+                    return self
+                time.sleep(0.05)
+
+    def __exit__(self, *_exc):
+        if self.fd is not None:
+            if self.acquired:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        return False
+
+
+def _read_head(d):
+    """(True, sha) when git can establish HEAD, else (False, "")."""
+    try:
+        rc, head, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "rev-parse", "HEAD"], timeout=10)
+    except Exception:  # noqa: BLE001
+        return False, ""
+    head = (head or "").strip()
+    return (rc == 0 and bool(head)), (head if rc == 0 else "")
+
+
+def _witness_state(d, st):
+    """Round 9: ONE witness check for every rollback decision. Returns (verdict, witness):
+      "protects" — a valid witness matches this record's update AND HEAD is that update's commit;
+      "unknown"  — the witness matches this update but git cannot establish HEAD right now. That is NOT a
+                   mismatch: callers DEFER (no rollback, no boot counting) rather than proceed;
+      "none"     — no matching witness, or HEAD has demonstrably moved off the update's commit."""
+    if not st:
+        return "none", None
+    cands = [w for _p, w in _matching_witnesses(d, st)]   # primary AND preserved copies (round 18)
+    if not cands:
+        return "none", None
+    w = min(cands, key=_witness_rank)
+    if _stage_state(st) in ("rolling_back", "rollback_failed"):
+        # Round 19: apply the eligibility rules to EVERY candidate before choosing one — a newer witness that
+        # can't stop a rollback must never stand in for an earlier one that can.
+        decided = st.get("rollback_decided_rev")
+        eligible = [c for c in cands
+                    if isinstance(decided, int) and isinstance(c.get("source_rev"), int)
+                    and c["source_rev"] < decided and c.get("source_state") == "probation"
+                    and c.get("locked") is True]
+        if not eligible:
+            return "none", None
+        w = min(eligible, key=_witness_rank)
+        # Round 10: a recorded rollback decision is overridden ONLY by a healthy decision made BEFORE it —
+        # a witness derived from an earlier record revision. One created afterwards (e.g. by a late retry)
+        # is ignored, and so is any witness whose ordering can't be established.
+        # Round 11: and only by one written while HOLDING the checkout lock. The decision is persisted under
+        # that same lock before any reset, so a locked witness from an earlier revision really was decided
+        # first; an unlocked witness can't establish that and never overrides a rollback.
+        decided, src = st.get("rollback_decided_rev"), w.get("source_rev")
+        if not (isinstance(decided, int) and isinstance(src, int) and src < decided
+                and w.get("source_state") == "probation" and w.get("locked") is True):
+            return "none", None
+    ok, head = _read_head(d)
+    if not ok:
+        return "unknown", w
+    return ("protects" if head == str(st.get("new_sha")) else "none"), w
+
+
+def _publish_blocker(d, st, expected_sha):
+    """Why a HEALTHY outcome must NOT be published right now (round 9), checked under the checkout lock:
+    a completed (or failed) rollback is terminal and is never overwritten by a late health result, and
+    the checkout must still be running the update's commit. Returns None when publication may proceed,
+    else one of "rolled_back" (terminal — stop), "head_moved" (stop), "head_unknown" (retry later)."""
+    if st is not None and _stage_state(st) in ("rolling_back", "rolled_back", "rollback_failed"):
+        return "rolled_back"
+    want = expected_sha or (st or {}).get("new_sha")
+    if want:
+        ok, head = _read_head(d)
+        if not ok:
+            return "head_unknown"
+        if head != str(want):
+            return "head_moved"
+    return None
+
+
+def _healthy_durable(d, st):
+    """Is this visible HEALTHY record known to be DURABLE (rounds 13-14)? A rename makes the record visible
+    before its directory is synced, so `state == "healthy"` on disk is not proof by itself. Durable means
+    THIS process has seen a successful directory sync for exactly this record revision — the writer's own,
+    or one performed here. Serialized with the writer, so a check during a write waits for its outcome.
+    A fresh process has verified nothing, so it syncs before trusting anything it finds on disk. Until it
+    returns True callers report `protected`, never `healthy`. Round 15: durability and record identity are
+    keyed by the record's unique, persisted write_id — never its revision. Round 16: read-only with respect
+    to witnesses."""
+    path = os.path.abspath(_update_stage_path(d))
+    with _STAGE_IO_LOCK:                       # serialized with the writer's rename + sync (round 14)
+        cur = _read_stage_record(d)            # judge the record as it is NOW, not a stale copy
+        wid = (cur or {}).get("write_id")
+        if not cur or wid != (st or {}).get("write_id"):
+            return False                       # a different write than the caller judged: not established
+        if wid is None or _STAGE_VERIFIED.get(path) != wid:
+            # Not seen synced by THIS process for THIS exact write (round 15: keyed by the unique write_id,
+            # never the revision, which repeats across updates). A fresh process sees every record this
+            # way. A record with no write_id is synced on every check and never cached.
+            if not _fsync_dir(path):
+                return False
+            if wid is not None:
+                _STAGE_VERIFIED[path] = wid
+    # Round 16: this check NEVER deletes a witness — check-ins call it, and they hold no cross-process lock.
+    # Witnesses are retired only by _retire_witness, from paths holding the checkout lock.
+    return True
+
+
+def _retire_witness(d, rec, require_durable=True):
+    """Retire the health witness for exactly `rec`'s update (round 16). Call ONLY while holding the
+    cross-process checkout lock. Revalidates at deletion time: the CURRENT record must still be that update
+    (and, when require_durable, a HEALTHY record already verified durable), and the witness is removed by an
+    atomic compare-and-delete — renamed aside first, deleted only if it is that update's witness, otherwise
+    put back (never over a newer witness). A witness another update wrote is therefore never removed."""
+    cur = _read_stage_record(d)
+    if not cur or not rec or cur.get("new_sha") != rec.get("new_sha") or cur.get("command_id") != rec.get("command_id"):
+        return False                            # the record moved on — leave whatever witness exists
+    if require_durable and not (_stage_state(cur) == "healthy" and _healthy_durable(d, cur)):
+        return False                            # publication not established — keep the evidence
+    _recover_witness_claims(d)                  # first restore any preserved copy (round 17)
+    path = _health_witness_path(d)
+    claim = "%s.retire-%s" % (path, uuid.uuid4().hex)
+    try:
+        os.replace(path, claim)                 # atomically take it out of play
+    except OSError:
+        return False                            # nothing to retire
+    w = _open_witness_safely(claim)             # same descriptor-level checks as the reader (round 17)
+    mine = (isinstance(w, dict) and w.get("checkout") == os.path.abspath(d)
+            and w.get("new_sha") == rec.get("new_sha") and w.get("command_id") == rec.get("command_id"))
+    if mine:
+        try:
+            os.remove(claim)
+        except OSError:
+            pass
+        return True
+    # Not ours: put it back without overwriting a newer witness. Delete the moved-aside copy ONLY once it is
+    # back in place — if the restore fails (ENOSPC, EEXIST …) the copy is KEPT, and stays discoverable via
+    # _read_health_witness / _recover_witness_claims (round 17).
+    try:
+        os.link(claim, path)
+    except OSError:
+        return False
+    try:
+        os.remove(claim)
+    except OSError:
+        pass
+    return False
+
+
+def _published_matches(d, expected_sha, command_id):
+    """Re-read the record: is a HEALTHY outcome for exactly this update actually on disk? (round 9)"""
+    st = _read_stage_record(d)
+    return bool(st and _stage_state(st) == "healthy" and _owns_record(st, expected_sha, command_id)
+                and _healthy_durable(d, st))
+
+
+def _healthy_record(st, healthy_at=None):
+    rec = dict(st)
+    rec["state"], rec["healthy_at"] = "healthy", float(healthy_at or time.time())
+    rec.pop("rollback_failed", None)
+    return rec
+
+
+def _publish_or_protect(d, st):
+    """Record a HEALTHY decision. Returns "published" when the terminal outcome is on disk (the evidence
+    the Mesh needs), "protected" when it could not be published but the update is safe from rollback
+    (a witness outside the checkout, or — last resort — no probation record left to count against), or
+    "" when neither could be achieved. Caller holds the checkout lock (or it is unavailable)."""
+    if st is None:
+        return "published"                     # no record to publish against (nothing pending)
+    if _write_stage_record(d, _healthy_record(st)):
+        _retire_witness(d, st)                 # caller holds the checkout lock (round 16)
+        return "published"
+    if _write_health_witness(d, st, locked=True):
+        return "protected"                     # record kept, so publication can still complete later
+    if staged_update_clear(d):
+        return "protected"
+    return ""
+
+
+def staged_update_mark_healthy(d, expected_sha=None, health_ok=None, command_id=None):
+    """Record a staged update as HEALTHY once BOTH hold: we are running the staged commit, and the agent
+    reports healthy. Returns "published" / "protected" / "" (see _publish_or_protect) — truthy whenever
+    the update is safe from rollback, but only "published" means the outcome is reported.
+
+    `health_ok` is optional: a caller that has ALREADY probed health passes None so the update is judged
+    on that one probe result, not a second probe that a transient miss could fail (round 3). Returns ""
+    without acting when the record now belongs to a different update (round 6), or when another process
+    holds the checkout lock (the caller retries)."""
+    if expected_sha:
+        try:
+            rc, head, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "rev-parse", "HEAD"], timeout=10)
+        except Exception:  # noqa: BLE001
+            return ""
+        if rc != 0 or (head or "").strip() != str(expected_sha):
+            return ""           # not running the staged commit — do not confirm
+    if callable(health_ok):
+        try:
+            if not health_ok():
+                return ""       # process is up but not serving healthy yet — do not confirm
+        except Exception:  # noqa: BLE001
+            return ""
+    with _CheckoutLock(d, timeout=10) as lk:
+        if lk.contended:
+            return ""
+        st = _read_stage_record(d)
+        if st is not None and not _owns_record(st, expected_sha, command_id):
+            return ""           # another update owns the record now — never confirm someone else's update
+        if st is not None and _stage_state(st) == "healthy":
+            if _healthy_durable(d, st):
+                if lk.acquired:
+                    _retire_witness(d, st)     # only with the checkout lock held (round 16)
+                return "published"
+            # Visible but not durable (round 13): stay protected; keep (or create) the witness.
+            return "protected" if (_read_health_witness(d, st) is not None
+                                   or _write_health_witness(d, st, locked=lk.acquired)) else ""
+        if st is None:
+            return ""           # no record to publish against — nothing is confirmed (round 9)
+        if not lk.acquired:
+            # Round 8: without the lock, change nothing in the checkout. The decision is still protected
+            # by the witness, which lives OUTSIDE the checkout; publication is retried later.
+            if _stage_state(st) in ("rolling_back", "rolled_back", "rollback_failed"):
+                return ""
+            return "protected" if _write_health_witness(d, st) else ""      # unlocked: probation-only protection
+        if _publish_blocker(d, st, expected_sha):
+            # Round 9: rolled back meanwhile (terminal — never overwritten), or HEAD moved / unreadable.
+            return ""
+        r = _publish_or_protect(d, st)
+        if r == "published" and not _published_matches(d, expected_sha, command_id):
+            return ""
+        return r
+
+
+def _republish_healthy(d, snapshot, expected_sha=None, command_id=None):
+    """Retry PUBLISHING an already-decided healthy outcome (round 7). Works from the snapshot taken when
+    the decision was made, so it can recreate the record even if the marker had to be dropped as a last
+    resort. Round 9: re-checks HEAD under the lock, never overwrites a completed rollback, and reports
+    "published" only after re-reading a saved, matching healthy record. Returns "published",
+    "superseded", "rolled_back", "head_moved", "no_record", or "" (try again later)."""
+    with _CheckoutLock(d, timeout=10) as lk:
+        st = _read_stage_record(d)
+        if not lk.acquired:
+            # Round 8: no lock → no record change. Keep the witness in place and try again later.
+            if (lk.unavailable and st is not None and _owns_record(st, expected_sha, command_id)
+                    and _stage_state(st) == "probation" and _read_health_witness(d, st) is None):
+                _write_health_witness(d, st)        # only for an update still on probation (round 10)
+            return ""
+        if st is not None and not _owns_record(st, expected_sha, command_id):
+            return "superseded"
+        if st is not None and _stage_state(st) == "healthy":
+            if _healthy_durable(d, st):        # syncs the directory again if durability wasn't established
+                _retire_witness(d, st)         # under the checkout lock (round 16)
+                return "published"
+            if _read_health_witness(d, st) is None:
+                _write_health_witness(d, st, locked=True)
+            return ""                           # still protected — retry (round 13)
+        base = st if st is not None else snapshot
+        if base is None:
+            return "no_record"                  # nothing to publish — NEVER reported as confirmed (round 9)
+        blocker = _publish_blocker(d, st, expected_sha or base.get("new_sha"))
+        if blocker == "rolled_back":
+            _retire_witness(d, base, require_durable=False)   # the update was undone — its witness is stale
+            return "rolled_back"
+        if blocker == "head_moved":
+            return "head_moved"
+        if blocker == "head_unknown":
+            return ""                           # can't prove we still run the update — retry later
+        if _write_stage_record(d, _healthy_record(base)) and _published_matches(
+                d, expected_sha or base.get("new_sha"), command_id or base.get("command_id")):
+            _retire_witness(d, base)
+            return "published"
+        if st is not None and _read_health_witness(d, st) is None:
+            _write_health_witness(d, st, locked=True)   # keep the rollback protection in place while we retry
+        return ""
+
+
+def _rollback_checkout(d, prev):
+    """Reset the checkout to `prev` and CONFIRM the restore: git must exit 0 AND HEAD must then equal
+    `prev`. Returns (ok, detail). A rollback is never assumed to have worked (finding #3, round 3)."""
+    if not prev:
+        return False, "no previous commit recorded in the rollback record"
+    try:
+        rc, out, err = run(["git", "-C", d, "-c", "safe.directory=" + d, "reset", "--hard", prev],
+                           timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return False, "git reset could not run: " + str(e)[:160]
+    if rc != 0:
+        return False, "git reset failed: " + ((err or out or "").strip()[:160] or "rc=%d" % rc)
+    try:
+        rc2, head, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "rev-parse", "HEAD"], timeout=10)
+    except Exception as e:  # noqa: BLE001
+        return False, "could not confirm the restored HEAD: " + str(e)[:160]
+    head = (head or "").strip()
+    if rc2 != 0 or head != str(prev):
+        return False, "HEAD is %s after reset, expected %s" % (head[:12] or "?", str(prev)[:12])
+    return True, "restored %s" % str(prev)[:12]
+
+
+UPDATE_OUTCOME_NOTE_SECS = 7 * 86400        # how long a terminal outcome (healthy / rolled_back) stays reported
+
+
+def _record_rollback_done(d, st, detail):
+    """A rollback that git CONFIRMED is kept as a 'rolled_back' note (round 4) rather than deleted, so the
+    host keeps reporting that its last update was rolled back — otherwise the Mesh would see "no pending
+    update" and could mark a failed update as successful. The next update overwrites it; startup expires it."""
+    st = dict(st)
+    st["state"], st["rolled_back_at"], st["rollback_detail"] = "rolled_back", time.time(), str(detail)[:300]
+    st.pop("rollback_failed", None)
+    if not _write_stage_record(d, st):
+        # Round 5: KEEP the prior record. Deleting it would erase the evidence that distinguishes this
+        # recovery from a successful upgrade. Startup sees HEAD already restored to prev_sha and records
+        # the outcome then.
+        try:
+            sys.stderr.write("  ⚠ rolled back to %s but could not record that outcome yet; the prior "
+                             "update record is kept and the outcome will be recorded at next start.\n"
+                             % str(st.get("prev_sha"))[:12])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _persist_rollback_decision(d, st):
+    """Round 11: make the rollback DECISION durable — under the checkout lock, BEFORE git reset starts.
+    The record moves to `rolling_back` and is stamped with the revision at which the rollback was decided,
+    so nothing that happens while the reset runs (a health retry, a witness) can be mistaken for evidence
+    that predates the decision. Returns the persisted record, or None if it could not be saved — in which
+    case the caller must NOT start the reset."""
+    rec = dict(st)
+    if not rec.get("rollback_decided_rev"):
+        rec["rollback_decided_rev"] = int(rec.get("rev") or 0) + 1     # the rev this write will carry
+    rec["state"], rec["rollback_started_at"] = "rolling_back", time.time()
+    if not _write_stage_record(d, rec):
+        return None
+    persisted = _read_stage_record(d)
+    return persisted if (persisted and _stage_state(persisted) == "rolling_back") else None
+
+
+def _record_rollback_failure(d, st, detail):
+    """Keep the rollback record (never delete it on a failed rollback) and note the failure in it, so
+    recovery is retried and the failure is reported."""
+    st = dict(st)
+    if not st.get("rollback_decided_rev"):
+        # The revision this write will carry: the point at which the rollback was DECIDED (round 10). A
+        # health witness derived from any later revision cannot override this decision.
+        st["rollback_decided_rev"] = int(st.get("rev") or 0) + 1
+    st["state"] = "rollback_failed"
+    st["rollback_failed"] = True
+    st["rollback_error"] = str(detail)[:300]
+    st["rollback_attempts"] = int(st.get("rollback_attempts") or 0) + 1
+    st["rollback_failed_at"] = time.time()
+    _write_stage_record(d, st)
+    try:
+        sys.stderr.write("  ⚠ staged-update rollback FAILED (%s). The update is still active; the "
+                         "rollback record is kept and recovery will be retried.\n" % detail)
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -25883,34 +27373,307 @@ def staged_update_confirm_or_rollback(d):
     """Called once at startup. Counts this boot against a pending staged update; if the new version has
     restarted too many times without ever confirming healthy, it is assumed broken and the checkout is
     reset to the previous commit. Returns None (no pending update), {'action':'watching'} (still on
-    probation), or {'action':'rolled_back', ...} (caller should re-exec to load the restored code)."""
-    p = _update_stage_path(d)
-    try:
-        with open(p) as f:
-            st = json.load(f)
-    except (OSError, ValueError):
+    probation), {'action':'rolled_back', ...} (restore CONFIRMED — caller re-execs the restored code),
+    {'action':'rollback_failed', ...} (git could not restore; the record is KEPT and the next boot retries —
+    the caller must not re-exec as if it had worked), or {'action':'busy'} (another process holds this
+    checkout's update lock and is handling recovery — do nothing).
+
+    Round 7: an automatic, COUNT-based rollback happens only when the incremented boot count has been made
+    DURABLE first. If it can't be persisted, the count is not evidence of anything — the update stays on
+    probation and the live health watch (which judges real probes) decides instead."""
+    with _CheckoutLock(d, timeout=UPDATE_STARTUP_LOCK_SECS) as lk:
+        if lk.contended:
+            return {"action": "busy"}
+        if not lk.acquired:
+            # Round 8: no lock, no changes — neither git nor the update record is touched. (Nothing is
+            # counted either, so a crash loop can't trigger a rollback without the lock.)
+            return {"action": "lock_unavailable",
+                    "detail": "could not open %s" % os.path.join(d, UPDATE_LOCK_FILE)}
+        return _confirm_or_rollback_locked(d)
+
+
+def _honor_witness(d, st, w):
+    """Honor a witnessed HEALTHY decision (caller holds the checkout lock). Round 8: report "confirmed" only
+    if the outcome is actually PUBLISHED now; otherwise "protected" — still safe from rollback, still
+    visible as unpublished, and the service schedules a publication-only retry."""
+    base = {"new_sha": st.get("new_sha"), "prev_sha": st.get("prev_sha"), "command_id": st.get("command_id")}
+    if _write_stage_record(d, _healthy_record(st, w.get("healthy_at"))):
+        _retire_witness(d, st)                 # caller holds the checkout lock (round 16)
+        return dict(base, action="confirmed")
+    return dict(base, action="protected")
+
+
+def _promotable_witness(d, st, head_now):
+    """A witness that proves THIS record's update was already decided healthy (round 6)."""
+    w = _read_health_witness(d, st)
+    new = st.get("new_sha")
+    return bool(w and new and head_now == str(new) and w.get("new_sha") == new
+                and w.get("command_id") == st.get("command_id")), w
+
+
+def _confirm_or_rollback_locked(d):
+    _recover_witness_claims(d)                 # restore this update's preserved witness first (round 18)
+    st = _read_stage_record(d)
+    if st is None:
         return None
-    st["boots"] = int(st.get("boots", 0)) + 1
-    if st["boots"] > UPDATE_MAX_BOOTS:
-        prev, ok = st.get("prev_sha"), False
-        if prev:
-            try:
-                rc, _, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "reset", "--hard", prev],
-                               timeout=60)
-                ok = (rc == 0)
-            except Exception:  # noqa: BLE001
-                ok = False
-        try:
-            os.remove(p)
-        except OSError:
-            pass
-        return {"action": "rolled_back", "ok": ok, "prev_sha": prev, "boots": st["boots"]}
+    state = _stage_state(st)
+    # Round 4: honor a recorded recovery state BEFORE any boot counting.
+    if state == "rolled_back":
+        # A completed rollback, kept only as a report. Nothing to watch or count.
+        if time.time() - float(st.get("rolled_back_at") or 0) > UPDATE_OUTCOME_NOTE_SECS:
+            staged_update_clear(d)
+        return {"action": "rolled_back_earlier", "prev_sha": st.get("prev_sha")}
+    if state == "healthy":
+        # Probation already confirmed the update. The record is its retained terminal outcome (evidence
+        # for the Mesh): never count a boot against it; just expire it eventually.
+        if not _healthy_durable(d, st):
+            # Round 13: the healthy record is visible but its durability was never established — report
+            # protected (publication retry scheduled), not confirmed.
+            return {"action": "protected", "new_sha": st.get("new_sha"), "prev_sha": st.get("prev_sha"),
+                    "command_id": st.get("command_id")}
+        _retire_witness(d, st)                 # startup holds the checkout lock (round 16)
+        if time.time() - float(st.get("healthy_at") or 0) > UPDATE_OUTCOME_NOTE_SECS:
+            staged_update_clear(d)
+        return {"action": "confirmed", "new_sha": st.get("new_sha"), "prev_sha": st.get("prev_sha")}
+    if state in ("rollback_failed", "rolling_back"):
+        # A rollback was already decided and failed — or was in progress when the agent stopped (round 11).
+        # Retry the RESTORE now — do not fall back into ordinary probation, where a healthy probe could
+        # confirm the candidate that was meant to go.
+        prev = st.get("prev_sha")
+        verdict, w = _witness_state(d, st)
+        if verdict == "protects":
+            return _honor_witness(d, st, w)          # decided healthy elsewhere — never undo it (round 8)
+        if verdict == "unknown":
+            # Round 9: the witness matches but HEAD can't be read — defer; never reset on a failed read.
+            return {"action": "rollback_deferred", "prev_sha": prev, "new_sha": st.get("new_sha"),
+                    "command_id": st.get("command_id"),
+                    "detail": "health witness present but HEAD could not be read"}
+        ok_h, head_now = _read_head(d)
+        if ok_h and prev and head_now == str(prev):
+            # Already back on the previous commit (the reset completed before the agent stopped, but its
+            # outcome wasn't recorded). Record it — no second reset, no re-exec needed.
+            _record_rollback_done(d, st, "restored %s (outcome recorded at startup)" % str(prev)[:12])
+            return {"action": "rolled_back_earlier", "prev_sha": prev}
+        decided = _persist_rollback_decision(d, st)       # keeps the ORIGINAL decision revision (round 11)
+        if decided is None:
+            return {"action": "rollback_deferred", "prev_sha": prev, "new_sha": st.get("new_sha"),
+                    "command_id": st.get("command_id"),
+                    "detail": "the rollback could not be re-marked in progress before resetting"}
+        st = decided
+        ok, detail = _rollback_checkout(d, prev)
+        if not ok:
+            _record_rollback_failure(d, st, detail)
+            return {"action": "rollback_failed", "ok": False, "prev_sha": prev,
+                    "boots": int(st.get("boots") or 0), "detail": detail}
+        _record_rollback_done(d, st, detail)
+        return {"action": "rolled_back", "ok": True, "prev_sha": prev,
+                "boots": int(st.get("boots") or 0), "detail": detail}
+    prev, new = st.get("prev_sha"), st.get("new_sha")
     try:
-        with open(p, "w") as f:
-            json.dump(st, f)
-    except OSError:
-        pass
-    return {"action": "watching", "boots": st["boots"]}
+        rc_h, head_now, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "rev-parse", "HEAD"],
+                                timeout=10)
+    except Exception:  # noqa: BLE001
+        rc_h, head_now = 1, ""
+    head_now = (head_now or "").strip() if rc_h == 0 else ""
+    verdict, w = _witness_state(d, st)
+    if verdict == "unknown":
+        # Round 9: a matching witness but HEAD unreadable — never count a boot or roll back on that. The
+        # update stays protected; publication (which re-checks HEAD under the lock) is retried.
+        return {"action": "protected", "new_sha": new, "prev_sha": prev, "command_id": st.get("command_id"),
+                "detail": "health witness present but HEAD could not be read"}
+    if verdict == "protects":
+        # Round 6: this update was already decided HEALTHY, but neither the outcome nor marker removal
+        # could be written at the time. Honor that decision — never count a boot against it.
+        return _honor_witness(d, st, w)
+    if prev and new and prev != new:
+        if head_now and head_now == str(prev):
+            # Already restored to the previous commit (a rollback whose outcome couldn't be written,
+            # round 5). Record the outcome now instead of putting the old code on probation.
+            _record_rollback_done(d, st, "restored %s (outcome recorded at startup)" % str(prev)[:12])
+            return {"action": "rolled_back_earlier", "prev_sha": prev}
+    st["boots"] = int(st.get("boots", 0)) + 1
+    durable = _write_stage_record(d, st)        # persist the count BEFORE acting on it (round 7)
+    watching = {"action": "watching", "boots": st["boots"], "new_sha": new, "prev_sha": prev,
+                "command_id": st.get("command_id")}
+    if st["boots"] > UPDATE_MAX_BOOTS:
+        if not durable:
+            # The increment is not on disk, so the boot count proves nothing (and a healthy decision may
+            # exist that we also could not persist). Never roll back on it; let live probes decide.
+            try:
+                sys.stderr.write("  ⚠ staged update reached its restart limit but its state could not be "
+                                 "saved; NOT rolling back automatically — the live health check decides.\n")
+            except Exception:  # noqa: BLE001
+                pass
+            return dict(watching, rollback_deferred="boot count could not be persisted")
+        decided = _persist_rollback_decision(d, st)       # durable decision BEFORE the reset (round 11)
+        if decided is None:
+            return dict(watching, rollback_deferred="rollback decision could not be persisted")
+        st = decided
+        ok, detail = _rollback_checkout(d, prev)
+        if not ok:
+            _record_rollback_failure(d, st, detail)
+            return {"action": "rollback_failed", "ok": False, "prev_sha": prev, "boots": st["boots"],
+                    "detail": detail}
+        _record_rollback_done(d, st, detail)
+        return {"action": "rolled_back", "ok": True, "prev_sha": prev, "boots": st["boots"],
+                "detail": detail}
+    return watching
+
+
+def staged_update_force_rollback(d, reexec_cb=None, expected_sha=None, command_id=None):
+    """Actively undo a staged update whose health probation never succeeded: reset the checkout to the
+    recorded previous commit and, ONLY once git confirms the restore, record the outcome and (via
+    reexec_cb) re-exec into the restored code. On a failed restore the record is KEPT with the error,
+    nothing is re-executed, and the failure is returned (finding #3, round 3). Holds the checkout lock
+    shared across processes (round 7). Returns {'ok', 'detail'}; never raises."""
+    with _CheckoutLock(d, timeout=10) as lk:
+        if not lk.acquired:
+            # Round 8: never change git or the update record without HOLDING the lock — not when another
+            # process has it, and not when the lock file can't even be opened.
+            return {"ok": False, "busy": True,
+                    "detail": ("busy: another process holds this checkout's update lock" if lk.contended
+                               else "lock unavailable: could not open this checkout's update lock — "
+                                    "not changing git or the update record")}
+        st = _read_stage_record(d)
+        if st is None:
+            return {"ok": False, "detail": "no rollback record"}
+        if not _owns_record(st, expected_sha, command_id):
+            return {"ok": False, "detail": "superseded: the update record belongs to a different update"}
+        if _stage_state(st) == "healthy":
+            return {"ok": False, "detail": "not rolled back: this update was already confirmed healthy"}
+        if _stage_state(st) == "rolled_back":
+            return {"ok": False, "detail": "already rolled back"}
+        verdict, w = _witness_state(d, st)
+        if verdict == "unknown":
+            # Round 9: a matching witness but git can't establish HEAD — DEFER. A failed read is not a
+            # mismatch, and a reset now could undo an update already decided healthy.
+            return {"ok": False, "busy": True,
+                    "detail": "deferred: a health witness matches this update but HEAD could not be read"}
+        if verdict == "protects":
+            # Round 8 (P1): the record still says probation, but a valid witness shows this update was
+            # already decided HEALTHY. Never roll it back — publish that outcome instead, if we can.
+            _honor_witness(d, st, w)
+            return {"ok": False, "detail": "not rolled back: a health witness shows this update was "
+                                           "already decided healthy"}
+        decided = _persist_rollback_decision(d, st)       # durable decision BEFORE the reset (round 11)
+        if decided is None:
+            return {"ok": False, "busy": True,
+                    "detail": "deferred: the rollback decision could not be persisted before resetting"}
+        st = decided
+        ok, detail = _rollback_checkout(d, st.get("prev_sha"))
+        if not ok:
+            _record_rollback_failure(d, st, detail)
+            return {"ok": False, "detail": detail}
+        _record_rollback_done(d, st, detail)
+    if callable(reexec_cb):
+        try:
+            reexec_cb()
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "detail": detail}
+
+
+UPDATE_PUBLISH_RETRY_MAX_SECS = 600         # publication-only retry backs off to this interval …
+UPDATE_PUBLISH_RETRY_HORIZON = 24 * 3600    # … and keeps trying this long (the witness keeps it safe meanwhile)
+
+
+def staged_update_publish_retry(d, expected_sha, command_id=None, interval=UPDATE_HEALTH_INTERVAL,
+                                horizon=UPDATE_PUBLISH_RETRY_HORIZON, max_interval=UPDATE_PUBLISH_RETRY_MAX_SECS,
+                                snapshot=None):
+    """Publication-ONLY retry (round 8) for an update already decided healthy whose terminal outcome could not
+    be saved. It never probes and never rolls back: it only keeps trying to publish the outcome, with
+    backoff, so the Mesh receives it once storage recovers while the service keeps running. Gives up after
+    `horizon` (the witness still protects the update; the next start retries)."""
+    deadline = time.time() + max(0.0, horizon)
+    wait = max(0.0, interval)
+    while True:
+        # Round 9: the decision-time SNAPSHOT rides along, so the record can be recreated even if the
+        # marker was dropped as a last resort; "confirmed" means a saved, matching outcome was re-read.
+        r = _republish_healthy(d, snapshot, expected_sha, command_id)
+        if r == "published":
+            return {"action": "confirmed"}
+        if r in ("superseded", "rolled_back", "head_moved"):
+            return {"action": r}
+        if r == "no_record":
+            return {"action": "unpublished", "detail": "no update record or snapshot to publish"}
+        if time.time() + wait > deadline:
+            return {"action": "protected"}
+        try:
+            time.sleep(wait)
+        except Exception:  # noqa: BLE001
+            return {"action": "protected"}
+        wait = min(max_interval, max(wait * 2, 1.0))
+
+
+def staged_update_watch_then_publish(d, expected_sha, health_ok, reexec_cb=None, command_id=None, **kw):
+    """The service's probation thread: the health watch, and — if it decided HEALTHY but could not publish
+    the outcome — a hand-off to the publication-only retry instead of giving up (round 8)."""
+    res = staged_update_health_watch(d, expected_sha, health_ok, reexec_cb, command_id=command_id, **kw)
+    if res.get("action") in ("healthy_protected", "healthy_unconfirmed"):
+        return staged_update_publish_retry(d, expected_sha, command_id=command_id,
+                                           snapshot=res.get("snapshot"))   # carried through (round 9)
+    return res
+
+
+def staged_update_health_watch(d, expected_sha, health_ok, reexec_cb=None,
+                               probes=UPDATE_HEALTH_PROBES, interval=UPDATE_HEALTH_INTERVAL,
+                               command_id=None, record_retries=UPDATE_RECORD_RETRIES):
+    """Bounded health probation for ONE staged update. Probe up to `probes` times, one probe per attempt.
+    Every attempt first checks it still OWNS the record (round 6) — same full commit and command id — and
+    stops if a different update has taken it. The first healthy probe while running the staged commit is
+    the HEALTHY DECISION. From then on the update is never rolled back. If the outcome could not be
+    PUBLISHED (only protected by a witness, or by dropping the marker), publication is retried — round 7:
+    protection is not publication, and the Mesh needs the published outcome. Only if no probe is ever
+    healthy is the update actively rolled back, after re-checking ownership. Returns a dict."""
+    saw_healthy, snapshot, protected = False, None, False
+    for _ in range(max(1, probes)):
+        try:
+            time.sleep(interval)
+        except Exception:  # noqa: BLE001
+            return {"action": "interrupted"}
+        st = _read_stage_record(d)
+        if st is not None and not _owns_record(st, expected_sha, command_id):
+            return {"action": "superseded"}
+        try:
+            rc, head, _ = run(["git", "-C", d, "-c", "safe.directory=" + d, "rev-parse", "HEAD"],
+                              timeout=10)
+        except Exception:  # noqa: BLE001
+            rc, head = 1, ""
+        if expected_sha and (rc != 0 or (head or "").strip() != str(expected_sha)):
+            return {"action": "head_drifted"}   # not running the staged commit — boot counter owns this
+        try:
+            healthy = (not callable(health_ok)) or bool(health_ok())
+        except Exception:  # noqa: BLE001
+            healthy = False
+        if healthy:
+            saw_healthy, snapshot = True, st
+            r = staged_update_mark_healthy(d, expected_sha, None, command_id=command_id)
+            if r == "published":
+                return {"action": "confirmed"}
+            protected = (r == "protected")
+            break                               # decided healthy — now only PUBLICATION remains
+    if saw_healthy:
+        for _ in range(max(0, record_retries)):
+            try:
+                time.sleep(interval)
+            except Exception:  # noqa: BLE001
+                break
+            r = _republish_healthy(d, snapshot, expected_sha, command_id)
+            if r == "published":
+                return {"action": "confirmed"}
+            if r in ("superseded", "rolled_back", "head_moved"):
+                return {"action": r}            # never publish over a rollback or a moved checkout (round 9)
+            if r == "no_record":
+                return {"action": "unpublished"}
+        # Decided healthy; never rolled back for an I/O failure. "protected" = startup will honor the
+        # decision (witness) even though the outcome is not yet published.
+        return {"action": "healthy_protected" if protected else "healthy_unconfirmed",
+                "snapshot": snapshot}
+    res = staged_update_force_rollback(d, reexec_cb, expected_sha=expected_sha, command_id=command_id)
+    if res.get("busy"):
+        return {"action": "rollback_deferred", "detail": res.get("detail")}
+    return {"action": "rolled_back" if res.get("ok") else "rollback_failed", "detail": res.get("detail")}
+
 
 SERVICE_CONTROL_FLAGS = {"--install-service", "--uninstall-service", "--service-status",
                          "--restart-service", "--purge", "--force", "--yes", "--no-migrate",
@@ -26808,14 +28571,27 @@ def main():
     _checkout_dir = os.path.dirname(os.path.abspath(__file__))
     _staged = staged_update_confirm_or_rollback(_checkout_dir)
     if _staged and _staged.get("action") == "rolled_back":
+        # Only reached once git CONFIRMED the restore (reset succeeded and HEAD == prev_sha).
         print("  ⚠ the last update failed to come up after %d attempts — rolled the checkout back to the "
-              "previous version%s. Re-launching it now."
-              % (_staged.get("boots", 0), "" if _staged.get("ok") else " (git reset reported a problem — check the checkout)"))
+              "previous version (%s). Re-launching it now." % (_staged.get("boots", 0), _staged.get("detail")))
         py = sys.executable or "python3"
         try:
             os.execv(py, [py, os.path.abspath(__file__)] + sys.argv[1:])
         except Exception:  # noqa: BLE001 — fall through and keep running the current (new) code if re-exec fails
             pass
+    elif _staged and _staged.get("action") == "protected":
+        print("  ⚠ the last update was confirmed healthy, but its outcome could not be saved yet; it is "
+              "protected from rollback and saving will be retried in the background.")
+    elif _staged and _staged.get("action") == "lock_unavailable":
+        print("  ⚠ a staged update is pending, but this checkout's update lock could not be opened (%s). "
+              "Nothing was changed; fix the checkout's permissions so recovery can run." % _staged.get("detail"))
+    elif _staged and _staged.get("action") == "rollback_failed":
+        # Finding #3, round 3: a rollback that git could not complete is reported, never treated as done.
+        # The record is kept (state 'rollback_failed', surfaced on /api/health and the mesh check-in) and
+        # the restore is retried on the next boot. Keep running the current code; do not re-exec.
+        print("  ⚠ the last update failed to come up AND rolling it back FAILED (%s). Still running the "
+              "updated code; the rollback record is kept and the restore will be retried next start."
+              % _staged.get("detail"))
     if not _port_available(args.port):
         # Exit cleanly and explain, rather than failing deep inside startup. Under systemd this is a
         # non-zero exit, so the service retries every RestartSec until the port frees up.
@@ -27205,10 +28981,28 @@ def main():
     # Finding #3: the agent is now serving — if a staged update is on probation, confirming it after a
     # healthy uptime window (and not before) is the health check that commits it. Crash before this and
     # the marker survives, the boot count climbs, and a persistently-broken update is rolled back instead.
-    if _staged:
-        _ht = threading.Timer(UPDATE_HEALTHY_SECS, staged_update_mark_healthy, args=(_checkout_dir,))
-        _ht.daemon = True
-        _ht.start()
+    if _staged and _staged.get("action") == "watching":   # probation only — never after a failed rollback
+        _exp_sha = _staged.get("new_sha")
+        _hc = (lambda: _update_health_probe(args.port, __version__))
+        def _reexec_restored():
+            py = sys.executable or "python3"
+            try:
+                os.execv(py, [py, os.path.abspath(__file__)] + sys.argv[1:])
+            except Exception:  # noqa: BLE001
+                pass
+        # Bounded health probation (finding #3 re-review): confirm on the first healthy probe, or after a
+        # fixed number of failed probes actively roll the update back — never leave it on probation
+        # waiting for a restart that a serving-but-wrong process will not make.
+        threading.Thread(target=staged_update_watch_then_publish,
+                         args=(_checkout_dir, _exp_sha, _hc, _reexec_restored),
+                         kwargs={"command_id": _staged.get("command_id")},   # owns exactly this update
+                         daemon=True).start()
+    elif _staged and _staged.get("action") == "protected":
+        # Round 8: a witnessed healthy update whose outcome couldn't be published at startup — retry
+        # PUBLICATION only (no probing, no rollback) so the Mesh still receives the final outcome.
+        threading.Thread(target=staged_update_publish_retry,
+                         args=(_checkout_dir, _staged.get("new_sha")),
+                         kwargs={"command_id": _staged.get("command_id")}, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

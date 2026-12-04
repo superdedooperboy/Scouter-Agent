@@ -4,6 +4,95 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.17.2] — 2026-12-03
+
+Hardening of the 1.17.1 fleet-trust controls after an independent auditor found several present but
+not enforced end to end. Reviewed over multiple rounds; no remaining release blockers. Both agents.
+Pairs with Mesh 0.7.72.
+
+### Security
+
+- **Signed updates verify against the installed signer.** The `release-signers` anchor is captured
+  from the running version *before* anything is fetched, so a candidate can't ship its own signer.
+- **`SCOUTER_ALLOW_UNVERIFIED_UPDATE` requires an explicit affirmative.** Previously any non-empty
+  value — including `0` or `false` — disabled signature verification. Now only `1`/`true`/`yes`/`on`
+  enable it.
+- **macOS un-isolation** reports success only after the default `pf` rules are actually restored; if
+  the reload fails the host stays isolated and the failure is reported.
+
+### Self-update and recovery
+
+- The rollback record is saved durably (file and directory flushed) before an update activates; a
+  rollback decision is saved before any `git reset`; a failed restore is kept and retried.
+- Health probation of up to 5 probes; explicit update states (`probation`, `protected`, `healthy`,
+  `rolling_back`, `rollback_failed`, `rolled_back`) reported on `/api/health` and to the Mesh.
+- One update at a time per checkout, enforced across processes (`.scouter-update.lock`).
+- A healthy outcome is reported only once it is durably on disk; a fallback "health witness" lives in a
+  private `0700` directory under the system temp dir.
+- Update acknowledgments carry the full candidate commit so the Mesh can verify completion exactly.
+
+### Mesh commands
+
+- Commands are recorded before they run; one interrupted by a restart is reconciled using a receipt
+  tied to that command and never re-executed blindly.
+
+### Sensors
+
+- Structured collector health; the ESF stream (macOS) and real-time streams (Linux) restart themselves
+  and count restarts and dropped events. A stream that keeps failing is a blind spot, never "ok".
+- Linux reports real-time **process** and **file** coverage as separate sensors; partial inotify
+  coverage is a blind spot that names the unwatched directories.
+
+### Durability
+
+- Saves flush to disk (`F_FULLFSYNC` on macOS) and sync the containing directory. On a filesystem that
+  can't sync a directory, saves count as not durable unless `SCOUTER_BEST_EFFORT_DURABILITY=1`.
+
+### Known limitation
+
+- If an update passes its health check but storage fails completely before the result can be saved,
+  the restart counter can later roll that healthy update back to the previous signed release.
+
+## [1.17.1] — 2026-11-27
+
+Fleet-trust and telemetry-reliability fixes from an independent third-party review. Pairs with Mesh
+0.7.71.
+
+### Security
+
+- **Per-device credential on the Mesh wire.** Agents present a Mesh-issued, revocable device key on
+  every call; the Mesh derives host identity from it instead of a self-asserted field.
+- **Verified self-update.** The fetched commit must be signed by a pinned release key
+  (`git verify-commit` against the shipped `release-signers`) or the update is refused — fail-closed —
+  with staged, boot-counted automatic rollback. Escape hatch for air-gapped mirrors:
+  `--allow-unverified-update`. Maintainers: see [docs/release-signing.md](docs/release-signing.md).
+
+### Fixed
+
+- Per-subsystem sensor health (ok / off / blind) reported on every check-in.
+- AI-session timelines no longer misattribute tool calls past the per-session turn cap; truncated
+  sessions are flagged and transcript-derived findings labeled "reported".
+- `install.command` no longer trips `set -u` on an unset variable.
+
+## [1.17.0] — 2026-11-27
+
+### Added
+
+- **AI-agent session forensics** (opt-in, `--ai-audit`): per-prompt timelines of coding-agent
+  transcripts linked to the host activity they caused, in a new Agent Sessions view. Prompt text off by
+  default (`--ai-prompts` to capture it).
+- **Credential-read detection** for SSH keys, cloud-CLI token caches, browser login stores and
+  keychains — from path and command text only, never file contents; elevated when traced to an AI
+  agent's lineage.
+- **Persisted process lineage** frozen onto connection, listener and download alerts at detection time.
+- **Installer-package script abuse** detection (`b-pkg-script-risky`, T1546.016).
+- **Fleet deployment (MDM):** `packaging/` with a `.pkg` builder, postinstall service installer,
+  Full Disk Access profile template and per-MDM guide.
+
+### Changed
+
+- Supply chain: OpenSSF Best Practices badge; a ruff lint gate and a macOS test job in CI.
+
 ## [1.16.2] — 2026-11-20
 
 ### Console

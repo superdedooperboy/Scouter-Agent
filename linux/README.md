@@ -107,6 +107,26 @@ journalctl -u scouter-agent -f              # logs (the journal rotates them)
 Uninstalling refuses to leave containment actions in place unless you pass `--force` — once the agent
 is gone, nothing is left to reverse them — and never deletes quarantined files, which are yours.
 
+Mesh-pushed updates are verified and applied as described in
+[docs/release-signing.md](../docs/release-signing.md): signature checked against the installed
+release signer, health probation after the restart, and automatic rollback if the new version doesn't
+come up healthy.
+
+### Real-time events
+
+Two real-time sources complement the polling collectors, and since 1.17.2 they are reported as **two
+separate sensors** so one can't hide the other going dark:
+
+- **Real-time process events** — exec/exit from the kernel's netlink process connector. Needs root:
+  without `sudo` this sensor is a **blind spot** (with the reason shown), not "ok".
+- **Real-time file events** — inotify watches on persistence and drop directories. Works as your user
+  for directories you can read. If only some directories can be watched, the sensor shows **partial**
+  coverage as a blind spot and names the unwatched directories; it retries them every five minutes.
+  If none can be watched, the watcher is rebuilt with backoff rather than reported live.
+
+Both restart themselves when their stream breaks and count restarts and dropped events, which the
+Mesh's fleet Sensors view shows per host. Disable both with `--no-realtime`.
+
 ### Decoys (deception)
 
 Scouter plants **decoys** — bait credentials that no real user or service has a reason to use. Any use

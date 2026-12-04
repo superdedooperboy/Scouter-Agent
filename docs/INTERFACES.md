@@ -39,6 +39,16 @@ the [README](../README.md#options). The main groups:
 
 Run `--help` for the complete set, exact spellings, and defaults.
 
+**Environment switches for the update path.** Only an explicit `1`, `true`, `yes` or `on` enables
+either; any other value (including `0` or `false`) leaves it off.
+
+| Variable | Effect |
+|---|---|
+| `SCOUTER_ALLOW_UNVERIFIED_UPDATE` | Apply Mesh-pushed updates without a signed release (same as `--allow-unverified-update`). Trusted, manually-mirrored sources only. |
+| `SCOUTER_BEST_EFFORT_DURABILITY` | On a filesystem that can't sync a directory, treat update-path saves as durable anyway (logged as a warning). Off by default, so such saves count as not durable and rollbacks are deferred. |
+
+See [release signing](release-signing.md) for the full update flow.
+
 ## 2. Web console (input and output)
 
 The agent serves a single-page console on `http://localhost:<port>` (default `8787`). This is the

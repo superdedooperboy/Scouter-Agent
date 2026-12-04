@@ -1,33 +1,74 @@
 # Release signing & the verified self-update path
 
-Scouter agents can self-update when the fleet operator pushes an `update` command from the Mesh. That
-command does a fast-forward `git pull` in the agent's checkout and then re-execs into the new code — on
-most deployments as **root**. From the code-review of the three repos (finding #3), that path must not
-trust whatever a remote happens to serve: the agent now **verifies the pulled commit is signed by a
-pinned release key before it applies it**, and applies it as a **staged** change that **rolls back
-automatically** if the new version can't come up cleanly.
+Scouter agents can self-update when the fleet operator pushes an `update` command from the Mesh. The
+agent re-execs into the new code — on most deployments as **root** — so that path must not trust
+whatever a remote happens to serve: the agent **verifies the fetched commit is signed by a pinned
+release key before it changes a single live file**, applies it as a **staged** change, and **rolls it
+back** if the new version can't prove it is healthy.
 
 This document is the operator's setup for making that verification pass — i.e. for turning on signed
-releases as the production update path.
+releases as the production update path — and a description of what the agent does on an update.
 
-## What the agent does on an update
+## What the agent does on an update (1.17.2+)
 
-1. Record the current commit (`prev_sha`).
-2. `git pull --ff-only` (optionally from a mesh-provided HTTPS repo).
-3. **Verify** the new `HEAD` with `git verify-commit`, using the SSH allowed-signers file
-   **`release-signers`** shipped in the checkout. `git verify-commit` exits `0` only for a good
-   signature from a key that file trusts. The crypto is git's own — no third-party Python is imported
-   (the agents are standard-library only).
-4. If verification **fails**, reset the checkout back to `prev_sha` and refuse — the agent never
-   re-execs into unverified code.
-5. If it **passes**, write `update-stage.json` (prev/new commit + the new source's SHA-256) and re-exec.
-6. On the next boot, the agent confirms the staged update only after it has **served cleanly for
-   `UPDATE_HEALTHY_SECS` (90s)**. If the new version crash-loops instead, the boot counter climbs and
-   after `UPDATE_MAX_BOOTS` (3) restarts the agent **resets back to `prev_sha`** and re-execs the
-   restored, known-good version.
+1. **One update at a time.** The agent takes a lock scoped to its checkout and shared across processes
+   (`.scouter-update.lock` in the checkout). It refuses — without touching git — while another update
+   is running, while a previous update is still on health probation, or while a previous rollback is
+   in progress or has failed.
+2. **Capture the trust anchor first.** The installed `release-signers` file is copied aside *before*
+   anything is fetched, so a candidate can never ship its own signer and vouch for itself.
+3. **Fetch only** (`git fetch`, optionally from a Mesh-provided HTTPS repo). The working tree, `HEAD`
+   and branch are untouched; the candidate must be a fast-forward of the running commit.
+4. **Verify** the fetched commit with `git verify-commit` against the captured anchor. It exits `0`
+   only for a good signature from a key that file trusts. The crypto is git's own — no third-party
+   Python is imported (the agents are standard-library only). On failure nothing is applied.
+5. **Save the rollback record, then activate.** `update-stage.json` (previous and new commit, the Mesh
+   command id) is written and flushed to disk — including a sync of the checkout directory — *before*
+   the fast-forward. If it can't be saved durably, the update is refused.
+6. **Health probation.** After the re-exec the agent probes its own `/api/health` (5 probes, 20 s apart).
+   The first healthy probe while running the new commit confirms the update; the outcome is kept in the
+   record as `healthy` and reported to the Mesh, which marks the command done only on this matching,
+   durable evidence.
+7. **Rollback** happens when no probe is ever healthy, or when the agent restarts more than
+   `UPDATE_MAX_BOOTS` (3) times on probation. The decision is saved (`rolling_back`) *before* any
+   `git reset`; the restore is confirmed (`HEAD` must equal the previous commit) before it counts; a
+   restore that fails is kept as `rollback_failed` and retried at the next start — never reported as
+   done. A rollback is deferred, never guessed, when the state it would rely on can't be saved.
 
 Canary / fleet-gated (ring) rollout is intentionally **not** part of this change; this is the per-host
 verification + rollback core.
+
+### What you can see
+
+- **Update state** is reported on the agent's `/api/health` (`update_state`) and on every Mesh check-in:
+  `probation`, `protected` (passed its health check, outcome not yet saved), `healthy`, `rolling_back`,
+  `rollback_failed`, or `rolled_back`. A completed outcome stays reported for 7 days or until the next
+  update.
+- **In the Mesh console**, an update command stays pending through probation and ends `done` (verified
+  healthy), `failed` (rolled back, or the rollback failed), or **`unverified`** (no matching outcome
+  arrived). Hosts still running **1.17.1 or earlier** can't report the outcome, so their updates —
+  including the upgrade *to* 1.17.2 — always end `unverified`; check those hosts' version afterwards.
+
+### Files the update path creates
+
+- `update-stage.json` and `.scouter-update.lock` in the checkout (both git-ignored).
+- A private directory `<system temp>/scouter-update-witness-<uid>/` (mode `0700`) holding a small
+  "health witness" when a healthy result couldn't be saved in the checkout. The agent refuses to use
+  that directory if anyone else can access it.
+
+### Durability on unusual filesystems
+
+The update path flushes every save to disk and syncs the containing directory. On a filesystem that
+can't sync a directory, saves are treated as **not durable** — rollbacks are deferred rather than risk
+acting on state a power loss could undo. If you accept that risk, set
+`SCOUTER_BEST_EFFORT_DURABILITY=1` (only `1`/`true`/`yes`/`on` enable it); the agent logs a warning.
+
+### Known limitation (1.17.2)
+
+If an update passes its health check but storage fails so completely that neither the result nor the
+witness can be saved, the restart counter can later roll that healthy update back once storage
+recovers. This only ever reverts to the previous, already-trusted signed release. A redesign that
+removes the case is planned.
 
 ## Fail-closed by default
 
@@ -39,7 +80,8 @@ deliberate: an unsigned remote must not be able to replace a root daemon. Two co
 - There is a documented escape hatch for an **air-gapped / manually-mirrored** deployment that cannot
   carry a signer file: start the agent with `--allow-unverified-update` (or set
   `SCOUTER_ALLOW_UNVERIFIED_UPDATE=1`). Only use it for a source you fully trust; it restores the old
-  "trust the remote" behavior.
+  "trust the remote" behavior. Only an explicit `1`/`true`/`yes`/`on` enables it — `0`, `false` or an
+  empty value leave verification **on**.
 
 ## One-time setup (maintainer)
 
@@ -114,7 +156,11 @@ git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=release-signers verify-commi
 ```
 
 Once that prints `VERIFIED`, fleet `update` commands apply only signed releases, and a broken one rolls
-itself back.
+itself back. The agents run the same check themselves; you can reproduce it exactly with:
+
+```bash
+python3 -c "import agent, os; d=os.getcwd(); print(agent._release_verify_commit(d, 'HEAD', os.path.join(d, 'release-signers')))"
+```
 
 ## Rotating the key
 

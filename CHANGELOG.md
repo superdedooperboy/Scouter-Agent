@@ -4,6 +4,29 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [Unreleased] — 1.18.0
+
+### Fixed
+
+- **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps
+  all of its evidence after its process exits or its finding leaves the live view.
+  - Stored alerts used to keep only a short list of fields. An alert such as "AI agent reached a new
+    destination" kept the IP address and port, but lost the agent, destination, finding and policy.
+    The 1.16 fix covered process lineage only.
+  - A stored alert now keeps its node's whole detail, within size limits. Command lines, paths and
+    other identity fields are kept exactly as they were, so closures and suppressions still match.
+  - Alerts also remember the graph relationships they had, such as which process made a connection.
+    The detail panel shows them under Relationships after the other end is gone.
+  - When an alert is seen again, its stored evidence is merged rather than replaced. A later snapshot
+    that lacks something (for example, lineage after the owning process exits) no longer erases it.
+  - Process lineage is now captured for every alert that names an owning process, not only
+    connections, listeners and downloads. This includes AI credential-access findings and exposed AI
+    runtimes.
+  - The detail panel now lists the fields of AI Surface findings and other types that have no
+    dedicated layout, whether the alert is live or stored.
+  - The investigation chip now also shows on stored alerts.
+  - Nothing new leaves the host: the Mesh can already read the same detail from the live snapshot.
+
 ## [1.17.3] — 2026-12-05
 
 A fix release for one Linux update-recovery bug, plus supply-chain hardening of the repository's own

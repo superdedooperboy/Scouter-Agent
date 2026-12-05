@@ -1950,9 +1950,14 @@ function renderDetail(id){
             ['device',det.dev],['transport',det.tran],['filesystem',det.fstype],
             ['disk image',det.image_path],['uuid',det.uuid],['server',det.server],
             ['recent dpkg.log',(det.log_evidence&&det.log_evidence.length)?det.log_evidence.join('\n'):'']);
+  } else {
+    // every other type (AI surface findings and anything newer): show all of its evidence fields
+    kv.push(...evidenceRows(det));
   }
   html+='<div class="kv">'+kv.filter(([,v])=>v!==undefined&&v!==''&&v!==null)
         .map(([k,v])=>`<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`).join('')+'</div>';
+  if(Array.isArray(det.evidence_truncated)&&det.evidence_truncated.length)
+    html+=`<div class="hint" style="margin:4px 0">Some oversized fields were too large to keep with the alert: ${esc(det.evidence_truncated.join(', '))}.</div>`;
   if(det.cmdline) html+=`<div class="k" style="color:var(--muted);font-size:11px">COMMAND LINE</div><div class="mono">${esc(det.cmdline)}</div>`;
   if(det.raw && n.type==='job') html+=`<div class="k" style="color:var(--muted);font-size:11px">JOB COMMAND</div><div class="mono">${esc(det.raw)}</div>`;
   if(det.message && n.type==='auth') html+=`<div class="k" style="color:var(--muted);font-size:11px">LOG MESSAGE</div><div class="mono">${esc(det.message)}</div>`;
@@ -2016,6 +2021,15 @@ function renderDetail(id){
   if(rel.length){
     html+='<h2>Relationships</h2><div class="chips">'+rel.map(r=>
       `<span class="c" onclick="focusNode('${esc(r.id)}')">${esc(r.kind)}: ${esc(r.label)}</span>`).join('')+'</div>';
+  } else if(Array.isArray(det.related) && det.related.length){
+    // the neighbours this alert had in the graph, stored with it — they outlive the live edges
+    html+='<h2>Relationships</h2><div class="hint" style="margin:2px 0 4px">As captured while the alert was live.</div><div class="chips">'+
+      det.related.map(r=>{
+        const lbl=`${esc(relLabel(r.rel,r.dir==='out'))}: ${esc(r.label||r.id)}`;
+        return (R.get(r.id)||histIndex.get(r.id))
+          ? `<span class="c" onclick="openRelated('${esc(r.id)}')">${lbl}</span>`
+          : `<span class="c" style="cursor:default;opacity:.7" title="No longer live and not stored as an alert">${lbl}</span>`;
+      }).join('')+'</div>';
   }
   // process lineage frozen onto the alert (survives the owning process exiting)
   try{ html+=lineageBlock(n,det); }catch(e){}
@@ -2031,7 +2045,8 @@ function renderDetail(id){
     reasons:(d.reasons||[]).map(r=>(r&&r.text)||r),
     signature:det.signature, hashes:det.hashes, vt:det.vt,
     ioc:(det.ioc||[]).map(h=>({feed:h.feed,severity:h.severity})),
-    detail:(()=>{const o={};for(const k of ['pid','ppid','user','exe','cmdline','path','raddr','rport','proto','elapsed','kind','schedule'])if(det[k]!=null)o[k]=det[k];return o;})()};
+    detail:(()=>{const o={};for(const k of ['pid','ppid','user','exe','cmdline','path','raddr','rport','proto','elapsed','kind','schedule',
+      'category','finding','agent','dest','dest_kind','policy','provider','server','client','framework','runtime','url_host','package','access_category'])if(det[k]!=null)o[k]=det[k];return o;})()};
   html+=aiAlertActionsHTML();        // optional AI Explain / FP-check (advisory)
   html+='<div id="alLife"></div>';   // per-alert metrics + action audit log (filled async)
   host.innerHTML=html;
@@ -2326,6 +2341,27 @@ function relatedOf(id){
     else if(e.target===id){ const s=R.get(e.source); if(s) out.push({id:e.source,label:s.label,kind:relLabel(e.rel,false)}); }
   }
   return out.slice(0,40);
+}
+// open a neighbour from a stored relationship: live → focus it in the graph; stored → show its alert
+function openRelated(id){
+  if(R.get(id)){ focusNode(id); return; }
+  if(!histIndex.get(id)) return;
+  selId=id; for(const [nid,el] of elById) el.g.classList.toggle('sel', nid===selId);
+  highlightNeighbors(); renderDetail(id);
+}
+// Generic evidence for node types without a dedicated layout. Keys the panel renders elsewhere
+// (command line, lineage, relationships, detections, intel, decoded layers) are left to those sections.
+const EVIDENCE_ELSEWHERE=new Set(['cmdline','argv','decoded','rule_hits','proc_lineage','lineage_owner',
+  'related','evidence_truncated','hashes','vt','ioc','geo','vuln_context','source_urls']);
+function evidenceValue(v){
+  if(v===null||v===undefined||v==='') return '';
+  if(typeof v==='boolean') return v?'yes':'no';
+  if(Array.isArray(v)) return v.map(x=>(x!==null&&typeof x==='object')?JSON.stringify(x):String(x)).join(v.some(x=>x!==null&&typeof x==='object')?'\n':', ');
+  if(typeof v==='object') return JSON.stringify(v);
+  return String(v);
+}
+function evidenceRows(det){
+  return Object.keys(det||{}).filter(k=>!EVIDENCE_ELSEWHERE.has(k)).map(k=>[k.replace(/_/g,' '),evidenceValue(det[k])]);
 }
 function relLabel(rel,outgoing){
   const m={parent_of:['child','parent'],connects_to:['→ connects to','connected by'],

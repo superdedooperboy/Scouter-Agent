@@ -14260,6 +14260,113 @@ def _is_ip(s):
         return False
 
 
+# ---------------------------------------------------------------------------
+# Alert evidence persistence
+#
+# A flagged node is persisted into the `alerts` table so its evidence outlives the node: once the
+# process exits or the finding leaves the snapshot, the console, the Mesh drill-in and every read of
+# a stored alert render from this record. It used to keep a short whitelist of detail keys, so every
+# other field a node carried (an AI-surface finding's agent / destination / policy, a process's
+# signature, argv and decoded layers, a connection's geo and direction, a TCC grant, a persistence
+# item, …) disappeared the moment the node did. Now the node's WHOLE detail is kept, bounded, plus the
+# relationships it had in the graph.
+#
+# Nothing new leaves the host: the same detail is already served to the Mesh by /api/snapshot (on the
+# full-view whitelist), and _slim_alert still clamps the relayed copy.
+# ---------------------------------------------------------------------------
+# Keys stored VERBATIM, as before, because other code re-derives identities from them (the triage
+# silencing signature hashes exe + cmdline, suppressions match path/cmdline). Clamping them would let
+# a stored alert drift from its live node.
+ALERT_VERBATIM_KEYS = ("cmdline", "exe", "path", "raddr", "rport", "lport", "proto", "source_app",
+                       "user", "name", "size", "etype", "source", "method", "message",
+                       "proc_lineage", "lineage_owner", "rule_hits")
+ALERT_EVIDENCE_MAX_BYTES = 64 * 1024   # one stored alert's detail, after bounding
+ALERT_EVIDENCE_STR_CAP = 8000          # any other string field
+ALERT_EVIDENCE_LIST_CAP = 200          # items kept from any list / keys from any mapping
+ALERT_EVIDENCE_DEPTH_CAP = 6           # nesting kept as structure; deeper is kept as clamped JSON text
+ALERT_RELATED_CAP = 40                 # graph neighbours remembered per alert
+
+
+def _bound_evidence(v, depth=0):
+    """A JSON-safe copy of `v` with every string, list and nesting level bounded."""
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, str):
+        return v if len(v) <= ALERT_EVIDENCE_STR_CAP else v[:ALERT_EVIDENCE_STR_CAP] + "…"
+    if depth >= ALERT_EVIDENCE_DEPTH_CAP:
+        s = json.dumps(v, default=str)
+        return s if len(s) <= ALERT_EVIDENCE_STR_CAP else s[:ALERT_EVIDENCE_STR_CAP] + "…"
+    if isinstance(v, dict):
+        return {str(k): _bound_evidence(x, depth + 1)
+                for k, x in list(v.items())[:ALERT_EVIDENCE_LIST_CAP]}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_bound_evidence(x, depth + 1) for x in list(v)[:ALERT_EVIDENCE_LIST_CAP]]
+    return _bound_evidence(str(v), depth)
+
+
+def edge_adjacency(edges):
+    """node id -> [(rel, direction, other id)] for every edge, built once per history write."""
+    adj = {}
+    for e in edges or ():
+        src, tgt = e.get("source"), e.get("target")
+        if src is None or tgt is None:
+            continue
+        adj.setdefault(src, []).append((e.get("rel"), "out", tgt))
+        adj.setdefault(tgt, []).append((e.get("rel"), "in", src))
+    return adj
+
+
+def alert_related(node_id, adjacency, nodes_by_id, cap=ALERT_RELATED_CAP):
+    """The graph neighbours of one node, as compact rows: what it connected to, what launched it,
+    what it downloaded. The live graph forgets an edge as soon as either end leaves the snapshot."""
+    out = []
+    for rel, direction, other in adjacency.get(node_id) or ():
+        o = nodes_by_id.get(other)
+        if not o:
+            continue
+        out.append({"rel": rel, "dir": direction, "id": other, "type": o.get("type"),
+                    "label": str(o.get("label") or "")[:200], "severity": o.get("severity")})
+        if len(out) >= cap:
+            break
+    return out
+
+
+def alert_evidence(node, related=None):
+    """The detail to store for a flagged node: all of it, bounded to ALERT_EVIDENCE_MAX_BYTES, with
+    the graph relationships it had (`related`). If a pathological node is still too large, the
+    biggest optional fields are dropped first and named in `evidence_truncated`."""
+    d = node.get("detail") or {}
+    ev = {}
+    for k, v in d.items():
+        # Nothing to keep in an empty value — and storing one would ERASE an earlier snapshot's value
+        # for that key when the records merge (e.g. a later `rule_hits: []`).
+        if v is None or (isinstance(v, (list, dict, tuple, set, str)) and not v):
+            continue
+        ev[str(k)] = v if k in ALERT_VERBATIM_KEYS else _bound_evidence(v, 1)
+    hh = d.get("hashes") or {}
+    if isinstance(hh, dict) and hh.get("sha256"):
+        ev["sha256"] = hh["sha256"]          # older readers look for a flat sha256
+    su = d.get("source_urls")
+    if su:
+        ev["source_url"] = su[0]
+    if related:
+        ev["related"] = related
+    sizes = {k: len(json.dumps(v, default=str)) for k, v in ev.items()}
+    total = sum(sizes.values())
+    if total > ALERT_EVIDENCE_MAX_BYTES:
+        keep = set(ALERT_VERBATIM_KEYS) | {"sha256", "source_url", "category", "finding", "pid"}
+        dropped = []
+        for k in sorted((k for k in ev if k not in keep), key=lambda k: -sizes[k]):
+            if total <= ALERT_EVIDENCE_MAX_BYTES:
+                break
+            ev.pop(k)
+            total -= sizes[k]
+            dropped.append(k)
+        if dropped:
+            ev["evidence_truncated"] = dropped
+    return ev
+
+
 class HistoryDB:
     def __init__(self, enabled=True, interval=15, max_mb=0, path=HISTORY_FILE):
         self.enabled = enabled
@@ -14279,6 +14386,13 @@ class HistoryDB:
                 self.conn.executescript(HISTORY_SCHEMA)
                 self.conn.commit()
                 self._secure_db_perms()
+                # SQLite's JSON1 json_patch lets a re-seen alert MERGE its evidence instead of replacing
+                # it (built in since 3.38 and in every Debian / Ubuntu build in practice; probed, not assumed).
+                try:
+                    self.conn.execute("SELECT json_patch('{}', '{}')").fetchone()
+                    self._json_merge = True
+                except sqlite3.Error:
+                    self._json_merge = False
                 try:                                   # migrate older DBs that predate triage_note
                     self.conn.execute("ALTER TABLE alerts ADD COLUMN triage_note TEXT")
                     self.conn.commit()
@@ -14397,30 +14511,34 @@ class HistoryDB:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _detail_upsert_sql(self):
+        """How a re-seen alert's stored detail is updated. Evidence is MERGED, never replaced: a later
+        snapshot can lack what an earlier one had (the owning process exited, so no lineage; a
+        neighbour left the graph, so no relationship), and replacing the record would erase it while
+        the alert is still on screen. The peak-score snapshot's values win where both have a key; keys
+        only one snapshot carried are kept. Without JSON1, fall back to keeping the peak snapshot."""
+        if getattr(self, "_json_merge", False):
+            return ("CASE WHEN json_valid(alerts.detail) AND json_valid(excluded.detail) THEN"
+                    " CASE WHEN excluded.score>=alerts.score THEN json_patch(alerts.detail, excluded.detail)"
+                    " ELSE json_patch(excluded.detail, alerts.detail) END"
+                    " WHEN excluded.score>=alerts.score THEN excluded.detail ELSE alerts.detail END")
+        return "CASE WHEN excluded.score>=alerts.score THEN excluded.detail ELSE alerts.detail END"
+
     def _record(self, data, now):
         nodes = {n["id"]: n for n in data["nodes"]}
         pid_name = {n["detail"].get("pid"): n["label"]
                     for n in data["nodes"] if n["type"] == "process"}
         procs, conns, jobs, hashes, dls, alerts = [], [], [], [], [], []
+        adjacency = edge_adjacency(data.get("edges"))
         for n in data["nodes"]:
             t, d = n["type"], n.get("detail", {})
             # every flagged node is persisted as an alert (with its current triage state)
             if n["severity"] != "info":
                 tr = n.get("triage") or {}
-                brief = {k: d[k] for k in
-                         ("cmdline", "exe", "path", "raddr", "rport", "lport", "proto",
-                          "source_app", "user", "name", "size", "etype", "source",
-                          "method", "message", "proc_lineage", "lineage_owner") if d.get(k) is not None}
-                hh = d.get("hashes") or {}
-                if hh.get("sha256"):
-                    brief["sha256"] = hh["sha256"]
-                su = d.get("source_urls")
-                if su:
-                    brief["source_url"] = su[0]
-                if d.get("rule_hits"):           # carry detection explanations into the stored alert
-                    brief["rule_hits"] = d["rule_hits"]
+                # the node's whole detail (bounded) + its graph relationships — see alert_evidence
+                brief = alert_evidence(n, alert_related(n["id"], adjacency, nodes))
                 alerts.append((n["id"], t, n["label"], n["severity"], n["score"],
-                               json.dumps(n.get("reasons") or []), json.dumps(brief),
+                               json.dumps(n.get("reasons") or []), json.dumps(brief, default=str),
                                tr.get("status", "open"), tr.get("substatus"), tr.get("note"), now, now))
             if t == "process":
                 pid, ppid = d.get("pid"), d.get("ppid")
@@ -14521,7 +14639,7 @@ class HistoryDB:
             " score=MAX(alerts.score, excluded.score),"
             " severity=CASE WHEN excluded.score>=alerts.score THEN excluded.severity ELSE alerts.severity END,"
             " reasons=CASE WHEN excluded.score>=alerts.score THEN excluded.reasons ELSE alerts.reasons END,"
-            " detail=CASE WHEN excluded.score>=alerts.score THEN excluded.detail ELSE alerts.detail END", alerts)
+            " detail=" + self._detail_upsert_sql(), alerts)
         c.commit()
 
     # ---- read-only hunting ----
@@ -17190,8 +17308,9 @@ def snapshot_alert_lineage(nodes, edges, procs=None, max_depth=12, cmd_cap=200):
     exits: a stored connection/listener/download alert — e.g. "Peer in VPN / proxy-exit hosting
     infrastructure" — then loses the "what ran this" context entirely, which is exactly the forensic
     trail an analyst needs AFTER the fact. Capturing a compact root→owner chain here, at snapshot
-    time, makes that context durable: it is whitelisted into the alert `brief`, so it is read back by
-    `alert_detail` and travels to the Mesh with no extra wiring.
+    time, makes that context durable: it is stored with the alert (see alert_evidence), so it is read
+    back by `alert_detail` and travels to the Mesh with no extra wiring. Every alert type that names
+    an owning process gets one, not only connections, listeners and downloads.
 
     Runs AFTER enrich_process_lineage (so process nodes already carry ppid/ancestry) and is a pure
     annotator — it only ADDS `proc_lineage` / `lineage_owner` keys, touching no scoring or matching."""
@@ -17229,17 +17348,28 @@ def snapshot_alert_lineage(nodes, edges, procs=None, max_depth=12, cmd_cap=200):
         return rows
 
     id_node = {n["id"]: n for n in nodes}
+    neighbours = {}
+    for e in edges or ():
+        src, tgt = e.get("source"), e.get("target")
+        neighbours.setdefault(src, []).append(tgt)
+        neighbours.setdefault(tgt, []).append(src)
     for n in nodes:
-        if n.get("type") not in ("remote", "listen", "download"):
+        ntype = n.get("type")
+        if ntype == "process":
+            continue
+        # connections, listeners and downloads always (their owner is context even when unflagged);
+        # every other node type when it is an alert, so ANY stored alert that names a process keeps
+        # the chain (an AI agent's credential read, an exposed AI runtime, a file an ESF writer made).
+        if ntype not in ("remote", "listen", "download") and n.get("severity", "info") == "info":
             continue
         d = n.setdefault("detail", {})
-        owner = d.get("owner_pid") or d.get("source_pid")
+        if d.get("proc_lineage"):
+            continue                        # a collector already captured it
+        owner = d.get("owner_pid") or d.get("source_pid") or d.get("pid")
+        if owner is None and isinstance(d.get("pids"), (list, tuple)) and d["pids"]:
+            owner = d["pids"][0]
         if owner is None:                   # hop to a process neighbour across an edge (as the UI does)
-            for e in edges:
-                src, tgt = e.get("source"), e.get("target")
-                other = tgt if src == n["id"] else (src if tgt == n["id"] else None)
-                if not other:
-                    continue
+            for other in neighbours.get(n["id"], ()):
                 on = id_node.get(other)
                 if on and on.get("type") == "process":
                     owner = (on.get("detail") or {}).get("pid")
@@ -26299,6 +26429,13 @@ class MeshReporter:
                 det[k] = [{"name": (r.get("name") or "")[:80], "pid": r.get("pid"),
                            "cmd": (r.get("cmd") or "")[:160], "sev": r.get("sev")}
                           for r in v[:12] if isinstance(r, dict)]
+                continue
+            if k == "related" and isinstance(v, list):
+                # the graph neighbours the alert had, kept structured for the same reason as lineage
+                det[k] = [{"rel": r.get("rel"), "dir": r.get("dir"), "id": (r.get("id") or "")[:200],
+                           "type": r.get("type"), "label": (r.get("label") or "")[:160],
+                           "severity": r.get("severity")}
+                          for r in v[:20] if isinstance(r, dict)]
                 continue
             if isinstance(v, str):
                 det[k] = v[:1000]

@@ -1,63 +1,38 @@
-# CLA enforcement.
+# CLA enforcement — read-only, no third-party code.
 #
-# Uses the contributor-assistant ACTION rather than the hosted cla-assistant.io service, so
-# signatures are stored in this repository (on a separate branch) instead of with a third
-# party. For a security project that is the right trade: one less external dependency
-# holding a record of who contributed, and no service to outlive the project.
+# A contributor signs the CLA (CLA.md) by adding one line to CLA-SIGNATURES.txt in their first pull
+# request. .github/scripts/cla_check.py (standard library only) passes when the PR's author has signed,
+# either already or in this PR, and fails when a PR adds someone else's line or edits or removes an
+# existing one. Signatures live in this repository and its git history; no service holds them.
 #
-# The signature file is created automatically on the first signature — nothing to set up
-# beyond enabling this workflow.
+# This runs on `pull_request` with a read-only token, so an outsider's PR can't gain write access
+# through it (it replaced a third-party action that needed pull_request_target and write access).
+# The trade-off: a read-only job can't comment on the PR, so the instructions appear in the failed
+# check's summary. A PR can edit this file or the script, so review any PR touching .github/ or
+# CLA-SIGNATURES.txt as you would code.
 name: CLA
 
 on:
-  issue_comment:
-    types: [created]
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
-# Nothing by default. The write scopes the CLA action needs are granted to its job alone (below),
-# so no other job added to this workflow inherits them.
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   cla:
+    name: CLA signed
     runs-on: ubuntu-latest
-    # These run on public PR and comment events, so keep them to what the action uses:
-    # contents (signature file on the cla-signatures branch), pull-requests (comments),
-    # statuses (the CLA check), actions (re-runs the check after someone signs).
-    permissions:
-      actions: write
-      contents: write
-      pull-requests: write
-      statuses: write
-    # Only act on PR comments or PRs — not on plain issue comments.
-    if: (github.event.issue.pull_request && contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')) || github.event_name == 'pull_request_target'
     steps:
-      - name: CLA check
-        # Pinned to the reviewed commit behind v2.6.1 — a tag can be moved, a commit can't. The
-        # upstream project is archived and won't receive fixes, so plan to replace it.
-        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08  # v2.6.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The PR's merge commit plus its first parent (the base branch), to tell existing signatures
+      # from the ones this PR adds.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
-          path-to-signatures: 'signatures/version1/cla.json'
-          path-to-document: 'https://github.com/superdedooperboy/scouter-agent/blob/main/CLA.md'
-          branch: 'cla-signatures'
-          allowlist: superdedooperboy,dependabot[bot],github-actions[bot]
-          custom-notsigned-prcomment: |
-            Thanks for the pull request — it can't be merged until the Contributor License
-            Agreement is signed.
+          fetch-depth: 2
+          persist-credentials: false
 
-            Please read [CLA.md](https://github.com/superdedooperboy/scouter-agent/blob/main/CLA.md),
-            then comment on this PR with exactly:
-
-            ```
-            I have read the CLA Document and I hereby sign the CLA
-            ```
-
-            Your signature is recorded against your GitHub account, so this is a one-time
-            step. If you're contributing on behalf of an employer, please say so here first —
-            employer IP clauses often cover side projects, and sorting it out now protects
-            you as much as the project.
-          custom-pr-sign-comment: 'I have read the CLA Document and I hereby sign the CLA'
-          custom-allsigned-prcomment: 'CLA signed — thanks. Reviewing shortly.'
+      - name: Check the author has signed the CLA
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 .github/scripts/cla_check.py

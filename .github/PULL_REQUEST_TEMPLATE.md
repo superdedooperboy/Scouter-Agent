@@ -23,7 +23,7 @@
 
 ## Constraints
 
-- [ ] I have signed the [CLA](../CLA.md) (a bot will prompt you on your first PR)
+- [ ] I have signed the [CLA](../CLA.md) (first PR: add your line to [`CLA-SIGNATURES.txt`](../CLA-SIGNATURES.txt))
 - [ ] No new third-party runtime dependencies (Scouter is stdlib-only)
 - [ ] Secrets/tokens do not reach the browser, the mesh payload, argv, or logs
 

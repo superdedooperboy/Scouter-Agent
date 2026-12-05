@@ -96,15 +96,16 @@ aware that would make these representations inaccurate in any respect.
 
 ## How to sign
 
-You do not need to send anything separately. When you open your first pull request, an
-automated check will ask you to confirm, and your confirmation is recorded against your
-GitHub account for subsequent contributions.
-
-Comment on the pull request with exactly:
+You do not need to send anything separately. In your first pull request, add one line for
+yourself to the end of [`CLA-SIGNATURES.txt`](CLA-SIGNATURES.txt):
 
 ```
-I have read the CLA Document and I hereby sign the CLA
+your-github-username | Your Full Name | YYYY-MM-DD | I have read the CLA Document and I hereby sign the CLA
 ```
+
+An automated check confirms the line is yours and well-formed. Once your pull request is merged, your
+signature is part of the repository's history and later pull requests pass automatically. Signatures
+are never edited or removed.
 
 **Contributing on behalf of a company?** Say so on the pull request before signing. Employer
 IP clauses routinely cover side projects, and a corporate CLA signed by someone authorised

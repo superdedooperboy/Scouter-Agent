@@ -1,0 +1,9 @@
+# Scouter Contributor License Agreement — signatures
+#
+# To sign, read CLA.md, then add ONE line for yourself at the end of this file, in your first pull
+# request (one line per person; signatures are never edited or removed):
+#
+#   your-github-username | Your Full Name | YYYY-MM-DD | I have read the CLA Document and I hereby sign the CLA
+#
+# Contributing on behalf of an employer? Say so on the pull request before signing.
+# An automated check confirms the line is yours and well-formed.

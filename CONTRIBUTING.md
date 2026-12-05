@@ -98,9 +98,9 @@ those are compatibility surface.
 ## Contributor License Agreement
 
 Before your first pull request can be merged you'll need to sign the
-[Contributor License Agreement](CLA.md). An automated check posts the instructions on your
-PR; signing is a one-line comment and is recorded against your GitHub account, so it's a
-one-time step.
+[Contributor License Agreement](CLA.md). To sign, add one line for yourself to
+[`CLA-SIGNATURES.txt`](CLA-SIGNATURES.txt) in your first PR (the format is at the top of that
+file). An automated check confirms it; once merged, it's a one-time step.
 
 It exists because the project needs to be able to change its own licence in future — for
 example to relicense a component, or to satisfy an acquirer's or an enterprise customer's IP

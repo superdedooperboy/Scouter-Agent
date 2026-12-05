@@ -32,9 +32,14 @@ GitHub workflows. No new features. Both agents. No Mesh change.
     added after publication.
 
   `docs/release-signing.md` has the commands to verify a download.
+- **The CLA check is read-only and has no third-party code.** It replaces an archived third-party
+  action that needed write access and ran on outsiders' pull requests and comments
+  (`pull_request_target` / `issue_comment`).
+  - Contributors sign by adding one line to `CLA-SIGNATURES.txt` in their first PR.
+  - A small standard-library script confirms the line is theirs and well-formed, and fails any PR that
+    signs for someone else or edits or removes an existing signature.
+  - Same CLA, same rights; signatures stay in this repository.
 - **Workflow hardening:**
-  - The CLA workflow has no permissions by default, and its write scopes are limited to its own job.
-  - Its action is pinned to the reviewed commit instead of a movable tag.
   - CI installs `ruff` from hash-pinned requirements.
   - Read-only checkouts no longer keep the GitHub token on disk.
   - The release tag reaches shell steps only through a validated environment variable.

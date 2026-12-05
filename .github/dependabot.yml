@@ -3,7 +3,8 @@
 # (which Scorecard rewards) stays maintainable instead of going stale.
 #
 # There is no application package ecosystem here on purpose: Scouter is Python standard-library
-# only (CI enforces zero third-party imports), so Actions are the only external dependency.
+# only (CI enforces zero third-party imports). The only other external dependency is CI tooling
+# (ruff), hash-pinned in .github/requirements/ and kept current by the pip entry below.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -15,3 +16,9 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: "pip"
+    directory: "/.github/requirements"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"

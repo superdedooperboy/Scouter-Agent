@@ -9,9 +9,15 @@ people who run it, often as root on production hosts — seriously.
 
 Report privately through GitHub's **Private Vulnerability Reporting**:
 
-1. Go to the repository's **Security** tab.
-2. Click **Report a vulnerability**.
-3. Describe the issue, the impact, affected version(s), and steps to reproduce.
+**[Report a vulnerability privately](https://github.com/superdedooperboy/Scouter-Agent/security/advisories/new)**
+
+You'll need to be signed in to GitHub. Only the maintainers can see the report. Please include:
+
+- what the issue is and its impact;
+- the affected version(s);
+- steps to reproduce.
+
+You can also reach the form from the repository's **Security** tab → **Report a vulnerability**.
 
 When a fix ships, we're happy to credit you in the release notes (let us know if you'd
 prefer to stay anonymous).

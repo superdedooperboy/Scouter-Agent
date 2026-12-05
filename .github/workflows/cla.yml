@@ -15,20 +15,28 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
-permissions:
-  actions: write
-  contents: write          # to write the signature file on the storage branch
-  pull-requests: write
-  statuses: write
+# Nothing by default. The write scopes the CLA action needs are granted to its job alone (below),
+# so no other job added to this workflow inherits them.
+permissions: {}
 
 jobs:
   cla:
     runs-on: ubuntu-latest
+    # These run on public PR and comment events, so keep them to what the action uses:
+    # contents (signature file on the cla-signatures branch), pull-requests (comments),
+    # statuses (the CLA check), actions (re-runs the check after someone signs).
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      statuses: write
     # Only act on PR comments or PRs — not on plain issue comments.
     if: (github.event.issue.pull_request && contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')) || github.event_name == 'pull_request_target'
     steps:
       - name: CLA check
-        uses: contributor-assistant/github-action@v2.6.1
+        # Pinned to the reviewed commit behind v2.6.1 — a tag can be moved, a commit can't. The
+        # upstream project is archived and won't receive fixes, so plan to replace it.
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08  # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

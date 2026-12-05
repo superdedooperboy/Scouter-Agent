@@ -1,72 +1,152 @@
 # Release provenance + signing.
 #
-# When a GitHub Release is published (the project's release flow creates one on the mac-v<ver>
-# tag), this packages a deterministic source tarball of exactly the tagged tree and attaches:
-#   * <name>.tar.gz             — the source bundle
-#   * <name>.tar.gz.sha256      — its checksum
-#   * <name>.tar.gz.cosign.bundle — a Sigstore keyless signature (verify with `cosign verify-blob`)
-# and records a SLSA build-provenance attestation (verify with `gh attestation verify`).
+# Pushing a mac-v<ver> tag packages a deterministic source tarball of exactly the tagged tree, signs
+# and VERIFIES it, and attaches everything to a DRAFT release. The maintainer then publishes the draft
+# with its notes. Nothing is added after publication, so this works with GitHub immutable releases.
 #
-# Nothing here changes how the agent is normally consumed (git pull / mesh update); it adds a
-# verifiable, signed artifact for anyone who wants to pin to a release.
+# Assets on the release:
+#   * <name>.tar.gz               — the source bundle
+#   * <name>.tar.gz.sha256        — its checksum
+#   * <name>.tar.gz.sigstore.json — a Sigstore bundle (keyless signature; verify with `cosign verify-blob`)
+# plus a SLSA build-provenance attestation stored by GitHub (verify with `gh attestation verify`).
+# docs/release-signing.md has the verify commands.
+#
+# Run it by hand (Actions → this workflow → Run workflow, choosing a mac-v tag from 1.17.3 on, the first
+# to contain this file) for a DRY RUN: it builds, signs and verifies, and keeps the files as a workflow
+# artifact, without touching any release.
+#
+# Nothing here changes how the agent is normally consumed (git pull / Mesh update — those verify the
+# maintainer's SSH-signed commits, see docs/release-signing.md); it adds a verifiable, signed artifact for
+# anyone who wants to pin to a release.
 name: Release provenance + signing
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: [ 'mac-v*' ]
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  provenance:
-    name: Attest + sign the release tarball
+  build-sign-verify:
+    name: Build, sign and verify the release tarball
     runs-on: ubuntu-latest
     permissions:
-      contents: write        # upload assets onto the release
+      contents: read
       id-token: write        # keyless signing + provenance (OIDC)
       attestations: write    # store the build-provenance attestation
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      tarball: ${{ steps.pack.outputs.tarball }}
     steps:
-      - name: Checkout the released tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.2.2
+      # The tag reaches shell steps only through an environment variable, and only after it matches the
+      # release-tag pattern — never interpolated into a script.
+      - name: Validate the release tag
+        id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::Run this on a release tag (mac-vX.Y.Z), not a branch."; exit 1
+          fi
+          if ! printf '%s' "$REF_NAME" | grep -Eq '^mac-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Not a release tag: expected mac-vX.Y.Z."; exit 1
+          fi
+          echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
-          ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
       - name: Build deterministic source tarball
         id: pack
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG='${{ github.event.release.tag_name }}'
           NAME="scouter-agent-${TAG}"
-          # git archive of HEAD (= the tagged commit we just checked out): only tracked files,
-          # stable ordering, no build artifacts.
+          # git archive of HEAD (= the tagged commit just checked out): only tracked files, stable
+          # ordering, no build artifacts.
           git archive --format=tar.gz --prefix="${NAME}/" -o "${NAME}.tar.gz" HEAD
           sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
           echo "tarball=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Generate build-provenance attestation
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
           subject-path: ${{ steps.pack.outputs.tarball }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3.9.1
 
+      # --new-bundle-format writes a standard Sigstore bundle (signature + certificate + transparency-log
+      # proof in one file), which is what the .sigstore.json name promises.
       - name: Sign the tarball (keyless)
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           set -euo pipefail
-          cosign sign-blob --yes \
-            --bundle "${{ steps.pack.outputs.tarball }}.cosign.bundle" \
-            "${{ steps.pack.outputs.tarball }}"
+          cosign version
+          cosign sign-blob --yes --new-bundle-format --bundle "${TARBALL}.sigstore.json" "${TARBALL}"
 
-      - name: Upload assets to the release
+      # Verify the exact file being shipped against this workflow's identity on this tag before anything
+      # is attached — a bad or mismatched signature stops the release here.
+      - name: Verify the signature and checksum
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-provenance.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          sha256sum -c "${TARBALL}.sha256"
+          cosign verify-blob --new-bundle-format \
+            --bundle "${TARBALL}.sigstore.json" \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${TARBALL}"
+
+      - name: Keep the signed files for the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-assets
+          path: |
+            ${{ steps.pack.outputs.tarball }}
+            ${{ steps.pack.outputs.tarball }}.sha256
+            ${{ steps.pack.outputs.tarball }}.sigstore.json
+          retention-days: 7
+
+  draft-release:
+    name: Attach to a draft release
+    needs: build-sign-verify
+    if: github.event_name == 'push'          # a manual run is a dry run: no release is touched
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # create the draft release and attach the assets — this job only
+    steps:
+      - name: Fetch the signed files
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16  # v4.1.8
+        with:
+          name: release-assets
+
+      # Creates the draft (or adds to the maintainer's existing draft). A release that is already
+      # published is left alone: assets are only ever attached before publication.
+      - name: Create the draft and attach the assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-sign-verify.outputs.tag }}
+          TARBALL: ${{ needs.build-sign-verify.outputs.tarball }}
         run: |
           set -euo pipefail
-          gh release upload '${{ github.event.release.tag_name }}' \
-            "${{ steps.pack.outputs.tarball }}" \
-            "${{ steps.pack.outputs.tarball }}.sha256" \
-            "${{ steps.pack.outputs.tarball }}.cosign.bundle" \
-            --clobber
+          if DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::Release $TAG is already published; assets are only attached to drafts."; exit 1
+            fi
+          else
+            gh release create "$TAG" --draft --verify-tag --title "Scouter ${TAG#mac-v}" \
+              --notes "Draft: release notes to follow."
+          fi
+          gh release upload "$TAG" "$TARBALL" "$TARBALL.sha256" "$TARBALL.sigstore.json" --clobber

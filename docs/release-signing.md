@@ -162,6 +162,50 @@ itself back. The agents run the same check themselves; you can reproduce it exac
 python3 -c "import agent, os; d=os.getcwd(); print(agent._release_verify_commit(d, 'HEAD', os.path.join(d, 'release-signers')))"
 ```
 
+### Never merge with GitHub's merge button
+
+Agents only fast-forward to a commit signed with the release key. GitHub's **Merge**, **Squash** and
+**Rebase** buttons all create a *new* commit signed with GitHub's own key, not the release key, so
+agents would correctly refuse it and the fleet would stop updating. This includes Dependabot PRs. Instead,
+bring the change into a signed commit locally, let CI pass on it, and fast-forward `main` to that exact
+commit. GitHub marks the PR as merged on its own when its head commit lands on `main`.
+
+## Publishing a release (maintainer)
+
+1. Sign the release commit and both tags (step 3 above), then push `main` and the tags.
+2. The `mac-v<ver>` tag starts **Release provenance + signing**. It builds the source tarball, signs it,
+   verifies the signature against the tarball, and attaches everything to a **draft** release.
+3. When that run is green, add the notes and publish the draft:
+
+   ```bash
+   gh release edit mac-v1.18.0 --title "Scouter 1.18.0" --notes-file notes.md --draft=false --latest
+   ```
+
+Nothing is attached after publishing, so this works with GitHub's immutable releases. To test signing
+without creating a release, run the workflow by hand on an existing `mac-v` tag (1.17.3 or later, the
+first to contain it): it signs and verifies, and keeps the files as a workflow artifact.
+
+## Verifying a downloaded release
+
+Releases from 1.17.3 on carry the source tarball, its SHA-256 checksum, and a Sigstore bundle
+(`.sigstore.json`) made by this repository's release workflow. To check a download (needs
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.4 or later):
+
+```bash
+TAG=mac-v1.17.3
+F=scouter-agent-$TAG.tar.gz
+shasum -a 256 -c "$F.sha256"
+cosign verify-blob --new-bundle-format --bundle "$F.sigstore.json" \
+  --certificate-identity "https://github.com/superdedooperboy/Scouter-Agent/.github/workflows/release-provenance.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$F"
+```
+
+`Verified OK` means the file is exactly what this repository's release workflow built from that tag.
+GitHub also keeps a build-provenance attestation for the tarball: `gh attestation verify "$F" --repo
+superdedooperboy/Scouter-Agent`. Releases before 1.17.3 carry a `.cosign.bundle` in cosign's older format
+instead.
+
 ## Rotating the key
 
 Add the new public key line to `release-signers` **and** keep the old one until every agent has updated

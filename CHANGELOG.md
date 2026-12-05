@@ -4,6 +4,42 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.17.3] — 2026-12-05
+
+A fix release for one Linux update-recovery bug, plus supply-chain hardening of the repository's own
+GitHub workflows. No new features. Both agents. No Mesh change.
+
+### Fixed
+
+- **Linux: a recreated health-witness directory is made durable again.** The agent remembers which
+  private witness directories it has already synced, so it doesn't re-sync them on every write.
+  - It identified a directory by path, device and inode number, but Linux filesystems often reuse a
+    deleted directory's inode number immediately.
+  - So if that directory was deleted and recreated by something else between the agent's writes, the
+    agent could skip syncing the new one. In the rare event of a crash right after, a healthy update
+    could then be rolled back to the previous signed version.
+  - It now also keys on the directory's change time. This showed up as a failing test on GitHub's Linux
+    runners in 1.17.2; a new regression test reproduces the inode reuse on any OS.
+
+### Security
+
+- **Direct private-reporting link in `SECURITY.md`.**
+- **Release tarballs are signed in the standard Sigstore format and verified before release.** The
+  release workflow now runs on the `mac-v` tag:
+  - it signs the source tarball as a `.sigstore.json` bundle and verifies that signature against the
+    tarball before attaching anything;
+  - it attaches everything to a draft release, which the maintainer then publishes, so nothing is
+    added after publication.
+
+  `docs/release-signing.md` has the commands to verify a download.
+- **Workflow hardening:**
+  - The CLA workflow has no permissions by default, and its write scopes are limited to its own job.
+  - Its action is pinned to the reviewed commit instead of a movable tag.
+  - CI installs `ruff` from hash-pinned requirements.
+  - Read-only checkouts no longer keep the GitHub token on disk.
+  - The release tag reaches shell steps only through a validated environment variable.
+  - Every action's version label now matches the commit it's pinned to.
+
 ## [1.17.2] — 2026-12-03
 
 Hardening of the 1.17.1 fleet-trust controls after an independent auditor found several present but

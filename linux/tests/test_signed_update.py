@@ -1343,6 +1343,41 @@ class StagedRollbackTests(unittest.TestCase):
         self.assertTrue(agent._write_health_witness(self.tmp, st, locked=True))
         self.assertIn(wdir, calls)
 
+    def test_recreated_directory_reusing_the_inode_is_synced_again(self):
+        # Linux reuses a freed inode number at once, so a recreated witness directory can carry the SAME
+        # device + inode as the one this process already synced (1.17.3; this failed on GitHub's Linux
+        # runners). Emulated on any OS: the recreated directory reports the original inode.
+        agent.staged_update_begin(self.tmp, "PREV", "NEW", None, command_id="cmd-F")
+        st = agent._read_stage_record(self.tmp)
+        self.assertTrue(agent._write_health_witness(self.tmp, st, locked=True))
+        wdir = agent._witness_dir()
+        orig = os.lstat(wdir)
+        for n in os.listdir(wdir):
+            os.remove(os.path.join(wdir, n))
+        os.rmdir(wdir)
+        os.mkdir(wdir, 0o700)
+        real_lstat = os.lstat
+
+        class _SameInode:
+            def __init__(self, real):
+                self._real = real
+
+            def __getattr__(self, k):
+                if k in ("st_ino", "st_dev"):
+                    return getattr(orig, k)
+                return getattr(self._real, k)
+
+        def fake_lstat(path, *a, **kw):
+            r = real_lstat(path, *a, **kw)
+            return _SameInode(r) if os.path.abspath(path) == os.path.abspath(wdir) else r
+
+        calls = []
+        agent._fsync_dir = lambda path: (calls.append(path), self._orig_fsync_dir(path))[1]
+        from unittest import mock as _mock
+        with _mock.patch.object(agent.os, "lstat", fake_lstat):
+            self.assertTrue(agent._write_health_witness(self.tmp, st, locked=True))
+        self.assertIn(wdir, calls)
+
     def test_every_write_gets_a_unique_persisted_identity(self):
         agent.staged_update_begin(self.tmp, "PREVSHA", "NEWSHA", None)
         ids = {agent._read_stage_record(self.tmp)["write_id"]}

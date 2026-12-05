@@ -96,7 +96,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. linux-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.17.2"
+__version__ = "1.17.3"
 AGENT_PLATFORM = "Linux"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Linux Scouter"
@@ -26858,9 +26858,13 @@ def _witness_dir_durable(wdir):
         info = os.lstat(wdir)
     except OSError:
         return False
-    # Round 19: keyed by the directory's IDENTITY (device + inode), not its path — a directory that was
-    # removed and recreated (or replaced) is a new entry in its parent and must be synced again.
-    key = (wdir, info.st_dev, info.st_ino)
+    # Round 19: keyed by the directory's IDENTITY, not its path — a directory that was removed and
+    # recreated (or replaced) is a new entry in its parent and must be synced again. Device + inode alone
+    # can't tell: Linux filesystems hand a freed inode number straight back, so a recreated directory often
+    # has the SAME inode (1.17.3). Its change time always differs, so it is part of the key. Adding a witness
+    # also changes the directory's ctime, which costs one extra parent sync per witness write — rare, and
+    # never less safe.
+    key = (wdir, info.st_dev, info.st_ino, info.st_ctime_ns)
     if key in _WITNESS_DIR_SYNCED:
         return True
     if _fsync_dir(wdir):                       # syncs dirname(wdir) — the temp dir holding the entry

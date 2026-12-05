@@ -777,7 +777,7 @@ class Phase6Response(unittest.TestCase):
         r.quarantine_dir = os.path.join(self.tmp, "q")
         r.ledger = {}
         r.mode = "defensive"
-        r._mcp_config_file_set = staticmethod(lambda: {os.path.realpath(cfg)})
+        r._mcp_config_file_set = lambda: {os.path.realpath(cfg)}   # plain: staticmethod objects need 3.10+
         return r
 
     def _cfg(self):

@@ -857,7 +857,7 @@ class Phase6Response(unittest.TestCase):
         r.ledger = {}
         r.mode = "defensive"
         # the real collector decides which files are MCP configs; pin it to our fixture.
-        r._mcp_config_file_set = staticmethod(lambda: {os.path.realpath(cfg)})
+        r._mcp_config_file_set = lambda: {os.path.realpath(cfg)}   # plain: staticmethod objects need 3.10+
         return r
 
     def _cfg(self):

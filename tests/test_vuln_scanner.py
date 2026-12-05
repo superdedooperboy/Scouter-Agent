@@ -175,7 +175,8 @@ class TestLangInventoryParse(unittest.TestCase):
     def test_pip_json(self):
         # the format pip --format=json emits
         orig = agent._run_as_user
-        agent._run_as_user = staticmethod(
+        # a plain function: a bare staticmethod object is only callable from Python 3.10 on
+        agent._run_as_user = (
             lambda cmd, timeout=60: (0, json.dumps([{"name": "requests", "version": "2.19.0"},
                                                      {"name": "urllib3", "version": "1.25.0"}]), ""))
         try:

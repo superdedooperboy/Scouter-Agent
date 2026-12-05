@@ -69,6 +69,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14953,6 +14954,9 @@ CREATE TABLE IF NOT EXISTS conn_events(
 CREATE TABLE IF NOT EXISTS dns_events(
   key TEXT PRIMARY KEY, qname TEXT, qtype TEXT, proc_name TEXT, exe TEXT, pid INTEGER,
   source TEXT, resolved_ip TEXT, first_seen INTEGER, last_seen INTEGER, times_seen INTEGER);
+CREATE TABLE IF NOT EXISTS pqc_probes(
+  key TEXT PRIMARY KEY, proto TEXT, host TEXT, port INTEGER, sni TEXT, verdict TEXT, grp TEXT,
+  result TEXT, probed_at INTEGER);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS ix_cev_ts ON conn_events(ts);
 CREATE INDEX IF NOT EXISTS ix_cev_dest ON conn_events(raddr, ts);
@@ -15688,6 +15692,541 @@ def alert_evidence(node, related=None):
     return ev
 
 
+# >>> PQC core — shared by both agents; keep this block byte-identical (tests/test_pqc_core.py checks)
+# ---------------------------------------------------------------------------
+# Quantum readiness (1.18), Phase 1: handshake probes, capability catalog, probe cache.
+# Design: docs/design/pqc-readiness.md.
+#
+# "Harvest now, decrypt later": traffic recorded today under classical key exchange can be decrypted
+# once a cryptographically relevant quantum computer exists. Key exchange is the urgent part, so these
+# probes answer one question per server: will it agree a post-quantum (ML-KEM) key exchange?
+#
+# Both probes stop before any key exchange completes. Nothing is authenticated, decrypted or sent
+# beyond a ClientHello / SSH version line, and no post-quantum math is needed on our side:
+#   * TLS: a TLS 1.3 ClientHello offering ONLY post-quantum groups with an EMPTY key_share. RFC 8446
+#     §4.2.8 lets a client do this to ask the server to pick; a server that supports one of the groups
+#     answers with a HelloRetryRequest naming it, and one that doesn't sends an alert.
+#   * SSH: the server's KEXINIT (its key-exchange algorithm list) is sent in the clear right after the
+#     version exchange; read it and disconnect.
+# Probes only ever target servers the host already talks to and its own listeners (later phases pick
+# the targets); results are cached for a week per (protocol, host, port, name).
+# ---------------------------------------------------------------------------
+PQC_TLS_GROUPS = {          # TLS NamedGroup codepoint -> (name, family). RFC 10024 + IANA registry.
+    0x11EC: ("X25519MLKEM768", "ml-kem"),         # IANA Recommended; browsers/Apple/OpenSSL 3.5 default
+    0x11EB: ("SecP256r1MLKEM768", "ml-kem"),
+    0x11ED: ("SecP384r1MLKEM1024", "ml-kem"),
+    0x0200: ("MLKEM512", "ml-kem"),                # pure ML-KEM (still Internet-Draft references)
+    0x0201: ("MLKEM768", "ml-kem"),
+    0x0202: ("MLKEM1024", "ml-kem"),
+    0x6399: ("X25519Kyber768Draft00", "kyber-draft"),   # pre-standard; obsoleted by RFC 10024
+}
+PQC_CLASSICAL_GROUPS = {0x001D: "x25519", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1",
+                        0x001E: "x448", 0x0100: "ffdhe2048", 0x0101: "ffdhe3072"}
+PQC_SSH_KEX = {             # SSH key-exchange name -> family
+    "mlkem768x25519-sha256": "ml-kem",            # OpenSSH 9.9+, default from 10.0
+    "mlkem768nistp256-sha256": "ml-kem",
+    "mlkem1024nistp384-sha384": "ml-kem",
+    "sntrup761x25519-sha512": "sntrup",           # OpenSSH 9.0+ default (NTRU Prime hybrid)
+    "sntrup761x25519-sha512@openssh.com": "sntrup",
+}
+PQC_TLS_ALERTS = {40: "handshake_failure", 47: "illegal_parameter", 50: "decode_error",
+                  70: "protocol_version", 71: "insufficient_security", 80: "internal_error",
+                  112: "unrecognized_name"}
+PQC_HRR_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()     # RFC 8446 §4.1.3
+PQC_PROBE_TTL = 7 * 86400          # one probe per (proto, host, port, sni) per week
+PQC_PROBE_TIMEOUT = 3.0
+PQC_PROBE_BUDGET = 20              # outbound probes per collector cycle
+PQC_SSH_BANNER = b"SSH-2.0-Scouter_PQCProbe\r\n"
+PQC_READ_CAP = 32768               # never read more than this from a probed server
+
+# Status values used by the catalog and by verdicts.
+PQC_STATUS = ("pq-default", "pq-capable", "pre-standard", "classical", "unknown")
+
+# Capability catalog: which crypto stacks negotiate post-quantum key exchange, by version. Data, not
+# code: a pqc-catalog.json next to the agent (written by a later release or a Mesh push) overrides it.
+# `basis` says how each row was established (primary source, secondary report, or checked locally);
+# fact check 2026-12-05, see docs/design/pqc-readiness.md §9.
+PQC_CATALOG = {
+    "version": "2026-12-05",
+    "stacks": [
+        {"stack": "openssl", "min": "3.5", "status": "pq-default",
+         "note": "X25519MLKEM768 + X25519 in the default key shares", "source": "OpenSSL 3.5.0 release notes", "basis": "primary"},
+        {"stack": "openssl", "max": "3.5", "status": "classical", "note": "no ML-KEM before 3.5",
+         "source": "OpenSSL 3.5.0 release notes", "basis": "primary"},
+        {"stack": "libressl", "min": "4.4", "status": "pq-default", "note": "X25519MLKEM768 preferred",
+         "source": "LibreSSL 4.4 release (secondary report)", "basis": "secondary"},
+        {"stack": "libressl", "min": "4.3.1", "max": "4.4", "status": "pq-capable",
+         "note": "hybrid key share in libssl", "source": "LibreSSL 4.3.1 release notes", "basis": "primary"},
+        {"stack": "libressl", "max": "4.3.1", "status": "classical",
+         "note": "macOS ships 2.8.3 and 3.3.6", "source": "LibreSSL release notes; local check", "basis": "primary"},
+        {"stack": "openssh", "min": "10.0", "status": "pq-default", "family": "ml-kem",
+         "note": "mlkem768x25519-sha256 is the default", "source": "openssh.com/pq.html", "basis": "primary"},
+        {"stack": "openssh", "min": "9.0", "max": "10.0", "status": "pq-default", "family": "sntrup",
+         "note": "sntrup761x25519 default; ML-KEM available from 9.9", "source": "openssh.com/pq.html", "basis": "primary"},
+        {"stack": "openssh", "min": "8.5", "max": "9.0", "status": "pq-capable", "family": "sntrup",
+         "note": "sntrup761x25519 available, not default", "source": "OpenSSH 8.5 release notes", "basis": "secondary"},
+        {"stack": "openssh", "max": "8.5", "status": "classical", "source": "openssh.com/pq.html", "basis": "primary"},
+        {"stack": "go", "min": "1.24", "status": "pq-default", "note": "X25519MLKEM768 (and SecP256r1MLKEM768 from 1.26)",
+         "source": "crypto/tls defaults.go", "basis": "primary"},
+        {"stack": "go", "min": "1.23", "max": "1.24", "status": "pre-standard", "note": "X25519Kyber768Draft00",
+         "source": "Go 1.23 release notes", "basis": "primary"},
+        {"stack": "go", "max": "1.23", "status": "classical", "source": "Go release notes", "basis": "primary"},
+        {"stack": "java", "min": "27", "status": "pq-default", "note": "JEP 527 hybrid key exchange for TLS 1.3",
+         "source": "openjdk.org/jeps/527", "basis": "primary"},
+        {"stack": "java", "max": "27", "status": "classical", "source": "openjdk.org/jeps/527", "basis": "primary"},
+        {"stack": "chrome", "min": "131", "status": "pq-default", "note": "X25519MLKEM768",
+         "source": "Google Security Blog (planned for 131)", "basis": "secondary"},
+        {"stack": "chrome", "min": "124", "max": "131", "status": "pre-standard", "note": "X25519Kyber768Draft00",
+         "source": "Chromium intent to ship", "basis": "secondary"},
+        {"stack": "firefox", "min": "132", "status": "pq-default", "note": "desktop TLS; HTTP/3 from 135",
+         "source": "Mozilla bugs 1919097, 1941041", "basis": "primary"},
+        {"stack": "nss", "min": "3.118", "status": "pq-default", "note": "mlkem768x25519 is the library default",
+         "source": "NSS 3.118 release notes", "basis": "primary"},
+        {"stack": "gnutls", "min": "3.8.8", "status": "pq-capable",
+         "note": "via leancrypto from 3.8.10; 3.8.12 servers may pick X25519 unless FFDHE is configured",
+         "source": "GnuTLS changelog; issue #1828", "basis": "secondary"},
+        {"stack": "gnutls", "max": "3.8.8", "status": "classical", "source": "GnuTLS changelog", "basis": "secondary"},
+        {"stack": "node", "min": "24", "status": "pq-default", "note": "bundles OpenSSL 3.5.x",
+         "source": "Node.js 24 release notes (inferred from bundled OpenSSL)", "basis": "secondary"},
+        {"stack": "node", "max": "24", "status": "classical", "note": "Node 22 and earlier bundle OpenSSL 3.0",
+         "source": "Node.js release notes", "basis": "secondary"},
+        {"stack": "apple-network", "min": "26", "status": "pq-default",
+         "note": "URLSession / Network.framework on macOS 26+; X25519MLKEM768 only",
+         "source": "Apple Platform Security; support.apple.com/122756", "basis": "primary"},
+        {"stack": "apple-network", "max": "26", "status": "classical", "source": "Apple Platform Security", "basis": "primary"},
+    ],
+    "deadlines": [
+        {"id": "omb-tls13", "date": "2030-01-02", "scope": "US federal",
+         "label": "TLS 1.3 supported (OMB M-26-15)", "basis": "primary"},
+        {"id": "omb-key-establishment", "date": "2030-12-31", "scope": "US federal high-value / high-impact",
+         "label": "Post-quantum key establishment (EO 14412, OMB M-26-15)", "basis": "primary"},
+        {"id": "omb-signatures", "date": "2031-12-31", "scope": "US federal high-value / high-impact",
+         "label": "Post-quantum digital signatures (EO 14412, OMB M-26-15)", "basis": "primary"},
+        {"id": "nist-deprecated", "date": "2030-12-31", "scope": "NIST standards",
+         "label": "Quantum-vulnerable public-key crypto deprecated after 2030 (NIST IR 8547)", "basis": "primary"},
+        {"id": "nist-disallowed", "date": "2035-12-31", "scope": "NIST standards",
+         "label": "Quantum-vulnerable public-key crypto disallowed after 2035 (NIST IR 8547)", "basis": "primary"},
+        {"id": "ncsc-priority", "date": "2031-12-31", "scope": "UK",
+         "label": "Highest-priority migration complete (NCSC)", "basis": "primary"},
+        {"id": "eu-high-risk", "date": "2030-12-31", "scope": "EU",
+         "label": "High-risk systems and critical infrastructure migrated (EU roadmap)", "basis": "secondary"},
+    ],
+}
+
+
+def pqc_version_key(v):
+    """'10.2p1' -> (10, 2, 1); 'go1.24.3' -> (1, 24, 3); '3.5.7' -> (3, 5, 7). Unknown -> ()."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4])
+
+
+def pqc_classify_stack(stack, version, catalog=None):
+    """The catalog row for `stack` at `version` ({status, note, source, basis, ...}), or an 'unknown'
+    row when the stack or version isn't covered. min is inclusive, max exclusive."""
+    vk = pqc_version_key(version)
+    if vk:
+        for row in (catalog or PQC_CATALOG).get("stacks", []):
+            if row.get("stack") != stack:
+                continue
+            lo, hi = row.get("min"), row.get("max")
+            if lo is not None and vk < pqc_version_key(lo):
+                continue
+            if hi is not None and vk >= pqc_version_key(hi):
+                continue
+            return dict(row, version=str(version))
+    return {"stack": stack, "version": str(version or ""), "status": "unknown",
+            "note": "not in the capability catalog", "basis": "none"}
+
+
+def _pqc_ext(etype, body):
+    return struct.pack(">HH", etype, len(body)) + body
+
+
+def pqc_tls_client_hello(sni=None, groups=None, x25519_share=None):
+    """A TLS 1.3 ClientHello for the probe. `groups` defaults to every post-quantum group; with no
+    `x25519_share` the key_share list is EMPTY (ask the server to choose — RFC 8446 §4.2.8). The fallback
+    probe passes a 32-byte X25519 share and adds x25519 to the groups. TLS 1.2 suites are offered too, so
+    a TLS-1.2-only server answers with a TLS 1.2 ServerHello instead of a bare handshake_failure."""
+    groups = list(groups or PQC_TLS_GROUPS)
+    gl = b"".join(struct.pack(">H", g) for g in groups)
+    sigs = b"".join(struct.pack(">H", s) for s in (0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
+                                                   0x0806, 0x0601, 0x0807))
+    if x25519_share is not None:
+        shares = struct.pack(">HH", 0x001D, len(x25519_share)) + x25519_share
+    else:
+        shares = b""
+    exts = b""
+    if sni and not _is_ip(sni):                    # RFC 6066: SNI is a host name, never an IP literal
+        name = sni.encode("idna") if any(ord(c) > 127 for c in sni) else sni.encode("ascii")
+        entry = struct.pack(">BH", 0, len(name)) + name
+        exts += _pqc_ext(0, struct.pack(">H", len(entry)) + entry)
+    exts += _pqc_ext(10, struct.pack(">H", len(gl)) + gl)                    # supported_groups
+    exts += _pqc_ext(11, b"\x01\x00")                                         # ec_point_formats
+    exts += _pqc_ext(13, struct.pack(">H", len(sigs)) + sigs)                # signature_algorithms
+    exts += _pqc_ext(43, b"\x02\x03\x04")                                     # supported_versions: 1.3
+    exts += _pqc_ext(45, b"\x01\x01")                                         # psk_key_exchange_modes
+    exts += _pqc_ext(51, struct.pack(">H", len(shares)) + shares)            # key_share
+    suites = struct.pack(">HHHHHH", 0x1301, 0x1302, 0x1303, 0xC02F, 0xC030, 0x009C)
+    body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32)
+            + struct.pack(">H", len(suites)) + suites + b"\x01\x00"
+            + struct.pack(">H", len(exts)) + exts)
+    hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+
+
+def pqc_parse_tls_response(data):
+    """Parse the first TLS record a server sent back. Returns {kind: 'hrr'|'server_hello'|'alert'|
+    'malformed'|'not_tls'|'empty', ...} with the selected group / negotiated version / alert code."""
+    if not data:
+        return {"kind": "empty"}
+    if len(data) < 5:
+        return {"kind": "malformed", "note": "truncated record header"}
+    ctype, length = data[0], struct.unpack(">H", data[3:5])[0]
+    if ctype not in (21, 22) or data[1] != 3:
+        return {"kind": "not_tls", "note": "not a TLS record (first byte 0x%02x)" % ctype}
+    rec = data[5:5 + length]
+    if len(rec) < length:
+        return {"kind": "malformed", "note": "truncated record"}
+    if ctype == 21:
+        if len(rec) < 2:
+            return {"kind": "malformed", "note": "short alert"}
+        return {"kind": "alert", "alert": rec[1], "alert_name": PQC_TLS_ALERTS.get(rec[1], "alert %d" % rec[1])}
+    try:
+        if rec[0] != 2:
+            return {"kind": "malformed", "note": "first handshake message is not a ServerHello"}
+        p = 4
+        legacy_version = rec[p:p + 2]
+        p += 2
+        random = rec[p:p + 32]
+        p += 32
+        p += 1 + rec[p]                              # legacy_session_id_echo
+        p += 3                                       # cipher_suite + compression
+        out = {"kind": "hrr" if random == PQC_HRR_RANDOM else "server_hello",
+               "version": "1.3" if legacy_version == b"\x03\x03" else "legacy", "group_id": None}
+        if p + 2 > len(rec):                          # no extensions: TLS 1.2 or older
+            out["version"] = "1.2" if legacy_version == b"\x03\x03" else "legacy"
+            return out
+        end = p + 2 + struct.unpack(">H", rec[p:p + 2])[0]
+        p += 2
+        saw_versions = False
+        while p + 4 <= min(end, len(rec)):
+            etype, elen = struct.unpack(">HH", rec[p:p + 4])
+            ebody = rec[p + 4:p + 4 + elen]
+            p += 4 + elen
+            if etype == 43 and len(ebody) >= 2:
+                saw_versions = True
+                out["version"] = "1.3" if ebody[:2] == b"\x03\x04" else "other"
+            elif etype == 51 and len(ebody) >= 2:
+                out["group_id"] = struct.unpack(">H", ebody[:2])[0]
+        if not saw_versions:
+            out["version"] = "1.2" if legacy_version == b"\x03\x03" else "legacy"
+        return out
+    except (IndexError, struct.error):
+        return {"kind": "malformed", "note": "unparseable ServerHello"}
+
+
+def _pqc_group_name(gid):
+    if gid in PQC_TLS_GROUPS:
+        return PQC_TLS_GROUPS[gid][0]
+    if gid in PQC_CLASSICAL_GROUPS:
+        return PQC_CLASSICAL_GROUPS[gid]
+    return None if gid is None else "0x%04x" % gid
+
+
+def pqc_tls_verdict(parsed, fallback=False):
+    """Turn a parsed response into {verdict, family, group, tls13, confidence, note, ambiguous}."""
+    kind = parsed.get("kind")
+    out = {"verdict": "unknown", "family": None, "group": None, "tls13": None,
+           "confidence": "low", "note": parsed.get("note") or "", "ambiguous": False}
+    if kind in ("hrr", "server_hello"):
+        gid = parsed.get("group_id")
+        out["group"] = _pqc_group_name(gid)
+        out["tls13"] = parsed.get("version") == "1.3"
+        if gid in PQC_TLS_GROUPS:
+            fam = PQC_TLS_GROUPS[gid][1]
+            out.update(verdict="pre-standard" if fam == "kyber-draft" else "pq", family=fam,
+                       confidence="medium" if fallback else "high")
+        elif parsed.get("version") in ("1.2", "legacy"):
+            out.update(verdict="no-tls13", confidence="high",
+                       note="the server negotiated TLS %s, which has no post-quantum key exchange"
+                            % ("1.2" if parsed.get("version") == "1.2" else "1.1 or older"))
+        elif gid in PQC_CLASSICAL_GROUPS:
+            # Only the fallback probe offers a classical group. Choosing it over an offered PQ group is a
+            # strong hint, not proof (a server may avoid a HelloRetryRequest), hence medium confidence.
+            out.update(verdict="classical", confidence="medium",
+                       note="the server chose %s over the post-quantum groups offered" % out["group"])
+        else:
+            out.update(note="the server answered without a recognizable key-exchange group")
+    elif kind == "alert":
+        a = parsed.get("alert")
+        if a in (40, 71):
+            out.update(verdict="classical", confidence="medium" if fallback else "high",
+                       note="no post-quantum group in common (%s)" % parsed.get("alert_name"))
+        elif a == 70:
+            out.update(verdict="no-tls13", confidence="high", tls13=False,
+                       note="the server does not speak TLS 1.3 (protocol_version)")
+        else:
+            out.update(ambiguous=True, note="the server rejected the probe (%s)" % parsed.get("alert_name"))
+    elif kind in ("malformed", "not_tls"):
+        out["ambiguous"] = kind == "malformed"
+    elif kind == "empty":
+        out["note"] = "the server closed the connection without answering"
+    return out
+
+
+def _pqc_recv_record(sock, cap=PQC_READ_CAP):
+    """Read one complete TLS record (header + body) or whatever arrived before EOF/timeout."""
+    buf = b""
+    want = 5
+    while len(buf) < want and len(buf) < cap:
+        try:
+            chunk = sock.recv(min(4096, want - len(buf)))
+        except (socket.timeout, OSError):
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) >= 5 and want == 5:
+            want = 5 + struct.unpack(">H", buf[3:5])[0]
+    return buf
+
+
+def _pqc_exchange(host, port, payload, timeout, connect):
+    sock = connect((host, int(port)), timeout)
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        return _pqc_recv_record(sock)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def pqc_probe_tls(host, port=443, sni=None, timeout=PQC_PROBE_TIMEOUT, connect=None):
+    """Does the TLS server at host:port agree a post-quantum key exchange? Returns a verdict dict:
+    verdict in pq | pre-standard | classical | no-tls13 | unknown, plus the group, confidence and note.
+    `connect` is injectable for tests (defaults to socket.create_connection)."""
+    connect = connect or socket.create_connection
+    res = {"proto": "tls", "host": str(host), "port": int(port), "sni": sni or None,
+           "probed_at": int(time.time()), "fallback": False}
+    try:
+        parsed = pqc_parse_tls_response(_pqc_exchange(host, port, pqc_tls_client_hello(sni), timeout, connect))
+    except (OSError, ValueError) as e:
+        res.update(verdict="unknown", family=None, group=None, tls13=None, confidence="low",
+                   note="could not connect: %s" % (str(e)[:120] or type(e).__name__), ambiguous=False)
+        return res
+    v = pqc_tls_verdict(parsed)
+    if v["ambiguous"]:
+        # Some servers reject an empty key_share outright. Ask again the way browsers do: the PQ groups
+        # plus x25519, with an x25519 share (any 32 bytes is a valid X25519 public value).
+        groups = list(PQC_TLS_GROUPS) + [0x001D]
+        try:
+            parsed2 = pqc_parse_tls_response(_pqc_exchange(
+                host, port, pqc_tls_client_hello(sni, groups=groups, x25519_share=os.urandom(32)),
+                timeout, connect))
+            v2 = pqc_tls_verdict(parsed2, fallback=True)
+            if v2["verdict"] != "unknown":
+                v2["note"] = (v2["note"] + "; " if v2["note"] else "") + "answered on the fallback probe"
+                v, res["fallback"] = v2, True
+        except (OSError, ValueError):
+            pass
+    v.pop("ambiguous", None)
+    res.update(v)
+    return res
+
+
+def pqc_parse_kexinit(payload):
+    """KEXINIT payload (message 20) -> the server's kex_algorithms list."""
+    if not payload or payload[0] != 20 or len(payload) < 21:
+        raise ValueError("not a KEXINIT")
+    p = 17                                           # msg type + 16-byte cookie
+    n = struct.unpack(">I", payload[p:p + 4])[0]
+    if n > len(payload) - p - 4:
+        raise ValueError("truncated kex_algorithms")
+    return [x for x in payload[p + 4:p + 4 + n].decode("ascii", "replace").split(",") if x]
+
+
+def pqc_ssh_verdict(kex):
+    """Server kex list -> {verdict, family, group, confidence, note}. ML-KEM beats sntrup."""
+    pq = [k for k in kex if k in PQC_SSH_KEX]
+    mlkem = [k for k in pq if PQC_SSH_KEX[k] == "ml-kem"]
+    if mlkem:
+        return {"verdict": "pq", "family": "ml-kem", "group": mlkem[0], "confidence": "high",
+                "note": "offers ML-KEM hybrid key exchange"}
+    if pq:
+        return {"verdict": "pq", "family": "sntrup", "group": pq[0], "confidence": "high",
+                "note": "post-quantum hybrid (NTRU Prime); ML-KEM (OpenSSH 9.9+) is the standardized successor"}
+    return {"verdict": "classical", "family": None, "group": None, "confidence": "high",
+            "note": "offers only classical key exchange"}
+
+
+def pqc_probe_ssh(host, port=22, timeout=PQC_PROBE_TIMEOUT, connect=None):
+    """Read an SSH server's banner and KEXINIT, then disconnect. No authentication is attempted.
+    Uses raw recv (not a buffered file) so bytes after the banner line are never lost."""
+    connect = connect or socket.create_connection
+    res = {"proto": "ssh", "host": str(host), "port": int(port), "sni": None,
+           "probed_at": int(time.time()), "fallback": False, "tls13": None}
+    sock = None
+    try:
+        sock = connect((host, int(port)), timeout)
+        sock.settimeout(timeout)
+        buf, banner = b"", None
+        while banner is None and len(buf) < 8192:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:                      # RFC 4253 §4.2: lines before "SSH-" may appear
+                line, buf = buf.split(b"\n", 1)
+                if line.startswith(b"SSH-"):
+                    banner = line.rstrip(b"\r").decode("ascii", "replace")[:255]
+                    break
+        if banner is None:
+            raise ValueError("no SSH version line")
+        sock.sendall(PQC_SSH_BANNER)
+        while len(buf) < 5:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ValueError("closed before KEXINIT")
+            buf += chunk
+        plen = struct.unpack(">I", buf[:4])[0]
+        if plen > PQC_READ_CAP:
+            raise ValueError("implausible packet length")
+        while len(buf) < 4 + plen:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ValueError("truncated KEXINIT")
+            buf += chunk
+        pad = buf[4]
+        payload = buf[5:4 + plen - pad]
+        kex = pqc_parse_kexinit(payload)
+        res.update(pqc_ssh_verdict(kex), banner=banner, kex=kex[:40])
+    except (OSError, ValueError, struct.error, IndexError) as e:
+        res.update(verdict="unknown", family=None, group=None, confidence="low",
+                   note="probe failed: %s" % (str(e)[:120] or type(e).__name__))
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return res
+
+
+def _pqc_is_loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return str(host).lower() in ("localhost", "localhost.localdomain")
+
+
+def pqc_load_catalog(path):
+    """The shipped catalog, overridden by `path` (pqc-catalog.json) when that file is valid."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cat = json.load(f)
+        if isinstance(cat, dict) and isinstance(cat.get("stacks"), list):
+            return cat
+    except (OSError, ValueError):
+        pass
+    return PQC_CATALOG
+
+
+class PQCCollector:
+    """Quantum-readiness collector. Phase 1 holds the probe cache and serves /api/pqc; later phases add
+    the host inventory and the exposure map, which choose what to probe. Default on (`--no-pqc` turns the
+    feature off; `--no-pqc-probe` stops outbound probes while loopback probes of the host's own
+    listeners stay allowed)."""
+
+    def __init__(self, history, enabled=True, probe_enabled=True, interval=6 * 3600,
+                 catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None):
+        self.history = history
+        self.enabled = enabled
+        self.probe_enabled = probe_enabled
+        self.interval = max(300, int(interval))
+        self.catalog = pqc_load_catalog(catalog_file) if catalog_file else PQC_CATALOG
+        self.is_isolated = is_isolated or (lambda: False)
+        self._probe_tls = probe_tls or pqc_probe_tls
+        self._probe_ssh = probe_ssh or pqc_probe_ssh
+        self.budget = PQC_PROBE_BUDGET
+        self.counts = {"probes": 0, "cache_hits": 0, "refused": 0}
+        self.last_run = None
+        self.note = "starting" if enabled else "disabled (--no-pqc)"
+        self.lock = threading.Lock()
+
+    def start(self):
+        if not self.enabled:
+            return
+        threading.Thread(target=self._loop, name="pqc", daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                self.run_once()
+            except Exception as e:  # noqa: BLE001 — a collector must never take the agent down
+                self.note = "cycle failed: %s" % str(e)[:160]
+            time.sleep(self.interval)
+
+    def run_once(self):
+        """One cycle: refill the probe budget and drop stale cache rows. Phase 2+ adds targets here."""
+        with self.lock:
+            self.budget = PQC_PROBE_BUDGET
+        if self.history is not None:
+            self.history.pqc_probes_prune(int(time.time()) - 4 * PQC_PROBE_TTL)
+        self.last_run = int(time.time())
+        self.note = "ready — probe targets arrive with the host inventory (Phase 2)"
+
+    @staticmethod
+    def cache_key(proto, host, port, sni=None):
+        return "%s|%s|%d|%s" % (proto, str(host).lower(), int(port), (sni or "").lower())
+
+    def probe(self, proto, host, port, sni=None, force=False):
+        """A cached probe result for (proto, host, port, sni), probing when there is none younger than
+        PQC_PROBE_TTL. Returns None when the probe is not allowed right now (feature off, outbound probes
+        off or host isolated for a non-loopback target, or this cycle's budget is spent)."""
+        if not self.enabled or proto not in ("tls", "ssh"):
+            return None
+        key = self.cache_key(proto, host, port, sni)
+        if not force and self.history is not None:
+            hit = self.history.pqc_probe_get(key)
+            if hit and int(time.time()) - int(hit.get("probed_at") or 0) < PQC_PROBE_TTL:
+                self.counts["cache_hits"] += 1
+                return hit
+        local = _pqc_is_loopback(host)
+        if not local and (not self.probe_enabled or self.is_isolated()):
+            self.counts["refused"] += 1
+            return None
+        with self.lock:
+            if not local:
+                if self.budget <= 0:
+                    self.counts["refused"] += 1
+                    return None
+                self.budget -= 1
+        res = (self._probe_tls(host, port, sni=sni) if proto == "tls" else self._probe_ssh(host, port))
+        res["key"] = key
+        self.counts["probes"] += 1
+        if self.history is not None:
+            self.history.pqc_probe_put(res)
+        return res
+
+    def status(self):
+        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 1,
+                "catalog_version": self.catalog.get("version"), "last_run": self.last_run,
+                "note": self.note, "counts": dict(self.counts), "budget_left": self.budget}
+
+    def detail(self, limit=500):
+        probes = self.history.pqc_probes_recent(limit) if (self.enabled and self.history is not None) else []
+        by = {}
+        for r in probes:
+            by[r.get("verdict") or "unknown"] = by.get(r.get("verdict") or "unknown", 0) + 1
+        return {"status": self.status(), "probes": probes, "by_verdict": by,
+                "catalog": {"version": self.catalog.get("version"),
+                            "stacks": self.catalog.get("stacks", []),
+                            "deadlines": self.catalog.get("deadlines", [])}}
+# <<< PQC core
+
+
 class HistoryDB:
     def __init__(self, enabled=True, interval=15, max_mb=0, path=HISTORY_FILE):
         self.enabled = enabled
@@ -16280,6 +16819,66 @@ class HistoryDB:
                         for r in cur.fetchall()]
             except Exception:  # noqa: BLE001
                 return []
+
+
+    # --- Quantum readiness (1.18): handshake-probe cache, one row per (proto, host, port, sni) ---
+    def pqc_probe_put(self, res):
+        """Upsert one probe result (the dict pqc_probe_tls / pqc_probe_ssh return)."""
+        if not self.enabled or not res or not res.get("key"):
+            return
+        with self.lock:
+            try:
+                self.conn.execute(
+                    "INSERT INTO pqc_probes(key,proto,host,port,sni,verdict,grp,result,probed_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET proto=excluded.proto, "
+                    "host=excluded.host, port=excluded.port, sni=excluded.sni, verdict=excluded.verdict, "
+                    "grp=excluded.grp, result=excluded.result, probed_at=excluded.probed_at",
+                    (res["key"], res.get("proto"), res.get("host"), res.get("port"), res.get("sni"),
+                     res.get("verdict"), res.get("group"), json.dumps(res, default=str),
+                     int(res.get("probed_at") or time.time())))
+                self.conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def pqc_probe_get(self, key):
+        """The cached result for `key`, or None."""
+        if not self.enabled:
+            return None
+        with self.lock:
+            try:
+                row = self.conn.execute("SELECT result FROM pqc_probes WHERE key=?", (key,)).fetchone()
+                return json.loads(row[0]) if row and row[0] else None
+            except Exception:  # noqa: BLE001
+                return None
+
+    def pqc_probes_recent(self, limit=500):
+        """Cached probe results, newest first."""
+        if not self.enabled:
+            return []
+        with self.lock:
+            try:
+                cur = self.conn.execute("SELECT result FROM pqc_probes ORDER BY probed_at DESC LIMIT ?",
+                                        (int(limit),))
+                out = []
+                for (r,) in cur.fetchall():
+                    try:
+                        out.append(json.loads(r))
+                    except (TypeError, ValueError):
+                        pass
+                return out
+            except Exception:  # noqa: BLE001
+                return []
+
+    def pqc_probes_prune(self, older_than):
+        """Drop probe results last refreshed before `older_than` (epoch seconds)."""
+        if not self.enabled:
+            return
+        with self.lock:
+            try:
+                self.conn.execute("DELETE FROM pqc_probes WHERE probed_at < ?", (int(older_than),))
+                self.conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
 
     def record_exec_events(self, rows):
         """rows: (id, ts, pid, ppid, exe, cmdline, uid, signing_id, platform, first_seen, last_seen)."""
@@ -22098,7 +22697,7 @@ class MeshReporter:
                       "/api/alert-history", "/api/ai-analysis", "/api/health", "/api/sensors",
                       "/api/export", "/api/ioc-feeds", "/api/geoip", "/api/respond", "/api/ai",
                       "/api/decoys", "/api/auth-map", "/api/vulns",
-                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns",
+                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc",
                       "/api/agent-access-summary"}   # + AI surface, AI-audit COUNTS (never /api/ai-audit excerpts), AI SESSION forensics (full, operator monitoring), DNS status/recent & Agent-Access counts
     VIEW_MAX_BYTES = 6 * 1024 * 1024          # cap a relayed view body (stays under the mesh ingest cap)
     # POST endpoints the mesh may drive on demand for REMOTE MANAGEMENT — only when the operator opted
@@ -25914,6 +26513,11 @@ def make_handler(cache):
                 # is the fleet-relay surface; the full NHI/access/dest lists stay on-host in /api/ai-surface.
                 ais = getattr(cache, "ai_surface", None)
                 self._send_json(ais.access_summary() if ais else {"enabled": False})
+            elif path == "/api/pqc":
+                # Quantum readiness (1.18): probe cache + capability catalog + collector status.
+                # Whitelisted read-only for the Mesh (endpoint names and verdicts only, no traffic).
+                pqcc = getattr(cache, "pqc", None)
+                self._send_json(pqcc.detail() if pqcc else {"enabled": False})
             elif path == "/api/dns":
                 # P3a: DNS-query collection status + recent dedup'd queries (and the tunnelling/DGA
                 # anomalies). Whitelisted read-only; status names the source (or 'none' — never silent).
@@ -29550,6 +30154,12 @@ def main():
                     help="with --ai-audit, retain each session's PROMPT TEXT (sanitised) in the AI-agent "
                          "session forensics view. Off by default — session timelines show tool calls and "
                          "findings but withhold the prompt text until you opt in")
+    ap.add_argument("--no-pqc", action="store_true",
+                    help="disable quantum-readiness checks (default on): the crypto inventory, the "
+                         "post-quantum handshake probes and the Quantum view")
+    ap.add_argument("--no-pqc-probe", action="store_true",
+                    help="keep quantum-readiness checks but send no outbound handshake probes (probes of "
+                         "this host's own listeners on loopback still run)")
     ap.add_argument("--no-dns", action="store_true",
                     help="disable DNS-query collection (default on). Best-effort: reads a local resolver "
                          "query log on Linux (dnsmasq/Pi-hole/unbound) or the mDNSResponder unified log on "
@@ -29899,6 +30509,12 @@ def main():
                           incidents=incidents, exporter=exporter, attack=attack, decoys=decoys,
                           provenance=provenance, webshell=webshell, ialog=ialog,
                           aisurf=aisurf, ai_audit=ai_audit, dns=dns, accepted=accepted)
+    # Quantum readiness (1.18): post-quantum handshake probes + capability catalog. Default on.
+    pqc = PQCCollector(history=history, enabled=not args.no_pqc, probe_enabled=not args.no_pqc_probe,
+                       catalog_file=os.path.join(HERE, "pqc-catalog.json"),
+                       is_isolated=lambda: bool((getattr(responder, "isolation", None) or {}).get("active")))
+    pqc.start()
+    cache.pqc = pqc
     cache.ai_surface = aisurf          # full AI-surface inventory, served by /api/ai-surface
     cache.ai_audit = ai_audit          # local-only sanitised findings, served by /api/ai-audit
     cache.dns = dns                    # DNS-query collector, served by /api/dns

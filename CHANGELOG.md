@@ -6,6 +6,28 @@ agents, versioned independently.
 
 ## [Unreleased] — 1.18.0
 
+### Added
+
+- **Quantum readiness, part 1: Post-quantum handshake probes.** Both agents. This is the foundation for
+  the Quantum view coming later in 1.18.
+  - A TLS probe asks a server whether it will agree a post-quantum (ML-KEM) key exchange. It sends a
+    TLS 1.3 ClientHello that offers only post-quantum groups and an empty key share. A server that
+    supports one replies with a HelloRetryRequest naming it. The probe stops there: no keys are
+    exchanged and nothing is authenticated or decrypted.
+  - An SSH probe reads the server's key-exchange list, which is sent in the clear before login, and
+    disconnects.
+  - Verdicts: Post-quantum, pre-standard (the retired Kyber draft), classical, or no TLS 1.3. Each
+    carries the negotiated group and a confidence level.
+  - A capability catalog records which crypto stacks (OpenSSL, LibreSSL, OpenSSH, Go, Java, Node,
+    browsers, Apple's network stack) negotiate post-quantum key exchange by default, by version. It
+    also records the migration deadlines from NIST IR 8547, OMB M-26-15, the UK NCSC and the EU. A
+    `pqc-catalog.json` next to the agent overrides the built-in catalog.
+  - Results are cached for a week per server. Probes are limited to 20 per cycle, use a 3-second
+    timeout, and stop while the host is isolated.
+  - New endpoint: `/api/pqc` (status, cached results and catalog). The Mesh can read it.
+  - On by default. `--no-pqc` turns quantum-readiness checks off. `--no-pqc-probe` stops outbound
+    probes and still lets the agent probe its own listeners over loopback.
+
 ### Fixed
 
 - **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps

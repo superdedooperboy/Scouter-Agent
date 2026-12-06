@@ -14418,6 +14418,7 @@ PQC_PROBE_TIMEOUT = 3.0
 PQC_PROBE_BUDGET = 20              # outbound probes per collector cycle
 PQC_SSH_BANNER = b"SSH-2.0-Scouter_PQCProbe\r\n"
 PQC_READ_CAP = 32768               # never read more than this from a probed server
+PQC_PROBE_DEADLINE = 10.0          # whole-exchange limit, so a server trickling bytes can't hold a probe
 
 # Status values used by the catalog and by verdicts.
 PQC_STATUS = ("pq-default", "pq-capable", "pre-standard", "classical", "unknown")
@@ -14657,13 +14658,25 @@ def pqc_tls_verdict(parsed, fallback=False):
     return out
 
 
-def _pqc_recv_record(sock, cap=PQC_READ_CAP):
-    """Read one complete TLS record (header + body) or whatever arrived before EOF/timeout."""
+def _pqc_recv_by(sock, n, deadline):
+    """sock.recv(n), but never waiting past `deadline` (time.monotonic()); b"" once it has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return b""
+    per_read = getattr(sock, "gettimeout", lambda: None)() or left
+    sock.settimeout(min(left, per_read))
+    return sock.recv(n)
+
+
+def _pqc_recv_record(sock, cap=PQC_READ_CAP, deadline=None):
+    """Read one complete TLS record (header + body) or whatever arrived before EOF, timeout or the
+    probe's overall deadline."""
+    deadline = deadline or time.monotonic() + PQC_PROBE_DEADLINE
     buf = b""
     want = 5
     while len(buf) < want and len(buf) < cap:
         try:
-            chunk = sock.recv(min(4096, want - len(buf)))
+            chunk = _pqc_recv_by(sock, min(4096, want - len(buf)), deadline)
         except (socket.timeout, OSError):
             break
         if not chunk:
@@ -14755,11 +14768,13 @@ def pqc_probe_ssh(host, port=22, timeout=PQC_PROBE_TIMEOUT, connect=None):
     try:
         sock = connect((host, int(port)), timeout)
         sock.settimeout(timeout)
-        buf, banner = b"", None
-        while banner is None and len(buf) < 8192:
-            chunk = sock.recv(4096)
+        deadline = time.monotonic() + PQC_PROBE_DEADLINE
+        buf, banner, seen = b"", None, 0
+        while banner is None and seen < 8192:              # total bytes, consumed lines included
+            chunk = _pqc_recv_by(sock, 4096, deadline)
             if not chunk:
                 break
+            seen += len(chunk)
             buf += chunk
             while b"\n" in buf:                      # RFC 4253 §4.2: lines before "SSH-" may appear
                 line, buf = buf.split(b"\n", 1)
@@ -14770,7 +14785,7 @@ def pqc_probe_ssh(host, port=22, timeout=PQC_PROBE_TIMEOUT, connect=None):
             raise ValueError("no SSH version line")
         sock.sendall(PQC_SSH_BANNER)
         while len(buf) < 5:
-            chunk = sock.recv(4096)
+            chunk = _pqc_recv_by(sock, 4096, deadline)
             if not chunk:
                 raise ValueError("closed before KEXINIT")
             buf += chunk
@@ -14778,7 +14793,7 @@ def pqc_probe_ssh(host, port=22, timeout=PQC_PROBE_TIMEOUT, connect=None):
         if plen > PQC_READ_CAP:
             raise ValueError("implausible packet length")
         while len(buf) < 4 + plen:
-            chunk = sock.recv(4096)
+            chunk = _pqc_recv_by(sock, 4096, deadline)
             if not chunk:
                 raise ValueError("truncated KEXINIT")
             buf += chunk

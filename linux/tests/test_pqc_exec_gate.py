@@ -209,5 +209,79 @@ class UntrustedFiles(unittest.TestCase):
         self.assertEqual(inv["keys"]["authorized_keys"], {})
 
 
+class Trickle:
+    """A probed server that never finishes: each recv returns `chunk` after `delay` seconds."""
+    def __init__(self, chunk, delay=0.0):
+        self.chunk, self.delay, self.timeout, self.sent = chunk, delay, None, b""
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def gettimeout(self):
+        return self.timeout
+
+    def recv(self, n):
+        if self.delay:
+            import time
+            time.sleep(self.delay)
+        return self.chunk[:n]
+
+    def sendall(self, b):
+        self.sent += b
+
+    def close(self):
+        pass
+
+
+class HostileServers(unittest.TestCase):
+    """A probed server can't hold the collector: byte caps AND a whole-exchange deadline."""
+
+    def setUp(self):
+        self._orig = agent.PQC_PROBE_DEADLINE
+        agent.PQC_PROBE_DEADLINE = 0.4
+
+    def tearDown(self):
+        agent.PQC_PROBE_DEADLINE = self._orig
+
+    def probe(self, fn, sock):
+        import time
+        t0 = time.monotonic()
+        done, res = _bounded(lambda: fn("192.0.2.1", connect=lambda addr, timeout=None: sock), 10)
+        return done, res, time.monotonic() - t0
+
+    def test_ssh_slow_pre_banner_lines_hit_the_deadline(self):
+        done, res, took = self.probe(agent.pqc_probe_ssh, Trickle(b"hello\n", 0.05))
+        self.assertTrue(done)
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertLess(took, 3)
+
+    def test_ssh_fast_endless_pre_banner_lines_hit_the_byte_cap(self):
+        sock = Trickle(b"x" * 100 + b"\n")
+        done, res, _ = self.probe(agent.pqc_probe_ssh, sock)
+        self.assertTrue(done)
+        self.assertEqual(res["verdict"], "unknown")
+
+    def test_ssh_trickled_kexinit_hits_the_deadline(self):
+        class Slow(Trickle):
+            def __init__(self):
+                super().__init__(b"", 0.05)
+                self.n = 0
+            def recv(self, n):
+                self.n += 1
+                if self.n == 1:
+                    return b"SSH-2.0-x\r\n\x00\x00\x10\x00"     # banner + a 4 KiB packet header
+                return super().recv(n) or b"\x00"
+        done, res, took = self.probe(agent.pqc_probe_ssh, Slow())
+        self.assertTrue(done)
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertLess(took, 3)
+
+    def test_tls_trickled_record_hits_the_deadline(self):
+        sock = Trickle(b"\x16", 0.05)            # one byte at a time, forever
+        done, res, took = self.probe(agent.pqc_probe_tls, sock)
+        self.assertTrue(done)
+        self.assertLess(took, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

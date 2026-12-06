@@ -23,7 +23,8 @@ agents, versioned independently.
     also records the migration deadlines from NIST IR 8547, OMB M-26-15, the UK NCSC and the EU. A
     `pqc-catalog.json` next to the agent overrides the built-in catalog.
   - Results are cached for a week per server. Probes are limited to 20 per cycle, use a 3-second
-    timeout, and stop while the host is isolated.
+    timeout per read and 10 seconds per exchange (so a server trickling bytes can't hold one), read at
+    most 32 KB, and stop while the host is isolated.
   - New endpoint: `/api/pqc` (status, cached results and catalog). The Mesh can read it.
   - On by default. `--no-pqc` turns quantum-readiness checks off. `--no-pqc-probe` stops outbound
     probes and still lets the agent probe its own listeners over loopback.

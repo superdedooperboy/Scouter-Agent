@@ -9,7 +9,6 @@ the installer is root. Pure stdlib; the same file runs in both agents' test fold
 Run from the agent folder:  python3 -m unittest discover -s tests -v
 """
 import os
-import re
 import stat
 import sys
 import tempfile

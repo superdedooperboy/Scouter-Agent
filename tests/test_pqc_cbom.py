@@ -441,13 +441,24 @@ class CbomOfficialSchema(unittest.TestCase):
         store = {}
         for name in ("spdx.schema.json", "jsf-0.82.schema.json"):
             p = os.path.join(fx, name)
-            if os.path.exists(p):
-                with open(p, encoding="utf-8") as f:
-                    store["http://cyclonedx.org/schema/" + name] = json.load(f)
-        resolver = jsonschema.RefResolver.from_schema(schema, store=store)
+            if not os.path.exists(p):
+                self.skipTest("tests/fixtures/%s not present" % name)
+            with open(p, encoding="utf-8") as f:
+                store["http://cyclonedx.org/schema/" + name] = json.load(f)
+        try:                                       # jsonschema >= 4.18
+            from referencing import Registry, Resource
+            registry = Registry().with_resources(
+                (uri, Resource.from_contents(doc)) for uri, doc in store.items())
+            validator = jsonschema.Draft7Validator(schema, registry=registry,
+                                                   format_checker=jsonschema.FormatChecker())
+        except ImportError:                        # older jsonschema
+            validator = jsonschema.Draft7Validator(
+                schema, resolver=jsonschema.RefResolver.from_schema(schema, store=store),
+                format_checker=jsonschema.FormatChecker())
         for bom in (build(), build(include_destinations=True)):
-            jsonschema.Draft7Validator(schema, resolver=resolver,
-                                       format_checker=jsonschema.FormatChecker()).validate(bom)
+            errors = sorted(validator.iter_errors(bom), key=lambda e: list(e.absolute_path))
+            self.assertEqual([], ["%s: %s" % ("/".join(map(str, e.absolute_path)), e.message)
+                                  for e in errors[:10]])
 
 
 if __name__ == "__main__":

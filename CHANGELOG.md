@@ -174,6 +174,13 @@ agents, versioned independently.
 
 ### Fixed
 
+- **Security: Host data could break out of the console's HTML attributes.** Both agents. Present in
+  earlier releases. The console's HTML escaper did not escape quotes, and about 100 inline handlers
+  passed host data (alert and node ids, file paths, hashes, rule ids) inside JavaScript strings.
+  A local user who put a quote in a process name, command line or file name could add script to an
+  alert row or detail panel that ran when the operator hovered over or clicked it, with the console's
+  session. The escaper now escapes both quote characters, and every value passed inside a handler goes
+  through a JSON-encoded `jsq()`. A test fails if a quoted value is interpolated into a handler again.
 - **Phone-width layout.** Below 900 px the main pane stayed pinned to a second grid column, squeezing
   the alerts list into a narrow strip beside the header (since 1.11.2). It now spans the full width.
 - **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps

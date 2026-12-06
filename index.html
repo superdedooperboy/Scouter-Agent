@@ -1802,7 +1802,7 @@ function triageSelectHTML(id, tr){
     ['closed:Benign','✓ Close · Benign'],['closed:Malicious','✕ Close · Malicious'],
     ['closed:False Positive','⚑ Close · False Positive'],
     ['closed:Unknown','? Close · Unknown'],['closed:Security Testing','⚙ Close · Security Testing']];
-  return `<select class="trsel" onclick="event.stopPropagation()" onchange="triageChange('${esc(id)}',this.value)">`+
+  return `<select class="trsel" onclick="event.stopPropagation()" onchange="triageChange(${jsq(id)},this.value)">`+
     opts.map(([v,l])=>`<option value="${v}"${v===val?' selected':''}>${l}</option>`).join('')+
     '<option value="inc:add">➕ Add to Investigation…</option><option value="inc:remove">➖ Remove From Investigation</option>'+
     '</select>';
@@ -2117,7 +2117,12 @@ function highlightNeighbors(){
     l._el.classList.toggle('hi', hasSel && (l.s===selId||l.t===selId)); });
 }
 function badge(sev){ return `<span class="badge" style="background:${SEV_COLOR[sev]}">${sev}</span>`; }
-function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+// HTML-escape for text AND quoted attributes (both quote characters).
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// A value passed as an argument inside an inline handler (onclick="f(${jsq(x)})"): a JSON string literal,
+// attribute-escaped. esc() alone is not enough there: the browser decodes &#39; back to ' before the
+// handler's JavaScript runs, so a quote in host data (a path, a command line) would end the string.
+function jsq(s){ return esc(JSON.stringify(String(s==null?'':s))); }
 
 // ---- per-alert scoped process tree (ancestry + descendants) ----
 // Every process is in R (not just flagged ones), so we can reconstruct the real lineage locally.
@@ -2156,7 +2161,7 @@ function lineageRow(r, depth, opts){
   const pid=det.pid!=null?('pid '+det.pid):'';
   // full command line for this process (dimmed second line); fall back to the exe path
   const cmd=((det.cmdline||det.exe||'')+'').trim();
-  return `<div class="lrow${opts.cur?' cur':''}" style="padding-left:6px"${opts.cur?'':` onclick="selectAlert('${esc(r.id)}')"`}>
+  return `<div class="lrow${opts.cur?' cur':''}" style="padding-left:6px"${opts.cur?'':` onclick="selectAlert(${jsq(r.id)})"`}>
     <span class="lguide">${guide}</span><span class="ldot" style="background:${col}"></span>
     <div class="lbody">
       <div class="lline1"><span class="lname">${esc(d.label)}</span><span class="lpid">${esc(pid)}</span>
@@ -2288,7 +2293,7 @@ function renderDetail(id){
     trv={status:src.triage_status||'open',substatus:src.triage_substatus,note:src.triage_note};
     historical=true; lastSeen=src.last_seen; fromCase=!a;
   }
-  let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.label)}">${esc(n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert('${esc(id)}')">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
+  let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.label)}">${esc(n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert(${jsq(id)})">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
             <div class="dtype">${esc(n.type)} · score ${n.score}${historical?` · <span style="color:var(--muted)">${fromCase?'from the investigation record':'historical'} · last seen ${esc(timeAgo(lastSeen))}</span>`:''}</div>`;
   if(fromCase) html+='<div class="hint" style="margin:4px 0">\ud83d\uddc2 This alert is no longer live and has aged out of the alert store. '+
     'Shown from the snapshot the investigation kept when it was added.</div>';
@@ -2490,14 +2495,14 @@ function renderDetail(id){
   const rel=relatedOf(id);
   if(rel.length){
     html+='<h2>Relationships</h2><div class="chips">'+rel.map(r=>
-      `<span class="c" onclick="focusNode('${esc(r.id)}')">${esc(r.kind)}: ${esc(r.label)}</span>`).join('')+'</div>';
+      `<span class="c" onclick="focusNode(${jsq(r.id)})">${esc(r.kind)}: ${esc(r.label)}</span>`).join('')+'</div>';
   } else if(Array.isArray(det.related) && det.related.length){
     // the neighbours this alert had in the graph, stored with it — they outlive the live edges
     html+='<h2>Relationships</h2><div class="hint" style="margin:2px 0 4px">As captured while the alert was live.</div><div class="chips">'+
       det.related.map(r=>{
         const lbl=`${esc(relLabel(r.rel,r.dir==='out'))}: ${esc(r.label||r.id)}`;
         return (R.get(r.id)||histIndex.get(r.id))
-          ? `<span class="c" onclick="openRelated('${esc(r.id)}')">${lbl}</span>`
+          ? `<span class="c" onclick="openRelated(${jsq(r.id)})">${lbl}</span>`
           : `<span class="c" style="cursor:default;opacity:.7" title="No longer live and not stored as an alert">${lbl}</span>`;
       }).join('')+'</div>';
   }
@@ -2567,8 +2572,8 @@ function vtQueueRender(d){
       <span class="pri">#${i+1}</span><span class="kind">${esc(it.kind)}</span>
       <span class="qval" title="${esc(it.value)}">${esc(it.value)}</span>
       <span class="pri">p${it.priority} · ${esc(it.waiting)}s</span>
-      ${it.priority>0?`<button class="btn" title="Move to front" onclick="vtQueueAction('front','${esc(it.kind)}','${esc(it.value)}')">↑ Front</button>`:''}
-      <button class="btn" title="Cancel" onclick="vtQueueAction('cancel','${esc(it.kind)}','${esc(it.value)}')">✕</button>
+      ${it.priority>0?`<button class="btn" title="Move to front" onclick="vtQueueAction('front',${jsq(it.kind)},${jsq(it.value)})">↑ Front</button>`:''}
+      <button class="btn" title="Cancel" onclick="vtQueueAction('cancel',${jsq(it.kind)},${jsq(it.value)})">✕</button>
     </div>`).join('');
   body.innerHTML=h;
 }
@@ -2602,7 +2607,7 @@ function vtEnabled(){ return !!(raw.meta && raw.meta.vt && raw.meta.vt.enabled);
 function hashRow(label,val,link){
   return `<div class="hrow"><span class="hk">${label}</span>
     <code class="hv mono2">${esc(val)}</code>
-    <span class="hact"><span class="cp" title="copy" onclick="copyText('${esc(val)}',this)">⧉</span>
+    <span class="hact"><span class="cp" title="copy" onclick="copyText(${jsq(val)},this)">⧉</span>
     <a href="${link}" target="_blank" rel="noopener" title="Open in VirusTotal">VT↗</a></span></div>`;
 }
 function copyText(t,el){ try{ navigator.clipboard.writeText(t); }catch(e){} const o=el.textContent; el.textContent='✓'; setTimeout(()=>el.textContent=o,900); }
@@ -2674,7 +2679,7 @@ function decodedHTML(det){
        '<div class="dechd"><span class="decwhat">'+esc(l.how||'')+'</span>'+
          '<span class="off">from '+esc(l.field||'')+' · '+esc(String(l.bytes||0))+' bytes</span>'+
          '<span style="flex:1"></span>'+
-         '<span class="lnk" onclick="ccOpen(decodeURIComponent(\''+encodeURIComponent(l.source||l.text||'')+'\'),\''+esc(l.how||'')+'\')">CyberChef ↗</span>'+
+         '<span class="lnk" onclick="ccOpen(decodeURIComponent('+jsq(encodeURIComponent(l.source||l.text||''))+'),'+jsq(l.how||'')+')">CyberChef ↗</span>'+
        '</div>'+
        '<div class="mono decbody">'+esc(l.text||'')+(l.truncated?'\n… trimmed for display; '+esc(String(l.bytes||0))+' bytes in total':'')+'</div>'+
        (hits?('<div class="reasons" style="margin-top:6px">'+hits+'</div>'):'')+
@@ -2692,7 +2697,7 @@ function vtStatusHTML(vt, kind, id, excluded){
     const note = excluded ? 'skipped — browser traffic (excluded from auto-lookup)'
                           : 'baseline item — not auto-scanned';
     return `<span class="vmut">${note}</span>`+
-           (id?`<button class="btn vtbtn" onclick="vtScan('${kind}','${esc(id)}')">Scan Now</button>`:'');
+           (id?`<button class="btn vtbtn" onclick="vtScan(${jsq(kind)},${jsq(id)})">Scan Now</button>`:'');
   }
   const s=vt.status;
   if(s==='queued') return `<span class="vmut">VirusTotal: queued…</span>`;
@@ -3019,15 +3024,15 @@ function renderAlerts(){
   });
   lastAlertRowIds=rows.map(i=>i.id);
   const allSel=lastAlertRowIds.length && lastAlertRowIds.every(id=>alertSel.has(id));
-  const th=(k,l)=>`<th onclick="setSort('${k}')">${l}${sortKey===k?(sortDir<0?' ▾':' ▴'):''}</th>`;
+  const th=(k,l)=>`<th onclick="setSort(${jsq(k)})">${l}${sortKey===k?(sortDir<0?' ▾':' ▴'):''}</th>`;
   let h=toolbar+'<table class="atbl"><thead><tr>'+
     `<th class="cbcol"><input type="checkbox" title="Select all" ${allSel?'checked':''} onchange="toggleAlertSelAll(this.checked)"></th>`+
     th('sev','Sev')+th('score','Score')+th('type','Type')+th('label','Item')+th('time','Generated (UTC)')+'<th>Why (top reasons · MITRE)</th><th>Status / action</th></tr></thead><tbody>';
   for(const i of rows.slice(0, alertShowN)){
     const reasons=(i.reasons||[]).slice(0,3).map(r=>(r.mitre?`<b style="color:var(--accent)">${esc(r.mitre)}</b> `:'')+esc(r.text)).join('<br>');
     const histBadge = i.historical ? `<span class="tbadge gone" title="This node is no longer live — last seen ${esc(timeAgo(i.lastSeen))}">⊘ inactive · ${esc(timeAgo(i.lastSeen))}</span>` : '';
-    h+=`<tr class="arow${i.historical?' hist':''}${alertSel.has(i.id)?' rowsel':''}" data-sev="${esc(i.effSev||i.sev||'')}" onclick="selectAlert('${esc(i.id)}')">
-      <td class="cbcol"><input type="checkbox" class="rsel" ${alertSel.has(i.id)?'checked':''} onclick="event.stopPropagation()" onchange="toggleAlertSel('${esc(i.id)}',this.checked)"></td>
+    h+=`<tr class="arow${i.historical?' hist':''}${alertSel.has(i.id)?' rowsel':''}" data-sev="${esc(i.effSev||i.sev||'')}" onclick="selectAlert(${jsq(i.id)})">
+      <td class="cbcol"><input type="checkbox" class="rsel" ${alertSel.has(i.id)?'checked':''} onclick="event.stopPropagation()" onchange="toggleAlertSel(${jsq(i.id)},this.checked)"></td>
       <td>${sevCell(i)}</td>
       <td class="val">${i.score}</td>
       <td class="typetag">${esc(i.type)}</td>
@@ -3035,7 +3040,7 @@ function renderAlerts(){
       <td class="val" style="white-space:nowrap;color:var(--muted)">${esc(fmtUTC(i.firstSeen))}</td>
       <td>${reasons||'<span class="typetag">—</span>'}</td>
       <td>${i.suppressed
-        ? `<button class="btn" style="padding:2px 9px;font-size:11px" onclick="event.stopPropagation();unsuppressAlert('${esc(i.id)}')">🔔 Un-suppress</button>`
+        ? `<button class="btn" style="padding:2px 9px;font-size:11px" onclick="event.stopPropagation();unsuppressAlert(${jsq(i.id)})">🔔 Un-suppress</button>`
         : triageSelectHTML(i.id,i.triage)}</td></tr>`;
   }
   h+='</tbody></table>';
@@ -3283,8 +3288,8 @@ function procRow(n, depth, hasChildren, collapsed, muted){
   const pid=(n.detail&&n.detail.pid!=null)?('pid '+n.detail.pid):'';
   const cmd=(n.detail&&n.detail.cmdline)||'';
   const sevTag=n.severity!=='info'?`<span class="tsev" style="background:${col}">${n.severity}</span>`:'';
-  return `<div class="trow proc${muted?' muted':''}${n.id===selId?' sel':''}" style="padding-left:${pad}px" onclick="treeSelect('${n.id}')">
-    <span class="tw" onclick="event.stopPropagation();treeToggle('${n.id}')">${tog}</span>
+  return `<div class="trow proc${muted?' muted':''}${n.id===selId?' sel':''}" style="padding-left:${pad}px" onclick="treeSelect(${jsq(n.id)})">
+    <span class="tw" onclick="event.stopPropagation();treeToggle(${jsq(n.id)})">${tog}</span>
     <span class="tdot" style="background:${col}"></span><span class="ticon">●</span>
     <span class="tname">${esc(n.label)}</span><span class="tpid">${esc(pid)}</span>
     <span class="tcmd">${esc(cmd)}</span>${triageBadge(n.triage)}${sevTag}</div>`;
@@ -3307,7 +3312,7 @@ function leafRow(e, depth){
   else if(e.type==='shell'){ desc=d.matched||'suspicious command'; }
   else if(e.type==='detection'){ desc='SQL detection · '+(d.match_count||0)+' row(s)'; }
   const sevTag=e.severity!=='info'?`<span class="tsev" style="background:${col}">${e.severity}</span>`:'';
-  return `<div class="trow leaf${e.id===selId?' sel':''}" style="padding-left:${pad}px" onclick="treeSelect('${e.id}')">
+  return `<div class="trow leaf${e.id===selId?' sel':''}" style="padding-left:${pad}px" onclick="treeSelect(${jsq(e.id)})">
     <span class="tw">·</span><span class="tdot" style="background:${col}"></span><span class="ticon">${icon}</span>
     <span class="tname">${esc(pre)}${esc(e.label)}</span><span class="tcmd">${esc(desc)}</span>${triageBadge(e.triage)}${sevTag}</div>`;
 }
@@ -3612,7 +3617,7 @@ function aiSevColor(s){ return s==='high'?'var(--sev-high)':(s==='medium'?'var(-
 // A count tile. When `target` (a section id) is given it becomes a jump link: clicking scrolls that
 // sub-section into view, so you can reach e.g. MCP servers without scrolling past everything above it.
 function aiTile(n,label,target){
-  var oc=target?(' onclick="aiSurfScrollTo(\''+target+'\')" title="Jump to '+esc(label)+'"'):'';
+  var oc=target?(' onclick="aiSurfScrollTo('+jsq(target)+')" title="Jump to '+esc(label)+'"'):'';
   return '<div'+oc+' style="flex:1;min-width:92px;text-align:center;border:1px solid var(--line);border-radius:8px;padding:8px 4px;background:var(--panel2)'+(target?';cursor:pointer':'')+'">'+
   '<b style="display:block;font-size:20px;font-variant-numeric:tabular-nums">'+n+'</b><span style="color:var(--muted);font-size:11px">'+label+'</span></div>'; }
 function aiSurfScrollTo(id){ var el=document.getElementById(id); if(el&&el.scrollIntoView) el.scrollIntoView({behavior:'smooth',block:'start'}); }
@@ -3822,7 +3827,7 @@ function renderAiSessions(){
        ['Agent','Session','Project','Prompts','Tool calls','Findings','Last activity'].map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+
        ss.map(s=>{ const sel=(s.id===AISESSEL);
          const fl=s.flagged||0;
-         return '<tr onclick="aiSessionOpen(\''+encodeURIComponent(s.id)+'\')" style="cursor:pointer'+(sel?';background:var(--panel2)':'')+'">'+
+         return '<tr onclick="aiSessionOpen('+jsq(encodeURIComponent(s.id))+')" style="cursor:pointer'+(sel?';background:var(--panel2)':'')+'">'+
            '<td>'+esc(s.source||'')+'</td>'+
            '<td><code style="word-break:break-all">'+esc(aiSessShort(s.id))+'</code></td>'+
            '<td class="hint">'+esc(s.project||'—')+'</td>'+
@@ -4068,7 +4073,7 @@ function pqcDraw(){
      '<div class="hint" style="margin:2px 0 6px;max-width:720px">Every outbound destination from the last 7 days, ranked: SSH and VPN first, then internal hosts, then volume. A destination is protected only when both the server and the program connecting to it agree ML-KEM. New destinations are probed a few at a time, so a large backlog fills in over a few hours.</div>';
   h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">'+['all'].concat(outs).map(o=>{
        const n=o==='all'?rows.length:(cnt[o]||0), on=PQC_FILTER===o;
-       return '<button class="btn'+(on?' pri':'')+'" style="padding:3px 9px;font-size:11.5px" onclick="pqcSetFilter(\''+o+'\')">'+esc(o==='all'?'All':(PQC_OUT[o]||[o])[0])+' · '+n+'</button>';
+       return '<button class="btn'+(on?' pri':'')+'" style="padding:3px 9px;font-size:11.5px" onclick="pqcSetFilter('+jsq(o)+')">'+esc(o==='all'?'All':(PQC_OUT[o]||[o])[0])+' · '+n+'</button>';
      }).join('')+'</div>';
   if(!sel.length) h+='<div class="hint" style="padding:4px 0">None.</div>';
   else {
@@ -4213,7 +4218,7 @@ function vulnTable(rows, kind){
     let state='<span class="hint" style="margin:0">—</span>';
     if(r && r.status==='patched' && r.conflict) state='<span style="color:var(--sev-high)" title="marked patched, but still detected">patched ⚠</span>';
     else if(r) state='<span style="color:var(--good)">'+esc(VREM_LABEL[r.status]||r.status)+'</span>';
-    h+='<tr onclick="vulnSelectFinding(\''+esc(f.sig)+'\')" style="border-bottom:1px solid var(--line);cursor:pointer'+(selq?';background:var(--chip)':'')+'">'+
+    h+='<tr onclick="vulnSelectFinding('+jsq(f.sig)+')" style="border-bottom:1px solid var(--line);cursor:pointer'+(selq?';background:var(--chip)':'')+'">'+
        '<td style="padding:6px 8px"><span style="display:inline-block;min-width:58px;text-align:center;background:'+col+';color:#0b0e14;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:600">'+esc(f.severity||'')+'</span></td>'+
        '<td style="padding:6px 8px">'+esc(f.component||'?')+(f.kev?' <span title="known exploited in the wild (KEV)'+(f.kev_ransomware?' — used in ransomware':'')+'" style="background:var(--sev-critical);color:#0b0e14;border-radius:4px;padding:0 5px;font-size:10px;font-weight:700">🛑 KEV</span>':'')+(f.live?' <span title="a process from this software is running now" style="color:var(--sev-high)">⚡</span>':'')+(f.example?' <span class="hint" style="margin:0;border:1px solid var(--line);border-radius:4px;padding:0 4px">example</span>':'')+'<div class="hint" style="margin:0;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(f.title||f.cve||'')+'</div></td>'+
        '<td style="padding:6px 8px;font-variant-numeric:tabular-nums">'+esc(f.installed_version||'—')+'</td>'+
@@ -4252,7 +4257,7 @@ function vulnDetailPanel(findings){
   h+='<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="background:'+col+';color:#0b0e14;border-radius:5px;padding:1px 8px;font-size:11px;font-weight:700">'+esc(f.severity||'')+'</span>'+
      '<b style="font-size:14px">'+esc(f.component||'?')+'</b>'+(f.live?' <span style="color:var(--sev-high)" title="running now">⚡ live</span>':'')+(f.example?' <span class="hint" style="border:1px solid var(--line);border-radius:4px;padding:0 4px">example</span>':'')+'</div>';
   if(f.title) h+='<div style="margin:6px 0 8px;font-size:13px">'+esc(f.title)+'</div>';
-  if(f.kev){ var hunt=(f.cve && KEVHUNT_BYCVE[f.cve]) ? ' <button class="btn" style="font-size:10px;padding:1px 7px;vertical-align:middle" onclick="kevHuntByCve(\''+esc(f.cve)+'\')" title="Run the pre-built threat hunt for this recently-exploited CVE">▶ Hunt for this</button>' : '';
+  if(f.kev){ var hunt=(f.cve && KEVHUNT_BYCVE[f.cve]) ? ' <button class="btn" style="font-size:10px;padding:1px 7px;vertical-align:middle" onclick="kevHuntByCve('+jsq(f.cve)+')" title="Run the pre-built threat hunt for this recently-exploited CVE">▶ Hunt for this</button>' : '';
     h+='<div style="margin:4px 0 8px;padding:7px 10px;border-radius:8px;background:var(--sev-critical);color:#0b0e14;font-size:12px;font-weight:600">🛑 Known exploited in the wild'+(f.kev_ransomware?' · used in ransomware campaigns':'')+' <span style="font-weight:400;opacity:.8">— prioritize this ('+esc((f.kev_source||'kev')==='vulncheck'?'VulnCheck KEV':(f.kev_source==='cisa'?'CISA KEV':'KEV'))+')</span>'+hunt+'</div>'; }
   // key/value grid
   function kv(k,v){ return v?('<div style="display:flex;gap:8px;font-size:12px;margin:2px 0"><span class="hint" style="margin:0;width:88px;flex:none">'+k+'</span><span style="font-variant-numeric:tabular-nums">'+v+'</span></div>'):''; }
@@ -4277,8 +4282,8 @@ function vulnDetailPanel(findings){
   h+='<textarea id="vulnNote" placeholder="Note (what you patched, or the compensating control)…" style="width:100%;box-sizing:border-box;height:46px;font-size:12px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 8px;resize:vertical">'+esc(r&&r.note?r.note:'')+'</textarea>';
   h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">';
   [['patched','Patched'],['mitigated','Mitigated'],['accepted','Accept risk'],['false_positive','False positive']].forEach(function(s){
-    h+='<button class="btn" style="font-size:11px;padding:3px 9px" onclick="vulnRemediate(\''+esc(f.sig)+'\',\''+s[0]+'\')">'+s[1]+'</button>'; });
-  if(r) h+='<button class="btn" style="font-size:11px;padding:3px 9px" onclick="vulnRemediate(\''+esc(f.sig)+'\',\'open\')">Clear / reopen</button>';
+    h+='<button class="btn" style="font-size:11px;padding:3px 9px" onclick="vulnRemediate('+jsq(f.sig)+','+jsq(s[0])+')">'+s[1]+'</button>'; });
+  if(r) h+='<button class="btn" style="font-size:11px;padding:3px 9px" onclick="vulnRemediate('+jsq(f.sig)+',\'open\')">Clear / reopen</button>';
   h+='</div>';
   h+='<div class="hint" style="margin-top:6px">“Patched” auto-verifies on the next scan — it re-opens if the fix is still missing.</div>';
   h+='</div></div>';
@@ -4323,7 +4328,7 @@ function shoDraw(){
   h+='<span class="hint" style="margin:0">Mode:</span>';
   [['key','Full (your Shodan key)'],['internetdb','Lite (keyless InternetDB)']].forEach(function(m){
     const on=(d.mode===m[0]);
-    h+='<button class="btn" style="'+(on?'border-color:var(--accent);color:var(--accent)':'')+'" onclick="shoSetMode(\''+m[0]+'\')">'+m[1]+'</button>';
+    h+='<button class="btn" style="'+(on?'border-color:var(--accent);color:var(--accent)':'')+'" onclick="shoSetMode('+jsq(m[0])+')">'+m[1]+'</button>';
   });
   h+='<span style="flex:1"></span><button class="btn" onclick="shoRefresh()">Refresh</button>';
   h+='<span class="hint" style="margin:0">'+(d.ts?('updated '+vAgo(d.ts)):'not yet queried')+'</span>';
@@ -4473,7 +4478,7 @@ function renderFidelity(win){
 function fidDraw(d){
   const wrap=document.getElementById('metFidelityWrap'); if(!wrap) return;
   const dets=(d&&d.detections)||[];
-  const tabs=['day','week','month'].map(w=>`<button class="btn${w===fidWindow?' pri':''}" onclick="renderFidelity('${w}')">${w[0].toUpperCase()+w.slice(1)}</button>`).join('');
+  const tabs=['day','week','month'].map(w=>`<button class="btn${w===fidWindow?' pri':''}" onclick="renderFidelity(${jsq(w)})">${w[0].toUpperCase()+w.slice(1)}</button>`).join('');
   let h=`<h2 style="margin:0 0 4px">Noisy detections</h2>`+
     `<div class="hint" style="margin-bottom:10px">Detections generating the most benign / false-positive noise ${FID_SPANLBL[d.window]||''}, ranked by a noise score — <b>more benign/FP closes × lower confidence</b>. Spot a low-fidelity detection, then <b>Tune…</b> it to build a scoped suppression (or accept it as known noise).</div>`+
     `<div class="fidwin" style="display:flex;gap:6px;margin-bottom:12px">${tabs}</div>`;
@@ -4669,7 +4674,7 @@ function metFlowRender(){
   if(!sel){ sel=(metFlows.find(f=>f.total>0)||metFlows[0]).id; }
   metFlowSel=sel; try{localStorage.setItem('metFlowSel',sel);}catch(e){}
   if(ctl) ctl.innerHTML=defs.map(fd=>'<button class="btn'+(fd.id===sel?' pri':'')+
-    '" style="padding:2px 10px;font-size:11px;margin:0 5px 4px 0" onclick="metFlowPick(\''+fd.id+'\')">'+
+    '" style="padding:2px 10px;font-size:11px;margin:0 5px 4px 0" onclick="metFlowPick('+jsq(fd.id)+')">'+
     esc(fd.name)+'</button>').join('');
   const def=defs.find(fd=>fd.id===sel);
   if(desc) desc.innerHTML=def.desc;
@@ -5070,7 +5075,7 @@ function tlPart(kind){
 }
 function tlBar(){
   const chips=TL_ORDER.map(k=>{ const kd=TL_KINDS[k];
-    return `<span class="tlchip ${tlTypes[k]?'on':''}" onclick="tlToggleType('${k}')"><span class="tlk" style="background:${kd.c}"></span>${esc(kd.label)}</span>`;
+    return `<span class="tlchip ${tlTypes[k]?'on':''}" onclick="tlToggleType(${jsq(k)})"><span class="tlk" style="background:${kd.c}"></span>${esc(kd.label)}</span>`;
   }).join('');
   const sevOpts=['info:All','low:Low+','medium:Med+','high:High+','critical:Crit']
     .map(o=>{const p=o.split(':');return `<option value="${p[0]}" ${tlSev===p[0]?'selected':''}>${p[1]}</option>`;}).join('');
@@ -5154,7 +5159,7 @@ function tlDetail(i){
     .map(([k,v])=>`<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`).join('')+'</div>';
   if(r.sub) html+=`<div class="k" style="color:var(--muted);font-size:11px">DETAIL</div><div class="mono">${esc(String(r.sub))}</div>`;
   if(r.ref && R.get(r.ref))
-    html+=`<div style="margin:9px 0"><button class="btn" onclick="focusNode('${esc(String(r.ref))}')">↗ Focus in Graph</button>`+
+    html+=`<div style="margin:9px 0"><button class="btn" onclick="focusNode(${jsq(String(r.ref))})">↗ Focus in Graph</button>`+
           `<span class="hint" style="margin-left:8px">still live on host</span></div>`;
   html+=huntIntelHTML(r);
   host.innerHTML=html;
@@ -5367,14 +5372,14 @@ function advHuntDraw(){
        '<b style="font-size:13.5px">'+esc(a.title)+'</b>'+
        '<span class="hint" style="margin:0">published '+esc(a.published||'')+'</span>'+
        '<span style="flex:1"></span>'+
-       '<span class="clr" style="color:var(--muted);cursor:pointer;text-decoration:underline;font-size:12px" title="Clear this advisory — it won’t show again until restored" onclick="advHuntDismiss(\''+esc(a.id)+'\')">✕ Clear</span></div>';
+       '<span class="clr" style="color:var(--muted);cursor:pointer;text-decoration:underline;font-size:12px" title="Clear this advisory — it won’t show again until restored" onclick="advHuntDismiss('+jsq(a.id)+')">✕ Clear</span></div>';
     h+='<div class="hint" style="margin:4px 0 7px">'+esc(a.summary||'')+
        (a.references&&a.references.length?(' <a href="'+esc(a.references[0])+'" target="_blank" rel="noopener" style="color:var(--accent)">advisory ↗</a>'):'')+'</div>';
     (a.hunts||[]).forEach(function(hn,i){
       h+='<div style="display:flex;gap:6px;align-items:baseline;padding:3px 0;border-top:1px solid var(--line)">'+
          '<span style="flex:none;display:flex;gap:4px">'+
-         '<button class="btn" style="font-size:11px;padding:2px 9px" title="Run against this host’s recorded history (SQL)" onclick="advHuntRun(\''+esc(a.id)+'\','+i+')">▶ SQL</button>'+
-         (hn.vql?'<button class="btn" style="font-size:11px;padding:2px 9px" title="Run live on this Mac through Velociraptor (VQL)" onclick="advHuntRunVql(\''+esc(a.id)+'\','+i+')">🦖 VQL</button>':'')+
+         '<button class="btn" style="font-size:11px;padding:2px 9px" title="Run against this host’s recorded history (SQL)" onclick="advHuntRun('+jsq(a.id)+','+i+')">▶ SQL</button>'+
+         (hn.vql?'<button class="btn" style="font-size:11px;padding:2px 9px" title="Run live on this Mac through Velociraptor (VQL)" onclick="advHuntRunVql('+jsq(a.id)+','+i+')">🦖 VQL</button>':'')+
          '</span>'+
          '<div><div style="font-size:12.5px;font-weight:600">'+esc(hn.name)+'</div>'+
          '<div class="hint" style="margin:0">'+esc(hn.why||'')+'</div></div></div>';
@@ -5860,9 +5865,9 @@ function detMeshCard(r,i,source){
   const sev=`<span class="dbadge" style="background:${SEV_COLOR[r.severity]||'var(--chip)'};color:#0b0e14">${esc(r.severity)}</span>`;
   let meta=kind==='node'?`${esc(r.node_type||'any')} \u00b7 ${(r.conditions||[]).length} cond`:'SQL';
   if(r.mitre) meta+=' \u00b7 '+esc(r.mitre);
-  return `<div class="drule${r.enabled===false?' off':''}${selc}" onclick="detViewRule('${source}',${i})" title="View detection logic (managed by the Mesh)">
+  return `<div class="drule${r.enabled===false?' off':''}${selc}" onclick="detViewRule(${jsq(source)},${i})" title="View detection logic (managed by the Mesh)">
     <span class="dn">${esc(r.name||'unnamed')}</span> ${sev} <span class="dmeta">${meta}</span>
-    <span class="dact"><button class="btn" onclick="event.stopPropagation();detDuplicateFrom('${source}',${i})" title="Copy to a local editable rule">\u29c9 Duplicate</button></span></div>`;
+    <span class="dact"><button class="btn" onclick="event.stopPropagation();detDuplicateFrom(${jsq(source)},${i})" title="Copy to a local editable rule">\u29c9 Duplicate</button></span></div>`;
 }
 function detRuleCard(r,i,kind){
   const selc = (detSel&&detSel.source===kind&&detSel.idx===i)?' sel':'';
@@ -5872,14 +5877,14 @@ function detRuleCard(r,i,kind){
   let status='';
   if(kind==='sql'){ const s=(detData.sql_status&&detData.sql_status.results)?detData.sql_status.results[r.id]:null;
     if(s) status=s.ok?`<span class="dmeta">matched ${s.count}</span>`:`<span class="dmeta" style="color:var(--hot)">error</span>`; }
-  return `<div class="drule${r.enabled?'':' off'}${selc}" onclick="detViewRule('${kind}',${i})" title="View detection logic">
-    <input type="checkbox" ${r.enabled?'checked':''} title="Enable / disable" onclick="event.stopPropagation()" onchange="detToggle('${kind}',${i},this.checked)">
+  return `<div class="drule${r.enabled?'':' off'}${selc}" onclick="detViewRule(${jsq(kind)},${i})" title="View detection logic">
+    <input type="checkbox" ${r.enabled?'checked':''} title="Enable / disable" onclick="event.stopPropagation()" onchange="detToggle(${jsq(kind)},${i},this.checked)">
     <span class="dn">${esc(r.name||'unnamed')}</span> ${sev}
     <span class="dmeta">${meta}</span> ${status}
     <span class="dact">
-      <button class="btn" onclick="event.stopPropagation();detNew('${kind}',${i})">Edit</button>
-      <button class="btn" onclick="event.stopPropagation();detDuplicateFrom('${kind}',${i})" title="Duplicate as a new rule">⧉</button>
-      <button class="btn" onclick="event.stopPropagation();detDelete('${kind}',${i})" title="Delete">✕</button></span></div>`;
+      <button class="btn" onclick="event.stopPropagation();detNew(${jsq(kind)},${i})">Edit</button>
+      <button class="btn" onclick="event.stopPropagation();detDuplicateFrom(${jsq(kind)},${i})" title="Duplicate as a new rule">⧉</button>
+      <button class="btn" onclick="event.stopPropagation();detDelete(${jsq(kind)},${i})" title="Delete">✕</button></span></div>`;
 }
 // View a rule's logic (read-only) in the right pane; duplicate to a custom rule to edit.
 function detArrFor(source){ return source==='builtin'?detData.builtin_rules:source==='meshnode'?detData.mesh_node_rules:source==='meshsql'?detData.mesh_sql_rules:(source==='sql'?detData.sql_rules:detData.node_rules); }
@@ -5905,9 +5910,9 @@ function renderRuleDetail(r, source, idx){
   if(builtin && !detData.mesh_managed){                 // built-in logic is read-only, but severity is tunable (local only)
     const opts=['critical','high','medium','low','info'].map(s=>`<option value="${s}" ${s===r.severity?'selected':''}>${s}</option>`).join('');
     html+='<h2>Severity</h2><div class="row" style="align-items:center;gap:8px;margin-bottom:4px">'+
-      `<select onchange="detSetBuiltinSeverity('${esc(r.id)}',this.value)" style="width:auto;display:inline-block">${opts}</select>`+
+      `<select onchange="detSetBuiltinSeverity(${jsq(r.id)},this.value)" style="width:auto;display:inline-block">${opts}</select>`+
       (r.overridden
-        ? `<span class="hint">overridden from <b>${esc(r.default_severity)}</b> · <span class="c" style="cursor:pointer" onclick="detSetBuiltinSeverity('${esc(r.id)}','default')">reset to default</span></span>`
+        ? `<span class="hint">overridden from <b>${esc(r.default_severity)}</b> · <span class="c" style="cursor:pointer" onclick="detSetBuiltinSeverity(${jsq(r.id)},'default')">reset to default</span></span>`
         : `<span class="hint">built-in default</span>`)+
       '</div>';
   }
@@ -5923,10 +5928,10 @@ function renderRuleDetail(r, source, idx){
   }
   html+=detRespOverrideHTML(r.id);        // custom response workflow for this detection
   html+='<h2>Actions</h2><div class="chips">';
-  if(ro) html+=`<span class="c" onclick="detDuplicateFrom('${source}',${idx})">⧉ Duplicate as local rule</span>`;
-  else { html+=`<span class="c" onclick="detNew('${source}',${idx})">✎ Edit</span>`+
-               `<span class="c" onclick="detDuplicateFrom('${source}',${idx})">⧉ Duplicate</span>`+
-               `<span class="c" onclick="detDelete('${source}',${idx})">✕ Delete</span>`; }
+  if(ro) html+=`<span class="c" onclick="detDuplicateFrom(${jsq(source)},${idx})">⧉ Duplicate as local rule</span>`;
+  else { html+=`<span class="c" onclick="detNew(${jsq(source)},${idx})">✎ Edit</span>`+
+               `<span class="c" onclick="detDuplicateFrom(${jsq(source)},${idx})">⧉ Duplicate</span>`+
+               `<span class="c" onclick="detDelete(${jsq(source)},${idx})">✕ Delete</span>`; }
   html+='</div>';
   if(ro) html+='<div class="hint" style="margin-top:8px">'+(mesh?'This rule is <b>managed by the Mesh</b> \u2014 read-only here; edit it in the Mesh console. Duplicate it to a local rule to diverge.':(detData.mesh_managed?'Built-in <b>managed by the Mesh</b> \u2014 read-only here.':'Built-in detections are always on; their <b>logic</b> is read-only, but you can change their <b>severity</b> above. Duplicate to a custom rule to tune the logic.'))+'</div>';
   host.innerHTML=html;
@@ -5940,11 +5945,11 @@ function detRespOverrideHTML(detId){
     h+='<div class="hint" style="margin-bottom:4px">Custom override — runs instead of the ATT&CK tactic workflow whenever this detection fires (mode-gated; reversible steps auto-run when armed + live):</div><div class="pbrow" style="margin-bottom:6px">';
     h+=ov.map(aid=>{ const a=pbAction(aid); return a?`<span class="pbchip" style="border-color:${pbActColor(a)}">${a.icon} ${esc(a.label)}</span>`:''; }).join('');
     h+='</div><div class="chips">'+
-       `<span class="c" onclick="pbOpenForDetection('${esc(detId)}')">✎ Edit in Response Actions</span>`+
-       `<span class="c" onclick="detClearRespOverride('${esc(detId)}')">✕ Remove override</span></div>`;
+       `<span class="c" onclick="pbOpenForDetection(${jsq(detId)})">✎ Edit in Response Actions</span>`+
+       `<span class="c" onclick="detClearRespOverride(${jsq(detId)})">✕ Remove override</span></div>`;
   } else {
     h+='<div class="hint" style="margin-bottom:5px">This detection uses its ATT&CK tactic workflow. Set a custom deterministic workflow that runs whenever it fires:</div>'+
-       `<button class="btn" onclick="pbOpenForDetection('${esc(detId)}')">⚙ Set Custom Response Workflow ▸</button>`;
+       `<button class="btn" onclick="pbOpenForDetection(${jsq(detId)})">⚙ Set Custom Response Workflow ▸</button>`;
   }
   return h;
 }
@@ -6037,7 +6042,7 @@ function detGroupHTML(g,i){
   const opts=['all','any'].map(x=>`<option value="${x}" ${(g.match==='any'?'any':'all')===x?'selected':''}>${x==='all'?'ALL of':'ANY of'}</option>`).join('');
   return `<div class="dgroup" data-gi="${i}">
     <div class="dghd"><span class="dgtag">group</span> match <select class="dgMatch" style="width:auto;display:inline-block">${opts}</select>
-      <span style="flex:1"></span><button class="btn" onclick="detRemoveItem('${i}')" title="remove group">✕ Group</button></div>
+      <span style="flex:1"></span><button class="btn" onclick="detRemoveItem(${jsq(i)})" title="remove group">✕ Group</button></div>
     <div class="dgConds">${(g.conditions||[]).map((c,j)=>detCondRow(c,i+'.'+j)).join('')}</div>
     <button class="btn" style="margin-top:4px" onclick="detAddToGroup(${i})">+ condition</button></div>`;
 }
@@ -6046,7 +6051,7 @@ function detCondRow(c,path){
     <input class="dcField" value="${escAttr(c.field||'')}" placeholder="field (e.g. cmdline)">
     <select class="dcOp">${DET_OPS.map(o=>`<option ${c.op===o?'selected':''}>${o}</option>`).join('')}</select>
     <input class="dcVal" value="${escAttr(c.value==null?'':c.value)}" placeholder="value">
-    <button class="btn" onclick="detRemoveItem('${path}')" title="remove">✕</button></div>`;
+    <button class="btn" onclick="detRemoveItem(${jsq(path)})" title="remove">✕</button></div>`;
 }
 function blankLeaf(){ return {field:'',op:'eq',value:''}; }
 // Resolve a path ("i" or "i.j") to [parentArray, index] within detEdit.rule.conditions.
@@ -6339,8 +6344,8 @@ function incidentCard(c){
   const members=(c.members||[]).map(mid=>{
     const lbl=(c.member_labels&&c.member_labels[mid])||mid;
     const pin=pinned.has(mid)?' <span class="incpin" title="Manually pinned to this investigation">\ud83d\udccc</span>':'';
-    return `<div class="incmem"><span style="cursor:pointer;flex:1" onclick="event.stopPropagation();selectAlert('${esc(mid)}')"><span class="typetag">${esc(String(mid).split(':')[0])}</span> ${esc(lbl)}${pin}</span>`+
-      `<span class="incx" title="Remove from case" onclick="event.stopPropagation();incRemoveMember('${esc(c.id)}','${esc(mid)}')">\u2715</span></div>`;
+    return `<div class="incmem"><span style="cursor:pointer;flex:1" onclick="event.stopPropagation();selectAlert(${jsq(mid)})"><span class="typetag">${esc(String(mid).split(':')[0])}</span> ${esc(lbl)}${pin}</span>`+
+      `<span class="incx" title="Remove from case" onclick="event.stopPropagation();incRemoveMember(${jsq(c.id)},${jsq(mid)})">\u2715</span></div>`;
   }).join('') || '<span class="hint">no active members</span>';
   const titleTxt=c.title?esc(c.title):'';
   const notes=(c.notes||[]).slice().reverse().map(nn=>
@@ -6356,7 +6361,7 @@ function incidentCard(c){
   // was looking is exactly the case somebody needs to look at.
   const lastUp=(c.events||[]).filter(e=>e.kind==='severity').slice(-1)[0];
   return `<div class="inccard${incOpenSet.has(c.id)?' open':''}${st!=='closed'?' openinv':''}" style="border-left:3px solid ${col}">
-    <div class="inchead" onclick="incToggle('${esc(c.id)}',this)">
+    <div class="inchead" onclick="incToggle(${jsq(c.id)},this)">
       <input type="checkbox" class="incsel" data-id="${esc(c.id)}" ${incSel.has(c.id)?'checked':''} title="Select for a bulk status change" onclick="event.stopPropagation()" onchange="incSelToggle(this.dataset.id,this.checked)">
       <span class="tdot" style="background:${col}"></span>
       <b>#${c.case_no||'?'}</b> ${titleTxt?`<b>${titleTxt}</b>`:''} <span class="hint">${c.size} alert${c.size===1?'':'s'}${types?' \u00b7 '+esc(types):''}</span>
@@ -6364,7 +6369,7 @@ function incidentCard(c){
       <span class="cdot" title="${st!=='closed'?'still open':'closed'}"></span><span class="incstatus ${esc(st)}">${esc(stlabel)}</span>
     </div>
     <div class="incbody">
-      <div class="incrow"><span class="inck">title</span><div>${titleTxt||'<span class="hint">untitled</span>'} <span class="va" onclick="event.stopPropagation();incSetTitle('${esc(c.id)}')">\u270e edit</span></div></div>
+      <div class="incrow"><span class="inck">title</span><div>${titleTxt||'<span class="hint">untitled</span>'} <span class="va" onclick="event.stopPropagation();incSetTitle(${jsq(c.id)})">\u270e edit</span></div></div>
       ${tech?`<div class="incrow"><span class="inck">ATT&amp;CK</span><div>${tech}</div></div>`:''}
       ${inds?`<div class="incrow"><span class="inck">indicators</span><div>${inds}</div></div>`:''}
       <div class="incrow"><span class="inck">members</span><div class="incmems">${members}</div></div>
@@ -6376,8 +6381,8 @@ function incidentCard(c){
       <div class="incrow"><span class="inck">case&nbsp;notes</span><div style="flex:1">
         <div class="casenotes">${notes}</div>
         <div style="display:flex;gap:6px;margin-top:6px">
-          <textarea id="incnote_${c.id}" class="incnotein" placeholder="Add a note\u2026  (\u2318/Ctrl-Enter)" onclick="event.stopPropagation()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();incAddNote('${esc(c.id)}');}"></textarea>
-          <button class="btn" onclick="event.stopPropagation();incAddNote('${esc(c.id)}')">Add Note</button>
+          <textarea id="incnote_${c.id}" class="incnotein" placeholder="Add a note\u2026  (\u2318/Ctrl-Enter)" onclick="event.stopPropagation()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();incAddNote(${jsq(c.id)});}"></textarea>
+          <button class="btn" onclick="event.stopPropagation();incAddNote(${jsq(c.id)})">Add Note</button>
         </div>
       </div></div>
       ${st!=='closed'?`<div class="incrow"><span class="inck">respond</span><div style="flex:1" id="caseplan_${esc(c.id)}">${casePlanHTML(c.id)}</div></div>`:''}
@@ -6392,7 +6397,7 @@ function triageIncSelectHTML(c){
     ['closed:Benign','✓ Close · Benign'],['closed:Malicious','✕ Close · Malicious'],
     ['closed:False Positive','⚑ Close · False Positive'],
     ['closed:Unknown','? Close · Unknown'],['closed:Security Testing','⚙ Close · Security Testing']];
-  return `<select class="trsel" onclick="event.stopPropagation()" onchange="triageIncChange('${esc(c.id)}',this.value)">`+
+  return `<select class="trsel" onclick="event.stopPropagation()" onchange="triageIncChange(${jsq(c.id)},this.value)">`+
     opts.map(([v,l])=>`<option value="${v}"${v===val?' selected':''}>${l}</option>`).join('')+'</select>';
 }
 function triageIncChange(id,val){
@@ -6498,7 +6503,7 @@ function drawAttack(){
       let cls=st.fired?'fired':(dp?('cov d'+dp):'');
       if(gs){ if(atkInGroup(t,gs)) cls+=st.covered?' ingroup':' gap'; }
       if(t.id===atkSel) cls+=' sel';
-      h+=`<div class="atkcell ${cls}" onclick="atkTechDetail('${t.id}')">
+      h+=`<div class="atkcell ${cls}" onclick="atkTechDetail(${jsq(t.id)})">
         <span class="tid">${t.id}</span>${st.fired?`<span class="fx">${st.fired}×</span>`:''}
         <span class="tnm" title="${esc(t.name)}">${esc(t.name)}</span>
         ${st.covSubs?`<span class="subx">+${st.covSubs} sub covered</span>`:''}</div>`;
@@ -6531,14 +6536,14 @@ function atkTechDetail(id){
     ? '<div class="chips">'+t.covered_by.map(s=>{
         const clk = s.id && (s.kind==='builtin'||s.kind==='custom');
         return clk
-          ? `<span class="c" onclick="atkOpenDetection('${esc(s.id)}','${esc(s.kind)}')" title="Open this detection in the Detections tab">${esc(s.label)} ↗</span>`
+          ? `<span class="c" onclick="atkOpenDetection(${jsq(s.id)},${jsq(s.kind)})" title="Open this detection in the Detections tab">${esc(s.label)} ↗</span>`
           : `<span class="c" style="cursor:default;opacity:.65" title="Always-on collector (not an editable rule)">${esc(s.label)}</span>`;
       }).join('')+'</div>'
     : '<div class="hint">Not directly covered by a detection'+((atkSubsOf[id]||[]).some(s=>s.covered_by&&s.covered_by.length)?' (but a sub-technique is — see below)':'')+'.</div>';
-  if(st.fired) html+=`<div class="hint" style="margin-top:5px;color:var(--sev-high);cursor:pointer" onclick="atkPivotFired('${esc(t.id)}')" title="Show the matching alerts in the Hunt tab">Observed on this host: fired in ${st.fired} alert(s) — <u>view alerts →</u></div>`;
+  if(st.fired) html+=`<div class="hint" style="margin-top:5px;color:var(--sev-high);cursor:pointer" onclick="atkPivotFired(${jsq(t.id)})" title="Show the matching alerts in the Hunt tab">Observed on this host: fired in ${st.fired} alert(s) — <u>view alerts →</u></div>`;
   if(subs.length) html+=`<h2>Sub-techniques</h2><div class="atktech-detail">${covRows(subs)}</div>`;
   html+=`<h2>Threat groups using this (${groups.length})</h2>`;
-  html+= groups.length ? '<div class="chips">'+groups.slice(0,60).map(g=>`<span class="c" onclick="atkSelectGroup('${g.id}')" title="Overlay ${esc(g.name)} on the matrix">${esc(g.name)}</span>`).join('')+'</div>'
+  html+= groups.length ? '<div class="chips">'+groups.slice(0,60).map(g=>`<span class="c" onclick="atkSelectGroup(${jsq(g.id)})" title="Overlay ${esc(g.name)} on the matrix">${esc(g.name)}</span>`).join('')+'</div>'
     : '<div class="hint">No groups in the dataset are recorded using this technique.</div>';
   host.innerHTML=html;
 }
@@ -6754,7 +6759,7 @@ function grpDetail(){
   let h=`<div class="dhead"><span class="dt">${esc(A.name)}</span></div>
     <div class="dtype">${esc((A.aliases||[]).join(', ')||'no known aliases')} · ${A.source==='mitre'?'MITRE ATT&CK':'feed: '+esc(A.source)}</div>`;
   if(A.desc) h+=`<div class="hint" style="margin:5px 0">${esc(A.desc)}${A.desc.length>=600?'…':''}</div>`;
-  h+=`<h2>Most similar groups</h2><div class="chips">`+ (sims.length?sims.map(x=>`<span class="c" onclick="grpSelect('${esc(x.n.id)}')" title="${grpMetric} ${(grpMetric==='shared'?x.s:x.s.toFixed(2))}">${esc(x.n.name)} · ${grpMetric==='shared'?x.s:x.s.toFixed(2)}</span>`).join(''):'<span class="hint">none above 0</span>')+`</div>`;
+  h+=`<h2>Most similar groups</h2><div class="chips">`+ (sims.length?sims.map(x=>`<span class="c" onclick="grpSelect(${jsq(x.n.id)})" title="${grpMetric} ${(grpMetric==='shared'?x.s:x.s.toFixed(2))}">${esc(x.n.name)} · ${grpMetric==='shared'?x.s:x.s.toFixed(2)}</span>`).join(''):'<span class="hint">none above 0</span>')+`</div>`;
   h+=`<h2>Techniques (${A.tech.length})</h2><div class="chips">`+A.tech.slice(0,80).map(t=>`<span class="c" title="${esc((groupsData.tech_names||{})[t]||'')}">${t}</span>`).join('')+`</div>`;
   if((A.software||[]).length) h+=`<h2>Software (${A.software.length})</h2><div class="chips">`+A.software.slice(0,60).map(s=>`<span class="c" style="cursor:default">${esc(s)}</span>`).join('')+`</div>`;
   host.innerHTML=h;
@@ -7164,13 +7169,13 @@ function chatRender(){
   const rows=(s.targets||[]).map(t=>
     '<div style="margin:7px 0 9px">'+
       '<label class="switch" style="margin:0 0 3px"><input type="checkbox" '+(t.enabled?'checked':'')+
-        ' onchange="chatToggle(\''+t.name+'\',this.checked)"> '+esc(CHAT_NAMES[t.name]||t.name)+
+        ' onchange="chatToggle('+jsq(t.name)+',this.checked)"> '+esc(CHAT_NAMES[t.name]||t.name)+
         (t.configured?' <span class="hint" style="margin-left:4px">webhook saved</span>':'')+'</label>'+
       '<input type="password" id="chatUrl_'+t.name+'" placeholder="'+(t.configured?'paste a new URL to replace':'https://… incoming webhook URL')+'" '+
         'style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:11.5px">'+
       '<div style="display:flex;gap:6px;margin-top:4px">'+
-        '<button class="btn" style="flex:1" onclick="chatSave(\''+t.name+'\')">Save</button>'+
-        '<button class="btn" style="flex:1" onclick="chatTest(\''+t.name+'\')"'+(t.configured?'':' disabled title="save a webhook URL first"')+'>Send Test</button>'+
+        '<button class="btn" style="flex:1" onclick="chatSave('+jsq(t.name)+')">Save</button>'+
+        '<button class="btn" style="flex:1" onclick="chatTest('+jsq(t.name)+')"'+(t.configured?'':' disabled title="save a webhook URL first"')+'>Send Test</button>'+
       '</div></div>').join('');
   box.innerHTML='<div class="hint" style="margin:8px 0 5px">💬 <b>Chat alerts</b> — post alerts into a channel you actually watch. '+
     'The webhook URL is the credential: it is stored in your '+esc(s.secret_backend==='keychain'?'Keychain':'0600 settings file')+
@@ -7298,22 +7303,22 @@ function aiProfileCardHTML(p, presetOpts){
   const lnk='cursor:pointer;color:var(--accent);text-decoration:underline';
   const keyRow = p.key_source==='env'
     ? `<div class="hint" style="margin-top:3px">🔑 key from <code>$${esc((aiState&&aiState.key_env)||'')}</code> (read-only)</div>`
-    : `<div style="display:flex;gap:4px;margin-top:3px">${p.has_key?`<span class="hint" style="align-self:center;white-space:nowrap">🔑 stored · <span style="${lnk}" onclick="aiClearKey('${p.id}')">clear</span></span>`:''}
-        <input type="password" id="aik-${p.id}" autocomplete="off" placeholder="${p.has_key?'replace key…':'API key (blank for local)…'}" style="flex:1 1 auto;min-width:90px;font-size:11px;padding:2px 6px" onkeydown="if(event.key==='Enter'){event.preventDefault();aiSaveKey('${p.id}')}">
-        <button class="btn" style="padding:2px 8px;font-size:11px" onclick="aiSaveKey('${p.id}')">Save Key</button></div>`;
+    : `<div style="display:flex;gap:4px;margin-top:3px">${p.has_key?`<span class="hint" style="align-self:center;white-space:nowrap">🔑 stored · <span style="${lnk}" onclick="aiClearKey(${jsq(p.id)})">clear</span></span>`:''}
+        <input type="password" id="aik-${p.id}" autocomplete="off" placeholder="${p.has_key?'replace key…':'API key (blank for local)…'}" style="flex:1 1 auto;min-width:90px;font-size:11px;padding:2px 6px" onkeydown="if(event.key==='Enter'){event.preventDefault();aiSaveKey(${jsq(p.id)})}">
+        <button class="btn" style="padding:2px 8px;font-size:11px" onclick="aiSaveKey(${jsq(p.id)})">Save Key</button></div>`;
   return `<div style="border:1px solid var(--line);border-radius:8px;padding:8px 9px;margin-bottom:7px;background:var(--chip)">
     <div style="display:flex;gap:6px;align-items:center">
-      <span title="Set as ★ Preferred (used for Hunt + auto-response)" style="cursor:pointer;font-size:14px;color:${p.preferred?'var(--sev-low)':'var(--muted)'}" onclick="aiPost({op:'preferred',id:'${p.id}'},true)">${p.preferred?'★':'☆'}</span>
-      <input type="text" id="ail-${p.id}" value="${esc(p.label)}" placeholder="name" onchange="aiUpdateProfile('${p.id}')" style="flex:1 1 auto;min-width:50px;font-size:11px;padding:2px 5px;font-weight:600">
-      <label class="switch" style="margin:0" title="Enabled (participates in comparison)"><input type="checkbox" ${p.enabled?'checked':''} onchange="aiPost({op:'toggle',id:'${p.id}',enabled:this.checked},true)"></label>
-      <span class="hint" style="${lnk}" onclick="aiRemoveProfile('${p.id}')">remove</span>
+      <span title="Set as ★ Preferred (used for Hunt + auto-response)" style="cursor:pointer;font-size:14px;color:${p.preferred?'var(--sev-low)':'var(--muted)'}" onclick="aiPost({op:'preferred',id:${jsq(p.id)}},true)">${p.preferred?'★':'☆'}</span>
+      <input type="text" id="ail-${p.id}" value="${esc(p.label)}" placeholder="name" onchange="aiUpdateProfile(${jsq(p.id)})" style="flex:1 1 auto;min-width:50px;font-size:11px;padding:2px 5px;font-weight:600">
+      <label class="switch" style="margin:0" title="Enabled (participates in comparison)"><input type="checkbox" ${p.enabled?'checked':''} onchange="aiPost({op:'toggle',id:${jsq(p.id)},enabled:this.checked},true)"></label>
+      <span class="hint" style="${lnk}" onclick="aiRemoveProfile(${jsq(p.id)})">remove</span>
     </div>
-    <select onchange="if(this.value){document.getElementById('aib-${p.id}').value=this.value;aiUpdateProfile('${p.id}');}" style="font-size:10px;padding:2px 4px;margin-top:4px;width:100%;box-sizing:border-box"><option value="">— preset fills URL —</option>${presetOpts}</select>
-    <input type="text" id="aib-${p.id}" value="${esc(p.base_url)}" placeholder="https://api…/v1" onchange="aiUpdateProfile('${p.id}')" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;font-size:11px;padding:2px 6px;margin-top:3px">
-    <input type="text" id="aim-${p.id}" value="${esc(p.model)}" placeholder="model (gpt-4o-mini / gemini-2.0-flash / …)" onchange="aiUpdateProfile('${p.id}')" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;font-size:11px;padding:2px 6px;margin-top:3px">
+    <select onchange="if(this.value){document.getElementById(${jsq('aib-'+p.id)}).value=this.value;aiUpdateProfile(${jsq(p.id)});}" style="font-size:10px;padding:2px 4px;margin-top:4px;width:100%;box-sizing:border-box"><option value="">— preset fills URL —</option>${presetOpts}</select>
+    <input type="text" id="aib-${p.id}" value="${esc(p.base_url)}" placeholder="https://api…/v1" onchange="aiUpdateProfile(${jsq(p.id)})" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;font-size:11px;padding:2px 6px;margin-top:3px">
+    <input type="text" id="aim-${p.id}" value="${esc(p.model)}" placeholder="model (gpt-4o-mini / gemini-2.0-flash / …)" onchange="aiUpdateProfile(${jsq(p.id)})" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;font-size:11px;padding:2px 6px;margin-top:3px">
     ${keyRow}
     <div style="display:flex;gap:6px;align-items:center;margin-top:5px;flex-wrap:wrap">
-      <button class="btn" style="padding:2px 8px;font-size:10px" onclick="aiTestProfile('${p.id}')">Test</button>
+      <button class="btn" style="padding:2px 8px;font-size:10px" onclick="aiTestProfile(${jsq(p.id)})">Test</button>
       <span class="hint" id="ait-${p.id}" style="font-size:10px"></span>
       ${p.preferred?'<span class="hint" style="font-size:10px;color:var(--sev-low)">★ Hunt &amp; auto-response</span>':''}
       ${(!p.is_local&&p.usable)?'<span class="hint" style="font-size:10px;color:var(--sev-medium)">off-host</span>':''}
@@ -7574,12 +7579,12 @@ function iocRender(st){
     else if(needKey) meta=`<span class="hint">needs API key ↓</span>`;
     else if(notConf) meta=`<span class="hint">set url in ioc-feeds.json</span>`;
     else meta=`<span class="hint">off</span>`;
-    if(f.custom) meta+=` · <span style="${lnk}" onclick="iocEditFeed('${f.id}')">edit</span>`+
-                       ` · <span style="${lnk}" onclick="iocRemoveFeed('${f.id}')">remove</span>`;
+    if(f.custom) meta+=` · <span style="${lnk}" onclick="iocEditFeed(${jsq(f.id)})">edit</span>`+
+                       ` · <span style="${lnk}" onclick="iocRemoveFeed(${jsq(f.id)})">remove</span>`;
     const dis=(needKey||notConf)?'disabled':'';
     return `<div style="margin:4px 0 7px">
       <label class="switch" title="${esc(f.desc)}" style="align-items:flex-start">
-        <input type="checkbox" ${f.on?'checked':''} ${dis} onchange="iocToggle('${f.id}',this.checked)">
+        <input type="checkbox" ${f.on?'checked':''} ${dis} onchange="iocToggle(${jsq(f.id)},this.checked)">
         <span style="flex:1">${dot} ${esc(f.name)}
           <span class="hint" style="font-size:9.5px;text-transform:uppercase;opacity:.7"> ${f.kinds.join('/')}</span>
         </span>
@@ -7628,7 +7633,7 @@ function iocKeyHTML(f){
   if(f.key_source==='env')   // managed via environment variable — read-only here
     return `<div style="margin-left:24px;margin-top:2px"><span class="hint">🔑 key from <code>$${esc(f.key_env||'')}</code> (read-only)</span></div>`;
   const stored = f.has_key
-    ? `<span class="hint">🔑 key stored in <b>${f.key_source==='keychain'?'Keychain':'0600 file'}</b> · <span style="${lnk}" onclick="iocClearKey('${f.id}')">clear</span></span>`
+    ? `<span class="hint">🔑 key stored in <b>${f.key_source==='keychain'?'Keychain':'0600 file'}</b> · <span style="${lnk}" onclick="iocClearKey(${jsq(f.id)})">clear</span></span>`
     : '';
   return `<div style="margin-left:24px;margin-top:3px">
     ${stored}
@@ -7636,8 +7641,8 @@ function iocKeyHTML(f){
       <input type="password" id="iockey-${f.id}" autocomplete="off" autocapitalize="off" spellcheck="false"
         placeholder="${f.has_key?'replace key…':'paste API key…'}"
         style="flex:1;min-width:0;font-size:11px;padding:3px 6px"
-        onkeydown="if(event.key==='Enter'){event.preventDefault();iocSaveKey('${f.id}')}">
-      <button class="btn" style="padding:2px 9px;font-size:11px" onclick="iocSaveKey('${f.id}')">Save</button>
+        onkeydown="if(event.key==='Enter'){event.preventDefault();iocSaveKey(${jsq(f.id)})}">
+      <button class="btn" style="padding:2px 9px;font-size:11px" onclick="iocSaveKey(${jsq(f.id)})">Save</button>
     </div>
   </div>`;
 }
@@ -7911,7 +7916,7 @@ function respRender(s){
   let h='';
   for(const m of ['scouting','defensive','counter']){
     const locked=!allowed.includes(m), sel=(m===cur);
-    h+=`<div class="modecard ${sel?'sel':''} ${locked?'locked':''}" ${locked?'':`onclick="respSetMode('${m}')"`}>
+    h+=`<div class="modecard ${sel?'sel':''} ${locked?'locked':''}" ${locked?'':`onclick="respSetMode(${jsq(m)})"`}>
       <span style="color:${RESP_COLOR[m]}">${respEmblem(m)}</span>
       <div style="flex:1"><div style="font-weight:600;color:${sel?RESP_COLOR[m]:'var(--txt)'}">${RESP_LABEL[m]}${sel?' · active':''}</div>
         <div class="hint" style="margin-top:2px">${desc[m]}</div>
@@ -7931,7 +7936,7 @@ function respRender(s){
   if(act.length){
     h+='<h2 style="margin-top:10px">Active containments</h2>'+act.map(a=>
       `<div class="vtqrow"><span class="kind">${esc(a.label)}</span><span class="qval">${esc(a.name||'')}${a.match!=null?' · '+esc(''+a.match):''}</span>`+
-      `<button class="btn" style="padding:2px 9px;font-size:11px" onclick="respUndo('${a.token}')">Undo</button></div>`).join('');
+      `<button class="btn" style="padding:2px 9px;font-size:11px" onclick="respUndo(${jsq(a.token)})">Undo</button></div>`).join('');
   }
   // Host network isolation — the big-hammer reversible containment (cut the host off the network)
   const iso=s.isolation||{};
@@ -8135,10 +8140,10 @@ function suppressRender(){
     const conds=(s.conditions||[]).map(c=>`${esc(c.field)} ${esc(c.op)} ${esc(String(c.value))}`).join(' AND ');
     const last=s.last_hit?(' · last '+timeAgo(s.last_hit)):'';
     h+=`<div class="vtqrow" style="align-items:flex-start">`+
-       `<label class="switch" style="flex:0 0 auto;margin-right:6px"><input type="checkbox" ${s.enabled?'checked':''} onchange="suppressToggle('${s.id}',this.checked)"></label>`+
+       `<label class="switch" style="flex:0 0 auto;margin-right:6px"><input type="checkbox" ${s.enabled?'checked':''} onchange="suppressToggle(${jsq(s.id)},this.checked)"></label>`+
        `<span class="qval" style="flex:1"><b>${esc(s.name||s.id)}</b> <span class="hint">[${esc(s.node_type)}]</span><div class="hint" style="font-family:monospace;font-size:10px">${conds||'(no conditions)'}</div>`+
        `<div class="hint" style="font-size:10px">suppressed ${s.hits||0}×${last}${s.reason?(' · '+esc(s.reason)):''}</div></span>`+
-       `<button class="btn" style="padding:2px 8px;font-size:11px" onclick="suppressDelete('${s.id}')">Delete</button></div>`;
+       `<button class="btn" style="padding:2px 8px;font-size:11px" onclick="suppressDelete(${jsq(s.id)})">Delete</button></div>`;
   }
   host.innerHTML=h;
 }
@@ -8249,7 +8254,7 @@ function respCapBtn(c){
   const ttl=!c.enabled?('requires '+(c.mode==='counter'?'Counter-Offensive':'Defensive')+' mode')
             :(c.destructive?'Irreversible — you’ll be asked to confirm'
               :(c.backend==='velociraptor'?'Headless Velociraptor collection':'Reversible containment'));
-  return `<button class="btn ${cls}" ${dis} title="${ttl}" onclick="respAct('${c.id}')">${c.icon} ${esc(c.label)}</button>`;
+  return `<button class="btn ${cls}" ${dis} title="${ttl}" onclick="respAct(${jsq(c.id)})">${c.icon} ${esc(c.label)}</button>`;
 }
 function respActionsHTML(type,target){
   const s=respState; if(!s||!target) return '';
@@ -8263,7 +8268,7 @@ function respActionsHTML(type,target){
     // (e.g. permanently Delete a quarantined file), but not the action already taken.
     const u=RESP_UNDO[active.undo]||{i:'↩',l:'Undo'};
     h+=`<div class="hint" style="margin-bottom:5px">⚑ Contained by Mac Scouter — <b>${esc(active.label)}</b>.</div><div class="respact">`;
-    h+=`<button class="btn def" title="Reverse this containment" onclick="respUndo('${active.token}')">${u.i} ${esc(u.l)}</button>`;
+    h+=`<button class="btn def" title="Reverse this containment" onclick="respUndo(${jsq(active.token)})">${u.i} ${esc(u.l)}</button>`;
     for(const c of caps){ if(c.id!==active.action) h+=respCapBtn(c); }
     return h+'</div>';
   }
@@ -8279,9 +8284,9 @@ function respActionsHTML(type,target){
 var CASEPLAN={};        // case id -> {loading|plan|err}
 function casePlanHTML(iid){
   const st=CASEPLAN[iid];
-  if(!st) return `<button class="btn" onclick="caseLoadPlan('${esc(iid)}')">\u{1f6e1} Plan Case Response \u25b8</button>`;
+  if(!st) return `<button class="btn" onclick="caseLoadPlan(${jsq(iid)})">\u{1f6e1} Plan Case Response \u25b8</button>`;
   if(st.loading) return '<span class="hint">resolving\u2026 <span class="hvspin">\u25cd</span></span>';
-  if(st.err) return `<span class="hint" style="color:var(--sev-high)">${esc(st.err)}</span> <span class="va" onclick="caseLoadPlan('${esc(iid)}')">retry</span>`;
+  if(st.err) return `<span class="hint" style="color:var(--sev-high)">${esc(st.err)}</span> <span class="va" onclick="caseLoadPlan(${jsq(iid)})">retry</span>`;
   const p=st.plan;
   if(!p) return `<span class="hint">No case-wide response for this case \u2014 its severity\u2019s case workflow is empty, or no member artifact is still present.</span>`;
   const scouting=((respState&&respState.mode)||'scouting')==='scouting';
@@ -8298,8 +8303,8 @@ function casePlanHTML(iid){
     `<div style="display:flex;gap:6px;align-items:center;margin-top:7px;flex-wrap:wrap">`+
     (scouting
       ? `<span class="hint">Scouting (read-only) \u2014 <span class="va" onclick="respOpen()">arm a mode</span> to run these.</span>`
-      : `<button class="btn pri" ${runnable?'':'disabled'} onclick="caseRun('${esc(iid)}')">Run ${runnable} Reversible Step${runnable===1?'':'s'}</button>`)+
-    `<span class="va" onclick="caseLoadPlan('${esc(iid)}')">\u21ba refresh</span></div></div>`;
+      : `<button class="btn pri" ${runnable?'':'disabled'} onclick="caseRun(${jsq(iid)})">Run ${runnable} Reversible Step${runnable===1?'':'s'}</button>`)+
+    `<span class="va" onclick="caseLoadPlan(${jsq(iid)})">\u21ba refresh</span></div></div>`;
 }
 function caseRedraw(iid){
   const host=document.getElementById('caseplan_'+iid);
@@ -8379,7 +8384,7 @@ function respHuntActionsHTML(row){
       const cls=c.mode==='counter'?'cnt':'def', dis=c.enabled?'':'disabled';
       const ttl=!c.enabled?('requires '+(c.mode==='counter'?'Counter-Offensive':'Defensive')+' mode')
                 :(c.destructive?'Irreversible — confirm required':(c.backend==='velociraptor'?'Headless Velociraptor collection':'Reversible containment'));
-      body+=`<button class="btn ${cls}" ${dis} title="${ttl}" onclick="respActHunt('${c.id}',${idx})">${c.icon} ${c.label}</button>`;
+      body+=`<button class="btn ${cls}" ${dis} title="${ttl}" onclick="respActHunt(${jsq(c.id)},${idx})">${c.icon} ${c.label}</button>`;
     }
     body+='</div>';
   });
@@ -8423,12 +8428,12 @@ function pbListEditor(kind,key,list){
   list.forEach((aid,i)=>{
     const a=pbAction(aid); if(!a) return;
     h+=`<span class="pbchip" style="border-color:${pbActColor(a)}">${i+1}. ${a.icon} ${esc(a.label)}`+
-       (ro?'':`<span class="pbx" title="earlier" onclick="pbMove('${kind}','${esc(key)}',${i},-1)">▲</span>`+
-       `<span class="pbx" title="later" onclick="pbMove('${kind}','${esc(key)}',${i},1)">▼</span>`+
-       `<span class="pbx" title="remove" onclick="pbRemove('${kind}','${esc(key)}',${i})">✕</span>`)+`</span>`;
+       (ro?'':`<span class="pbx" title="earlier" onclick="pbMove(${jsq(kind)},${jsq(key)},${i},-1)">▲</span>`+
+       `<span class="pbx" title="later" onclick="pbMove(${jsq(kind)},${jsq(key)},${i},1)">▼</span>`+
+       `<span class="pbx" title="remove" onclick="pbRemove(${jsq(kind)},${jsq(key)},${i})">✕</span>`)+`</span>`;
   });
   if(!ro){ const avail=((pbData&&pbData.actions)||[]).filter(a=>!inList.has(a.id));
-    if(avail.length) h+=`<select class="pbadd" onchange="if(this.value){pbAdd('${kind}','${esc(key)}',this.value);this.value=''}">`+
+    if(avail.length) h+=`<select class="pbadd" onchange="if(this.value){pbAdd(${jsq(kind)},${jsq(key)},this.value);this.value=''}">`+
       `<option value="">+ add…</option>`+avail.map(a=>`<option value="${esc(a.id)}">${a.icon} ${esc(a.label)}${a.destructive?' (Destructive)':(a.reversible?'':' (Collect)')}</option>`).join('')+`</select>`;
   }
   return h+'</div>';
@@ -8461,7 +8466,7 @@ function renderPlaybook(){
   ovIds.forEach(id=>{
     h+=`<div class="pbcard"><div class="pbhd"><b>${esc(pbDetName(id))}</b> <span class="dmeta">${esc(id)}</span>`+
        pbDetConfTag(id)+
-       `<span style="flex:1"></span>${pbData.mesh_managed?'':`<button class="btn" onclick="pbClearOverride('${esc(id)}')">✕ Remove Override</button>`}</div>`+
+       `<span style="flex:1"></span>${pbData.mesh_managed?'':`<button class="btn" onclick="pbClearOverride(${jsq(id)})">✕ Remove Override</button>`}</div>`+
        pbListEditor('override',id,pbData.overrides[id])+`</div>`;
   });
   const haveOv=new Set(ovIds);
@@ -8503,7 +8508,7 @@ function respPlanHTML(plan){
     h+=`<div class="planstep"><span class="pbchip" style="border-color:${col}">${i+1}. ${s.icon} ${esc(s.label)} · ${tag}</span>`+
        `<button class="btn ${s.destructive?'cnt':'def'}" ${scouting?'disabled title="arm a mode first"':''} onclick="respRunPlanStep(${i})">Run</button></div>`;
   });
-  if(plan.detection_id) h+=`<div class="hint" style="margin-top:7px"><span style="cursor:pointer;color:var(--accent);text-decoration:underline" onclick="pbOpenForDetection('${esc(plan.detection_id)}')">✎ Customize response for “${esc(plan.detection||'this detection')}” ▸</span></div>`;
+  if(plan.detection_id) h+=`<div class="hint" style="margin-top:7px"><span style="cursor:pointer;color:var(--accent);text-decoration:underline" onclick="pbOpenForDetection(${jsq(plan.detection_id)})">✎ Customize response for “${esc(plan.detection||'this detection')}” ▸</span></div>`;
   return h+'</div>';
 }
 function pbOpenForDetection(id){

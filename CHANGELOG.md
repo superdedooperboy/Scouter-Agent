@@ -35,6 +35,9 @@ agents, versioned independently.
     `/usr/local` (Linux).
   - Runtimes: Each Python, Node.js, Java and curl build, judged by the TLS library it uses. Go programs
     that are running, judged by the Go version that built them.
+  - Reading a version means running the program, so the agent never runs, as root, a program that
+    another user owns or can change (the file or any folder above it). That program runs as its owner
+    instead, with a minimal environment, and one that can't be checked is skipped.
   - SSH: The effective client and server key exchange, with `Include` files, per-host overrides and
     the first-value-wins rule. The client verdict follows preference order. A client that lists a
     classical algorithm ahead of ML-KEM is reported as "classical preferred", because any server that

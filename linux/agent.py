@@ -15128,6 +15128,78 @@ def pqc_go_version(path, cap=512 * 1024 * 1024):
         return None
 
 
+# --- running host binaries for their version: root never executes what another user controls ---
+# Groups whose members can already become root, so a binary they can write is no escalation: wheel on
+# both systems, plus admin on macOS (python.org's framework is admin-writable by design).
+PQC_EXEC_SAFE_GIDS = (0, 80) if sys.platform == "darwin" else (0,)
+PQC_EXEC_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"}
+
+
+def _pqc_nobody():
+    try:
+        pw = pwd.getpwnam("nobody")
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return 65534, 65534
+
+
+def pqc_exec_controller(path):
+    """None when root may run `path` itself: the file and every directory above it are root-owned and
+    writable by no one but root (or a group in PQC_EXEC_SAFE_GIDS; a sticky directory such as /tmp only
+    lets owners rename their own entries). Otherwise the uid that controls it: the first non-root owner on
+    the way up, or nobody's when the path is root-owned but writable by others. -1 when it can't be read."""
+    try:
+        cur = os.path.realpath(path)
+        seen = set()
+        while cur not in seen:
+            seen.add(cur)
+            st = os.stat(cur)
+            if st.st_uid != 0:
+                return st.st_uid
+            sticky_dir = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
+            if (st.st_mode & 0o002 and not sticky_dir) or \
+                    (st.st_mode & 0o020 and st.st_gid not in PQC_EXEC_SAFE_GIDS and not sticky_dir):
+                return _pqc_nobody()[0]
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+    except (OSError, ValueError):
+        return -1
+    return None
+
+
+def _pqc_run_demoted(cmd, uid, timeout):
+    """run() as `uid` (its primary group, no supplementary groups) with a minimal environment from /."""
+    try:
+        gid = pwd.getpwuid(uid).pw_gid
+    except KeyError:
+        gid = _pqc_nobody()[1]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=dict(PQC_EXEC_ENV),
+                           cwd="/", user=uid, group=gid, extra_groups=[], stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+def pqc_run_tool(cmd, timeout=8, run_cmd=None, euid=None):
+    """Run a host binary (cmd[0]) to read its version. As root, a binary another user controls runs as
+    that user instead, so at worst it lies about its own version; one that can't be inspected is skipped."""
+    run_cmd = run_cmd or run
+    euid = os.geteuid() if euid is None else euid
+    if euid != 0:
+        return run_cmd(cmd, timeout=timeout)
+    uid = pqc_exec_controller(cmd[0])
+    if uid is None:
+        return run_cmd(cmd, timeout=timeout)
+    if uid < 0:
+        return 127, "", "skipped: cannot inspect %s" % cmd[0]
+    return _pqc_run_demoted(cmd, uid, timeout)
+
+
 def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
     """Python / Node / Java / curl builds at the paths given ({kind: [paths]}), each classified by the
     crypto stack it negotiates TLS with."""
@@ -15143,15 +15215,15 @@ def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
                 continue
             seen.add(real)
             if kind == "python":
-                rc, out, _ = run_cmd([exe, "-I", "-c", "import ssl,sys;print(ssl.OPENSSL_VERSION);"
-                                      "print('%d.%d.%d' % sys.version_info[:3])"], timeout=8)
+                rc, out, _ = pqc_run_tool([exe, "-I", "-c", "import ssl,sys;print(ssl.OPENSSL_VERSION);"
+                                          "print('%d.%d.%d' % sys.version_info[:3])"], 8, run_cmd)
                 lines = out.strip().splitlines() if rc == 0 else []
                 if len(lines) >= 2:
                     stack, ver = pqc_parse_lib_version(lines[0])
                     rows.append(pqc_lib_row("Python %s" % lines[1].strip(), stack, ver, exe, "runtime", catalog,
                                             kind="python", runtime_version=lines[1].strip(), lib=lines[0].strip()))
             elif kind == "node":
-                rc, out, _ = run_cmd([exe, "-p", "process.version+' '+process.versions.openssl"], timeout=8)
+                rc, out, _ = pqc_run_tool([exe, "-p", "process.version+' '+process.versions.openssl"], 8, run_cmd)
                 parts = out.split() if rc == 0 else []
                 if len(parts) >= 2:
                     ver = re.match(r"\d+(?:\.\d+)*[a-z]?", parts[1])
@@ -15159,14 +15231,14 @@ def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
                                             "runtime", catalog, kind="node", runtime_version=parts[0],
                                             lib="OpenSSL " + parts[1]))
             elif kind == "java":
-                rc, out, err = run_cmd([exe, "-version"], timeout=10)
+                rc, out, err = pqc_run_tool([exe, "-version"], 10, run_cmd)
                 m = re.search(r'version "(\d+)(?:\.(\d+))?[^"]*"', (err or "") + (out or ""))
                 if m:
                     major = m.group(2) if m.group(1) == "1" else m.group(1)      # 1.8.0_392 -> 8
                     rows.append(pqc_lib_row("Java %s" % major, "java", major, exe, "runtime", catalog,
                                             kind="java", runtime_version=major, lib="JSSE"))
             elif kind == "curl":
-                rc, out, _ = run_cmd([exe, "-V"], timeout=8)
+                rc, out, _ = pqc_run_tool([exe, "-V"], 8, run_cmd)
                 first = out.splitlines()[0] if rc == 0 and out else ""
                 if first:
                     stack, ver = pqc_parse_lib_version(first)
@@ -15199,7 +15271,7 @@ def pqc_probe_python(exe, run_cmd=None, catalog=None):
     doesn't run. -I keeps the probe from importing anything out of the current directory."""
     run_cmd = run_cmd or run
     try:
-        rc, out, _ = run_cmd([exe, "-I", "-c", PQC_PY_PROBE], timeout=8)
+        rc, out, _ = pqc_run_tool([exe, "-I", "-c", PQC_PY_PROBE], 8, run_cmd)
     except (OSError, ValueError):
         return None
     lines = (out or "").strip().splitlines() if rc == 0 else []
@@ -17181,7 +17253,7 @@ def _pqc_linux_packages(catalog=None):
                                         distro_note=PQC_DISTRO_NOTE))
     exe = shutil.which("openssl")
     if exe:
-        rc, out, _ = run([exe, "version"], timeout=6)
+        rc, out, _ = pqc_run_tool([exe, "version"], 6)
         stack, ver = pqc_parse_lib_version(out)
         if stack:
             rows.append(pqc_lib_row("%s %s (openssl command)" % (_pqc_stack_label(stack), ver), stack, ver, exe,

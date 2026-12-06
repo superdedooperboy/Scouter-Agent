@@ -441,17 +441,18 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,185,80,.5)}70%{box-shadow:0 0 0 7px rgba(63,185,80,0)}100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}}
   /* Tabs sit on row 1 to the right of the brand (status pills are on their own row below). They
      wrap rather than scroll, so every tab stays visible — nothing hidden behind a scroll. */
-  .tabs{display:flex;gap:4px;flex-wrap:wrap;order:1;margin-left:auto;min-width:0}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap;order:1;min-width:0}
   .tabs button{flex:0 0 auto;background:var(--chip);color:var(--muted);border:1px solid var(--line);
     padding:6px 12px;border-radius:7px;cursor:pointer;font-size:12.5px;font-weight:600;white-space:nowrap}
   .tabs button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
   /* Tab groups: the parent row (.tabs) holds the groups plus the standalone tabs; the selected group's
-     constituent tabs show on their own row (.subtabs) underneath, right-aligned under the parents. */
+     constituent tabs show on their own row (.subtabs) underneath, left-aligned with the parent row
+     (--tabs-x, set by syncHeaderH, is the parent row's left edge). */
   .tabs button .tgcaret{display:inline-block;margin-left:6px;font-size:10px;opacity:.7;transition:transform .15s}
   .tabs button.tgroup.on .tgcaret{transform:rotate(180deg)}
-  .subtabs{order:2;flex-basis:100%;display:flex;justify-content:flex-end;min-width:0}
+  .subtabs{order:2;flex-basis:100%;display:flex;justify-content:flex-start;min-width:0;padding-left:var(--tabs-x,0px)}
   .subtabs:empty,.subtabs.none{display:none}
-  .tsub{display:flex;gap:2px;flex-wrap:wrap;justify-content:flex-end;padding:2px;border-radius:8px;
+  .tsub{display:flex;gap:2px;flex-wrap:wrap;justify-content:flex-start;padding:2px;border-radius:8px;
     background:var(--lift-sm);border:1px solid var(--line)}
   .tsub button{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid transparent;
     padding:4px 11px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap}
@@ -7221,7 +7222,10 @@ setInterval(()=>{ if(lastFetch){ const ago=Math.round((Date.now()-lastFetch)/100
 function toggleAside(side){ document.getElementById(side==='left'?'asideLeft':'asideRight').classList.toggle('open'); }
 // Track the header's real height (it can wrap to 2 rows on narrow screens) so the mobile overlay
 // sidebars start just below it.
-function syncHeaderH(){ const h=document.querySelector('header'); if(h) document.documentElement.style.setProperty('--header-h', h.offsetHeight+'px'); }
+function syncHeaderH(){ const h=document.querySelector('header'); if(!h) return;
+  const tb=h.querySelector('.tabs'), st=document.getElementById('subtabs');   // line the tab sub-row up under the groups
+  if(tb&&st) st.style.setProperty('--tabs-x', Math.max(0, tb.getBoundingClientRect().left-h.getBoundingClientRect().left-parseFloat(getComputedStyle(h).paddingLeft||0))+'px');
+  document.documentElement.style.setProperty('--header-h', h.offsetHeight+'px'); }
 window.addEventListener('resize',()=>{ W=svg.clientWidth; H=svg.clientHeight; syncHeaderH(); });
 syncHeaderH();
 

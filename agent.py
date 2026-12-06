@@ -15696,6 +15696,7 @@ def alert_evidence(node, related=None):
 # ---------------------------------------------------------------------------
 # Quantum readiness (1.18). Phase 1: handshake probes, capability catalog, probe cache.
 # Phase 2: host crypto inventory (shared half; pqc_platform_inventory() is per agent).
+# Phase 3: quantum-exposed traffic map (pqc_platform_client_stack() is per agent).
 # Design: docs/design/pqc-readiness.md.
 #
 # "Harvest now, decrypt later": traffic recorded today under classical key exchange can be decrypted
@@ -15779,8 +15780,11 @@ PQC_CATALOG = {
          "source": "Google Security Blog (planned for 131)", "basis": "secondary"},
         {"stack": "chrome", "min": "124", "max": "131", "status": "pre-standard", "note": "X25519Kyber768Draft00",
          "source": "Chromium intent to ship", "basis": "secondary"},
+        {"stack": "chrome", "max": "124", "status": "classical", "source": "Chromium intent to ship", "basis": "secondary"},
         {"stack": "firefox", "min": "132", "status": "pq-default", "note": "desktop TLS; HTTP/3 from 135",
          "source": "Mozilla bugs 1919097, 1941041", "basis": "primary"},
+        {"stack": "firefox", "max": "132", "status": "classical", "note": "the Kyber draft was behind a preference only",
+         "source": "Mozilla bug 1919097", "basis": "secondary"},
         {"stack": "nss", "min": "3.118", "status": "pq-default", "note": "mlkem768x25519 is the library default",
          "source": "NSS 3.118 release notes", "basis": "primary"},
         {"stack": "gnutls", "min": "3.8.8", "status": "pq-capable",
@@ -16248,6 +16252,24 @@ def _pqc_name(b, s, e):
     return out
 
 
+def _pqc_san_dns(b, tbs):
+    """dNSName entries of the subjectAltName extension (tbs = tbsCertificate children)."""
+    names = []
+    for t, s, e in tbs:
+        if t != 0xA3:
+            continue
+        exts = _pqc_der_children(b, *_pqc_der(b, s)[1:])
+        for _t, xs, xe in exts:
+            kids = _pqc_der_children(b, xs, xe)
+            if not kids or _pqc_oid(b[kids[0][1]:kids[0][2]]) != "2.5.29.17":
+                continue
+            _ot, os_, oe = kids[-1]
+            for gt, gs, ge in _pqc_der_children(b, *_pqc_der(b, os_)[1:]):
+                if gt == 0x82 and len(names) < 20:
+                    names.append(b[gs:ge].decode("ascii", "replace").lower())
+    return names
+
+
 def pqc_cert_summary(der):
     """Public facts about one X.509 certificate (DER): key algorithm and size, signature algorithm,
     validity, subject/issuer names, SHA-256 fingerprint, and its quantum status. Raises ValueError on
@@ -16264,6 +16286,10 @@ def pqc_cert_summary(der):
         if len(tbs) < 6:
             raise ValueError("short tbsCertificate")
         _serial, _sig, issuer, validity, subject, spki = tbs[:6]
+        try:
+            dns_names = _pqc_san_dns(b, tbs[6:])
+        except (IndexError, ValueError):
+            dns_names = []
         sig_kids = _pqc_der_children(b, top[1][1], top[1][2])
         sig_oid = _pqc_oid(b[sig_kids[0][1]:sig_kids[0][2]]) if sig_kids else ""
         times = _pqc_der_children(b, validity[1], validity[2])
@@ -16298,6 +16324,7 @@ def pqc_cert_summary(der):
             "not_after": not_after, "quantum": status,
             "past_deprecation": bool(status == "vulnerable" and not_after and not_after > PQC_DEPRECATION_DATE),
             "weak": bool(name in ("RSA", "RSA-PSS", "DSA") and bits and bits < 2048),
+            "dns_names": dns_names,
             "sha256": hashlib.sha256(b).hexdigest()}
 
 
@@ -16352,7 +16379,7 @@ def pqc_lib_row(name, stack, version, path=None, source=None, catalog=None, **ex
 
 def pqc_binary_lib_version(path, cap=64 * 1024 * 1024):
     """Scan a shared library for its embedded 'OpenSSL x.y.z' / 'LibreSSL x.y.z' version string."""
-    pat = re.compile(rb"(OpenSSL|LibreSSL) (\d+\.\d+\.\d+[a-z]?)[ \x00]")
+    pat = re.compile(rb"(OpenSSL|LibreSSL|NSS|GnuTLS) (\d+\.\d+(?:\.\d+)?[a-z]?)[ \x00]")
     try:
         if os.path.getsize(path) > cap:
             return None, None
@@ -16928,23 +16955,342 @@ def pqc_inventory_summary(inv):
             "safe": len(inv.get("safe") or []), "errors": len(inv.get("errors") or [])}
 
 
+# ---------------------------------------------------------------------------
+# Phase 3: the quantum-exposed traffic map. For every outbound destination of the last 7 days: what the
+# server supports (cached probe), what the connecting program's TLS/SSH stack offers (client side), and
+# whether the two agree a post-quantum key exchange. Only destinations the host already talked to are
+# ever probed, and the ranking decides which ones the per-cycle probe budget goes to first.
+# ---------------------------------------------------------------------------
+PQC_TLS_PORTS = {443, 8443, 4443, 10443, 465, 993, 995, 636, 853, 989, 990, 3269, 5061, 5223, 5228, 6443,
+                 8883, 9243, 2376}
+PQC_SSH_PORTS = {22, 2222}
+PQC_PLAINTEXT_PORTS = {80: "HTTP", 8080: "HTTP", 21: "FTP", 23: "Telnet"}
+PQC_VPN_PORTS = {("UDP", 51820): "wireguard", ("UDP", 500): "ipsec", ("UDP", 4500): "ipsec",
+                 ("UDP", 1194): "openvpn", ("TCP", 1194): "openvpn"}
+PQC_SSH_CLIENTS = ("ssh", "scp", "sftp")
+PQC_EXPOSURE_DAYS = 7
+PQC_EXPOSURE_ROWS = 500
+PQC_NAME_RESOLVE_CAP = 150
+PQC_OUTCOME_RANK = {"harvestable": 0, "unknown": 1, "pending": 2, "protected": 3, "not-assessed": 4}
+
+
+def pqc_dest_kind(proto, port):
+    """'ssh' | 'tls' | 'quic' | 'vpn:<kind>' | 'unencrypted:<name>' | 'other' for a destination."""
+    proto = (proto or "").upper()
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return "other"
+    if (proto, port) in PQC_VPN_PORTS:
+        return "vpn:" + PQC_VPN_PORTS[(proto, port)]
+    if proto == "UDP":
+        return "quic" if port == 443 else "other"
+    if port in PQC_SSH_PORTS:
+        return "ssh"
+    if port in PQC_TLS_PORTS:
+        return "tls"
+    if port in PQC_PLAINTEXT_PORTS:
+        return "unencrypted:" + PQC_PLAINTEXT_PORTS[port]
+    return "other"
+
+
+def _pqc_routable(ip):
+    try:
+        a = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return False
+    return not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved)
+
+
+PQC_INTERNAL_NETS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                              "100.64.0.0/10", "fc00::/7"))
+
+
+def _pqc_is_private(ip):
+    """An organization's own address space (RFC 1918, CGNAT, IPv6 ULA). Documentation and benchmarking
+    ranges are not 'internal' here, unlike ipaddress.is_private."""
+    try:
+        a = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in PQC_INTERNAL_NETS)
+
+
+def pqc_name_map(dns_rows, resolve=None, cache=None, cap=PQC_NAME_RESOLVE_CAP, now=None):
+    """{ip: hostname} for naming destinations (the TLS probe needs the name as SNI). Answers the DNS
+    collector captured come first; otherwise the names this host recently looked up are resolved again
+    (bounded; cached for an hour). Re-resolving a name the host already queried tells the resolver
+    nothing new."""
+    now = now or time.time()
+    cache = cache if cache is not None else {}
+    resolve = resolve or (lambda name: {ai[4][0] for ai in socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)})
+    out, names = {}, []
+    for r in dns_rows or []:
+        qn = (r.get("qname") or "").rstrip(".").lower()
+        if not qn or qn == "<private>" or qn.endswith((".arpa", ".local")) or "." not in qn:
+            continue
+        if r.get("resolved_ip"):
+            out.setdefault(r["resolved_ip"], qn)
+        if (r.get("qtype") or "A").upper() in ("A", "AAAA", "HTTPS", "") and qn not in names:
+            names.append(qn)
+    for qn in names[:cap]:
+        hit = cache.get(qn)
+        if not hit or now - hit[0] > 3600:
+            try:
+                ips = resolve(qn)
+            except (OSError, UnicodeError, ValueError):
+                ips = set()
+            hit = cache[qn] = (now, sorted(ips))
+        for ip in hit[1]:
+            out.setdefault(ip, qn)
+    return out
+
+
+def pqc_destinations(rows, names=None):
+    """Aggregate outbound connection rows ({raddr, rport, proto, exe, proc_name, public, times_seen,
+    last_seen, pid}) into one entry per (program, destination)."""
+    names = names or {}
+    out = {}
+    for r in rows or []:
+        ip = (r.get("raddr") or "").strip("[]")
+        if not _pqc_routable(ip):
+            continue
+        try:
+            port = int(r.get("rport") or 0)
+        except (TypeError, ValueError):
+            continue
+        proto = (r.get("proto") or "TCP").upper()
+        exe = r.get("exe") or r.get("proc_name") or "?"
+        key = (exe, ip, port, proto)
+        d = out.setdefault(key, {"exe": exe, "process": r.get("proc_name") or os.path.basename(exe), "ip": ip,
+                                 "port": port, "proto": proto, "name": names.get(ip),
+                                 "internal": _pqc_is_private(ip), "volume": 0, "last_seen": 0, "pids": []})
+        d["volume"] += int(r.get("times_seen") or 1)
+        d["last_seen"] = max(d["last_seen"], int(r.get("last_seen") or 0))
+        if r.get("pid") and r["pid"] not in d["pids"]:
+            d["pids"].append(r["pid"])
+        d["kind"] = pqc_dest_kind(proto, port)
+    return list(out.values())
+
+
+def pqc_dest_order(d):
+    """Ranking: SSH and VPN tunnels first (often the most sensitive, longest-lived data), then internal
+    hosts before public services (internal ones are what an organization can fix), then volume."""
+    k = d.get("kind") or ""
+    proto_rank = 0 if (k == "ssh" or k.startswith("vpn:")) else (1 if k in ("tls", "quic") else 2)
+    return (proto_rank, 0 if d.get("internal") else 1, -int(d.get("volume") or 0))
+
+
+def pqc_negotiated_ssh(client_kex, server_kex):
+    """The key exchange SSH will pick: the client's first algorithm the server also offers."""
+    server = set(server_kex or [])
+    for k in client_kex or []:
+        if k in server and not k.startswith(("ext-info-", "kex-strict-")):
+            return k
+    return None
+
+
+def pqc_client_stack(exe, pid=None, inventory=None, platform_fn=None, catalog=None, cache=None):
+    """What a program negotiates TLS/SSH with: {name, stack, version, status, via, confidence}.
+    Order: SSH client (exact config), inventoried runtime at this path, Go build info, then the OS-specific
+    detector (app bundles and Mach-O linkage on macOS, mapped libraries on Linux). Cached per binary."""
+    inv = inventory or {}
+    cache = cache if cache is not None else {}
+    try:
+        st = os.stat(exe)
+        ck = (exe, int(st.st_mtime), st.st_size)
+    except (OSError, TypeError, ValueError):
+        ck = (exe, None, None)
+    if ck in cache:
+        return cache[ck]
+    res = None
+    base = os.path.basename(exe or "")
+    ssh = inv.get("ssh") or {}
+    if base in PQC_SSH_CLIENTS and ssh.get("client"):
+        c = ssh["client"]
+        res = {"name": "OpenSSH %s" % ((ssh.get("version") or {}).get("openssh") or ""), "stack": "openssh",
+               "status": "pq-default" if c.get("verdict") == "pq" else (c.get("verdict") or "unknown"),
+               "kex": c.get("kex") or [], "via": "ssh config (%s)" % (c.get("source") or "default"),
+               "confidence": "high"}
+    if res is None and exe and exe.startswith("/"):
+        try:
+            real = os.path.realpath(exe)
+        except OSError:
+            real = exe
+        for r in inv.get("runtimes") or []:
+            paths = [r.get("path")] + list(r.get("also") or [])
+            if exe in paths or real in [os.path.realpath(p) for p in paths if p]:
+                res = {"name": r.get("name"), "stack": r.get("stack"), "version": r.get("version"),
+                       "status": r.get("status"), "via": "%s (%s)" % (r.get("lib") or r.get("stack"), r.get("kind")),
+                       "confidence": "high" if r.get("kind") in ("python", "node", "curl") else "medium"}
+                break
+        if res is None:
+            gv = pqc_go_version(exe)
+            if gv:
+                c = pqc_classify_stack("go", gv, catalog)
+                res = {"name": "Go %s" % gv, "stack": "go", "version": gv, "status": c.get("status"),
+                       "via": "Go build info (crypto/tls)", "confidence": "medium"}
+        if res is None and platform_fn is not None:
+            try:
+                res = platform_fn(exe, pid, catalog)
+            except Exception:  # noqa: BLE001 — detection is best-effort per binary
+                res = None
+    if res and res.get("status") is None and res.get("stack"):
+        lib = next((r for r in inv.get("libraries") or [] if r.get("stack") == res["stack"]), None)
+        if lib:
+            res.update(version=lib.get("version"), status=lib.get("status"))
+    if not res or not res.get("status"):
+        res = {"name": base or "?", "stack": None, "status": "unknown", "via": "not identified", "confidence": "low"}
+    cache[ck] = res
+    return res
+
+
+def pqc_outcome(dest, server, client):
+    """Combine the server's probe result and the client's stack into {outcome, confidence, note}.
+    outcome: protected | harvestable | unknown | pending | not-assessed | unencrypted."""
+    kind = dest.get("kind") or "other"
+    cst = (client or {}).get("status") or "unknown"
+    if kind.startswith("unencrypted:"):
+        return {"outcome": "unencrypted", "confidence": "high",
+                "note": "%s carries no encryption at all; post-quantum key exchange is beside the point" % kind[12:]}
+    if kind.startswith("vpn:"):
+        return {"outcome": "not-assessed", "confidence": "unknown",
+                "note": "VPN tunnel: see the VPN section of the inventory for its key exchange"}
+    if kind == "other":
+        return {"outcome": "not-assessed", "confidence": "unknown", "note": "not a TLS or SSH port Scouter recognizes"}
+    if not server:
+        return {"outcome": "pending", "confidence": "unknown", "note": "server not probed yet (queued by rank)"}
+    sv = server.get("verdict") or "unknown"
+    if sv == "unknown":
+        return {"outcome": "unknown", "confidence": "low", "note": server.get("note") or "probe inconclusive"}
+    if kind in ("tls", "quic") and not server.get("sni") and sv not in ("pq", "pre-standard"):
+        return {"outcome": "unknown", "confidence": "low",
+                "note": "probed by address without the server's name, so a negative answer isn't conclusive "
+                        "(shared front ends often need the name)"}
+    quic = " (QUIC; judged from the server's TCP 443)" if kind == "quic" else ""
+    if kind == "ssh" and (client or {}).get("kex") and server.get("kex"):
+        neg = pqc_negotiated_ssh(client["kex"], server["kex"])
+        if neg in PQC_SSH_KEX:
+            return {"outcome": "protected", "confidence": "verified", "negotiated": neg,
+                    "note": "negotiates %s" % neg}
+        return {"outcome": "harvestable", "confidence": "verified", "negotiated": neg,
+                "note": ("negotiates %s: the client prefers it although the server offers %s" % (neg, server.get("group"))
+                         if sv == "pq" else "negotiates %s: the server offers no post-quantum key exchange" % neg)}
+    if sv in ("classical", "no-tls13"):
+        return {"outcome": "harvestable", "confidence": "verified" if server.get("confidence") == "high" else "expected",
+                "note": "server side: %s%s" % (server.get("note") or "no post-quantum key exchange", quic)}
+    if sv == "pre-standard":
+        return {"outcome": "harvestable", "confidence": "expected",
+                "note": "server only offers the pre-standard Kyber draft" + quic}
+    # the server agrees ML-KEM; it now depends on the client
+    if cst == "pq-default" or (kind == "ssh" and cst == "pq"):
+        conf = "verified" if (client or {}).get("confidence") == "high" and server.get("confidence") == "high" else "expected"
+        return {"outcome": "protected", "confidence": conf,
+                "note": "server agrees %s; the client offers it by default%s" % (server.get("group"), quic)}
+    if cst in ("classical", "classical-preferred", "pre-standard", "pq-capable"):
+        why = {"classical": "the client's crypto stack has no ML-KEM",
+               "classical-preferred": "the client prefers a classical algorithm",
+               "pre-standard": "the client only offers the pre-standard Kyber draft",
+               "pq-capable": "the client supports ML-KEM but doesn't offer it by default"}[cst]
+        return {"outcome": "harvestable", "confidence": "expected",
+                "note": "server is ready (%s), but %s%s" % (server.get("group"), why, quic)}
+    return {"outcome": "unknown", "confidence": "low",
+            "note": "server is ready (%s); the client's crypto stack couldn't be identified%s" % (server.get("group"), quic)}
+
+
+def pqc_cert_sni(summary):
+    """A server name to probe with, from a certificate's SAN DNS names (a wildcard gives its base)."""
+    dn = (summary or {}).get("dns_names") or []
+    plain = [n for n in dn if not n.startswith("*.")]
+    name = plain[0] if plain else (dn[0][2:] if dn else None)
+    return name if name and "." in name else None
+
+
+def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_pids=None, learn_name=None):
+    """The exposure map. `probe` is PQCCollector.probe (cached, budgeted, gated); destinations are
+    probed in rank order so the budget goes to what matters most. `client_fn(exe, pid)` identifies
+    the client stack; `live_pids` maps an executable to a running pid (for mapped-library checks).
+    When a TLS destination has no known name and the nameless probe doesn't answer post-quantum,
+    `learn_name(ip, port)` reads the server's default certificate for a name to probe with again."""
+    dests = sorted(pqc_destinations(rows, names), key=pqc_dest_order)
+    client_fn = client_fn or (lambda exe, pid: None)
+    live_pids = live_pids or {}
+    servers = {}
+    out, unencrypted = [], []
+    for d in dests:
+        kind = d["kind"]
+        server = None
+        if kind in ("tls", "quic", "ssh"):
+            proto, port = ("ssh", d["port"]) if kind == "ssh" else ("tls", 443 if kind == "quic" else d["port"])
+            sk = (proto, d["ip"], port, d.get("name") if proto == "tls" else None)
+            if sk not in servers:
+                servers[sk] = probe(proto, d["ip"], port, sni=sk[3])
+                srv = servers[sk]
+                if (proto == "tls" and sk[3] is None and srv and srv.get("verdict") not in ("pq", "pre-standard")
+                        and learn_name is not None):
+                    learned = learn_name(d["ip"], port)
+                    if learned:
+                        named = probe(proto, d["ip"], port, sni=learned)
+                        if named:
+                            named = dict(named, name_source="server certificate")
+                            servers[sk] = named
+            server = servers[sk]
+            if server and server.get("sni") and not d.get("name"):
+                d["name"] = server["sni"]
+        client = client_fn(d["exe"], live_pids.get(d["exe"]) or (d["pids"][-1] if d["pids"] else None)) or {}
+        o = pqc_outcome(d, server, client)
+        row = {"process": d["process"], "exe": d["exe"], "dest": d.get("name") or d["ip"], "ip": d["ip"],
+               "name_source": (server or {}).get("name_source") or ("dns" if d.get("name") else None),
+               "port": d["port"], "proto": d["proto"], "kind": kind, "internal": d["internal"],
+               "volume": d["volume"], "last_seen": d["last_seen"],
+               "server": {k: (server or {}).get(k) for k in ("verdict", "group", "confidence", "sni", "probed_at")}
+               if server else None,
+               "client": {k: client.get(k) for k in ("name", "stack", "version", "status", "via", "confidence")}}
+        row.update(o)
+        (unencrypted if o["outcome"] == "unencrypted" else out).append(row)
+    out.sort(key=lambda r: (PQC_OUTCOME_RANK.get(r["outcome"], 9),) + pqc_dest_order(r))
+    return pqc_exposure_summary(out, unencrypted)
+
+
+def pqc_exposure_summary(rows, unencrypted):
+    assessed = [r for r in rows if r["outcome"] != "not-assessed"]
+    counts = {}
+    for r in rows:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    top = [r for r in rows if r["outcome"] == "harvestable"][:3]
+    headline = "%d of %d destinations are post-quantum protected" % (counts.get("protected", 0), len(assessed))
+    if counts.get("harvestable"):
+        headline += "; %d are harvestable today" % counts["harvestable"]
+    return {"generated": int(time.time()), "headline": headline, "counts": counts,
+            "destinations": len(assessed), "top": ["%s → %s:%d (%s)" % (r["process"], r["dest"], r["port"], r["note"])
+                                                   for r in top],
+            "rows": rows[:PQC_EXPOSURE_ROWS], "truncated": max(0, len(rows) - PQC_EXPOSURE_ROWS),
+            "unencrypted": unencrypted[:100]}
+
+
 class PQCCollector:
-    """Quantum-readiness collector: the probe cache (Phase 1) and the host crypto inventory (Phase 2),
-    served by /api/pqc. Default on (`--no-pqc` turns the feature off; `--no-pqc-probe` stops outbound
+    """Quantum-readiness collector: the probe cache (Phase 1), the host crypto inventory (Phase 2, every
+    6 hours) and the quantum-exposed traffic map (Phase 3, every cycle), served by /api/pqc. Default on (`--no-pqc` turns the feature off; `--no-pqc-probe` stops outbound
     probes, while probes of the host's own listeners stay allowed)."""
 
-    def __init__(self, history, enabled=True, probe_enabled=True, interval=6 * 3600,
-                 catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None, inventory_fn=None):
+    def __init__(self, history, enabled=True, probe_enabled=True, interval=1800, inventory_interval=6 * 3600,
+                 catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None, inventory_fn=None,
+                 exposure_fn=None, fetch_cert=None):
         self.history = history
         self.enabled = enabled
         self.probe_enabled = probe_enabled
         self.interval = max(300, int(interval))
+        self.inventory_interval = max(self.interval, int(inventory_interval))
         self.catalog = pqc_load_catalog(catalog_file) if catalog_file else PQC_CATALOG
         self.is_isolated = is_isolated or (lambda: False)
         self._probe_tls = probe_tls or pqc_probe_tls
         self._probe_ssh = probe_ssh or pqc_probe_ssh
         self._inventory_fn = inventory_fn or self._default_inventory
-        self._go_cache = {}
+        self._exposure_fn = exposure_fn or self._default_exposure
+        self._go_cache, self._client_cache, self._name_cache, self._cert_names = {}, {}, {}, {}
+        self._fetch_cert = fetch_cert or pqc_fetch_served_cert
+        self.exposure = None
+        self.exposure_seconds = None
         self.budget = PQC_PROBE_BUDGET
         self.counts = {"probes": 0, "cache_hits": 0, "refused": 0}
         self.last_run = None
@@ -16953,11 +17299,12 @@ class PQCCollector:
         self.note = "starting" if enabled else "disabled (--no-pqc)"
         self.lock = threading.Lock()
         if enabled and history is not None:
-            try:
-                saved = history.meta_get("pqc_inventory")
-                self.inventory = json.loads(saved) if saved else None
-            except (TypeError, ValueError):
-                self.inventory = None
+            for attr, key in (("inventory", "pqc_inventory"), ("exposure", "pqc_exposure")):
+                try:
+                    saved = history.meta_get(key)
+                    setattr(self, attr, json.loads(saved) if saved else None)
+                except (TypeError, ValueError):
+                    setattr(self, attr, None)
 
     def start(self):
         if not self.enabled:
@@ -16977,22 +17324,78 @@ class PQCCollector:
         return pqc_collect_inventory(procs, collect_network(), platform=pqc_platform_inventory,
                                      probe=collector.probe, catalog=collector.catalog, go_cache=collector._go_cache)
 
-    def run_once(self):
-        """One cycle: refill the probe budget, drop stale cache rows, rebuild the host inventory."""
+    def _default_exposure(self, collector):
+        h = collector.history
+        if h is None:
+            return None
+        rows = h.pqc_outbound(PQC_EXPOSURE_DAYS)
+        names = pqc_name_map(h.recent_dns(days=PQC_EXPOSURE_DAYS, limit=5000), cache=collector._name_cache)
+        live = {}
+        for pid, p in collect_processes().items():
+            if p.get("exe"):
+                live.setdefault(p["exe"], pid)
+
+        def client(exe, pid):
+            return pqc_client_stack(exe, pid, collector.inventory, pqc_platform_client_stack, collector.catalog,
+                                    collector._client_cache)
+        return pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
+                                  learn_name=collector.learn_name)
+
+    def learn_name(self, ip, port):
+        """A server name for `ip` from the certificate it serves without SNI. Outbound, so it honours the
+        same gates and budget as a probe; cached for a week (None is cached too)."""
+        if not self.enabled:
+            return None
+        hit = self._cert_names.get((ip, port))
+        if hit and time.time() - hit[0] < PQC_PROBE_TTL:
+            return hit[1]
+        if not self.probe_enabled or self.is_isolated():
+            self.counts["refused"] += 1
+            return None
+        with self.lock:
+            if self.budget <= 0:
+                self.counts["refused"] += 1
+                return None
+            self.budget -= 1
+        try:
+            der, _v = self._fetch_cert(ip, port)
+            name = pqc_cert_sni(pqc_cert_summary(der)) if der else None
+        except (OSError, ValueError, ssl.SSLError):
+            name = None
+        self._cert_names[(ip, port)] = (time.time(), name)
+        return name
+
+    def inventory_due(self):
+        at = (self.inventory or {}).get("collected_at") or 0
+        return time.time() - at >= self.inventory_interval
+
+    def run_once(self, force_inventory=False):
+        """One cycle: refill the probe budget, drop stale cache rows, rebuild the host inventory when it
+        is due (every 6 hours), then rebuild the exposure map (probing new destinations in rank order)."""
         if not self.enabled:
             return
         with self.lock:
             self.budget = PQC_PROBE_BUDGET
         if self.history is not None:
             self.history.pqc_probes_prune(int(time.time()) - 4 * PQC_PROBE_TTL)
-        self.note = "collecting the host crypto inventory"
+        if force_inventory or self.inventory_due():
+            self.note = "collecting the host crypto inventory"
+            t0 = time.time()
+            inv = self._inventory_fn(self)
+            self.inventory_seconds = round(time.time() - t0, 1)
+            if inv is not None:
+                self.inventory = inv
+                self._client_cache.clear()          # runtime/library versions may have changed
+                if self.history is not None:
+                    self.history.meta_set("pqc_inventory", json.dumps(inv, default=str))
+        self.note = "mapping quantum-exposed traffic"
         t0 = time.time()
-        inv = self._inventory_fn(self)
-        self.inventory_seconds = round(time.time() - t0, 1)
-        if inv is not None:
-            self.inventory = inv
+        exp = self._exposure_fn(self)
+        self.exposure_seconds = round(time.time() - t0, 1)
+        if exp is not None:
+            self.exposure = exp
             if self.history is not None:
-                self.history.meta_set("pqc_inventory", json.dumps(inv, default=str))
+                self.history.meta_set("pqc_exposure", json.dumps(exp, default=str))
         self.last_run = int(time.time())
         self.note = "ready"
 
@@ -17032,11 +17435,12 @@ class PQCCollector:
         return res
 
     def status(self):
-        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 2,
+        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 3,
                 "catalog_version": self.catalog.get("version"), "last_run": self.last_run,
                 "note": self.note, "counts": dict(self.counts), "budget_left": self.budget,
                 "inventory_at": (self.inventory or {}).get("collected_at"),
-                "inventory_seconds": self.inventory_seconds}
+                "inventory_seconds": self.inventory_seconds,
+                "exposure_at": (self.exposure or {}).get("generated"), "exposure_seconds": self.exposure_seconds}
 
     def detail(self, limit=500):
         probes = self.history.pqc_probes_recent(limit) if (self.enabled and self.history is not None) else []
@@ -17046,6 +17450,7 @@ class PQCCollector:
         inv = self.inventory if self.enabled else None
         return {"status": self.status(), "probes": probes, "by_verdict": by,
                 "inventory": inv, "summary": pqc_inventory_summary(inv),
+                "exposure": self.exposure if self.enabled else None,
                 "catalog": {"version": self.catalog.get("version"),
                             "stacks": self.catalog.get("stacks", []),
                             "deadlines": self.catalog.get("deadlines", [])}}
@@ -17212,6 +17617,138 @@ def pqc_platform_inventory(procs, catalog=None):
     out["go_skip_prefixes"] = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/")
     out["errors"] = errors
     return out
+
+
+PQC_MACHO_DYLIB_CMDS = {0xC, 0x80000018, 0x8000001F, 0x80000023}     # LOAD / WEAK / REEXPORT / UPWARD dylib
+PQC_APPLE_SYSTEM_PREFIXES = ("/System/", "/usr/libexec/", "/Library/Apple/")
+
+
+def pqc_macho_dylibs(path):
+    """Libraries a Mach-O executable links (its LC_LOAD_DYLIB family), reading only the header. For a
+    universal binary the slice for this Mac's architecture is used."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+            magic = head[:4]
+            if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):          # universal (fat)
+                n = struct.unpack(">I", head[4:8])[0]
+                want = 0x0100000C if platform.machine() == "arm64" else 0x01000007
+                wide = magic == b"\xca\xfe\xba\xbf"
+                size = 32 if wide else 20
+                offset = None
+                for i in range(min(n, 8)):
+                    e = head[8 + i * size:8 + (i + 1) * size]
+                    cpu = struct.unpack(">i", e[:4])[0]
+                    off = struct.unpack(">Q", e[8:16])[0] if wide else struct.unpack(">I", e[8:12])[0]
+                    if offset is None or cpu == want:
+                        offset = off
+                f.seek(offset or 0)
+                head = f.read(65536)
+                magic = head[:4]
+    except (OSError, struct.error):
+        return []
+    if magic != b"\xcf\xfa\xed\xfe":                                       # 64-bit little-endian only
+        return []
+    try:
+        ncmds = struct.unpack("<I", head[16:20])[0]
+        p, out = 32, []
+        for _ in range(min(ncmds, 512)):
+            cmd, size = struct.unpack("<II", head[p:p + 8])
+            if size < 8:
+                break
+            if cmd in PQC_MACHO_DYLIB_CMDS:
+                off = struct.unpack("<I", head[p + 8:p + 12])[0]
+                name = head[p + off:p + size].split(b"\x00", 1)[0].decode("utf-8", "replace")
+                out.append(name)
+            p += size
+            if p + 8 > len(head):
+                break
+        return out
+    except struct.error:
+        return []
+
+
+def _pqc_app_root(exe):
+    i = exe.find(".app/")
+    return exe[:i + 4] if i >= 0 else None
+
+
+def _pqc_plist(path):
+    try:
+        with open(path, "rb") as f:
+            return plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+
+
+def _pqc_resolve_dylib(name, exe):
+    """@rpath / @executable_path / @loader_path -> a concrete path, best effort."""
+    if not name.startswith("@"):
+        return name
+    rel = name.split("/", 1)[1] if "/" in name else ""
+    app = _pqc_app_root(exe)
+    for base in ([os.path.join(app, "Contents", "Frameworks")] if app else []) + [os.path.dirname(exe),
+                                                                                   os.path.join(os.path.dirname(exe), "..", "lib")]:
+        cand = os.path.normpath(os.path.join(base, rel))
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def pqc_platform_client_stack(exe, pid=None, catalog=None):
+    """macOS: which TLS stack a program uses. Apple system code and apps on URLSession/Network.framework
+    get Apple's stack; browsers and Electron apps their Chromium/Firefox version; anything linking its
+    own OpenSSL/LibreSSL that library's version."""
+    if not exe or not exe.startswith("/"):
+        return None
+    macos = (platform.mac_ver()[0] or "")
+    apple = pqc_classify_stack("apple-network", macos, catalog)
+    if exe.startswith(PQC_APPLE_SYSTEM_PREFIXES):
+        return {"name": "macOS system service", "stack": "apple-network", "version": macos, "status": apple["status"],
+                "via": "Apple network stack (system code)", "confidence": "medium"}
+    app = _pqc_app_root(exe)
+    if app:
+        info = _pqc_plist(os.path.join(app, "Contents", "Info.plist"))
+        bid = str(info.get("CFBundleIdentifier") or "")
+        ver = str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "")
+        nm = os.path.basename(app)[:-4]
+        if bid.startswith(("com.google.Chrome", "com.microsoft.edgemac", "org.chromium.Chromium")):
+            c = pqc_classify_stack("chrome", ver, catalog)
+            return {"name": "%s %s" % (nm, ver), "stack": "chrome", "version": ver, "status": c["status"],
+                    "via": "Chromium BoringSSL", "confidence": "high"}
+        if bid.startswith("org.mozilla."):
+            c = pqc_classify_stack("firefox", ver, catalog)
+            return {"name": "%s %s" % (nm, ver), "stack": "firefox", "version": ver, "status": c["status"],
+                    "via": "NSS", "confidence": "high"}
+        if bid == "com.apple.Safari":
+            return {"name": "Safari %s" % ver, "stack": "apple-network", "version": macos, "status": apple["status"],
+                    "via": "Apple network stack", "confidence": "high"}
+        efw = os.path.join(app, "Contents", "Frameworks", "Electron Framework.framework", "Resources", "Info.plist")
+        if os.path.exists(efw):
+            ev = str(_pqc_plist(efw).get("CFBundleVersion") or "")
+            em = pqc_version_key(ev)
+            if em:
+                chromium = 2 * em[0] + 64 if em[0] >= 30 else None          # Electron 30 = Chromium 124, +2 per major
+                c = pqc_classify_stack("chrome", str(chromium), catalog) if chromium else {"status": "unknown"}
+                return {"name": "%s (Electron %s)" % (nm, ev), "stack": "chrome", "version": str(chromium or ""),
+                        "status": c["status"], "via": "Electron %s ≈ Chromium %s" % (em[0], chromium or "?"),
+                        "confidence": "medium"}
+    libs = pqc_macho_dylibs(exe)
+    for name in libs:
+        low = name.lower()
+        if "libssl" in low or "libcrypto" in low or "/openssl" in low or "libressl" in low:
+            path = _pqc_resolve_dylib(name, exe)
+            if path:
+                crypto = os.path.join(os.path.dirname(path), os.path.basename(path).replace("libssl", "libcrypto"))
+                stack, ver = pqc_binary_lib_version(crypto if os.path.exists(crypto) else path)
+                if stack:
+                    c = pqc_classify_stack(stack, ver, catalog)
+                    return {"name": os.path.basename(exe), "stack": stack, "version": ver, "status": c["status"],
+                            "via": "links %s" % path, "confidence": "high"}
+    if any(("Network.framework" in x or "CFNetwork.framework" in x) for x in libs):
+        return {"name": os.path.basename(exe), "stack": "apple-network", "version": macos, "status": apple["status"],
+                "via": "links Apple's network stack", "confidence": "medium"}
+    return None
 # <<< PQC host inventory (macOS)
 
 
@@ -17868,6 +18405,23 @@ class HistoryDB:
             except Exception:  # noqa: BLE001
                 pass
 
+
+    def pqc_outbound(self, days=7, limit=20000):
+        """Outbound connections seen in the last `days` (internal and public), for the quantum-exposure
+        map: one row per connection key with the program, destination, how often it was seen, and pid."""
+        if not self.enabled:
+            return []
+        cutoff = int(time.time()) - int(days) * 86400
+        with self.lock:
+            try:
+                cur = self.conn.execute(
+                    "SELECT raddr, rport, proto, exe, proc_name, public, times_seen, last_seen, pid FROM connections "
+                    "WHERE direction='outbound' AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?",
+                    (cutoff, int(limit)))
+                return [{"raddr": r[0], "rport": r[1], "proto": r[2], "exe": r[3], "proc_name": r[4], "public": r[5],
+                         "times_seen": r[6], "last_seen": r[7], "pid": r[8]} for r in cur.fetchall()]
+            except Exception:  # noqa: BLE001
+                return []
     def record_exec_events(self, rows):
         """rows: (id, ts, pid, ppid, exe, cmdline, uid, signing_id, platform, first_seen, last_seen)."""
         if not self.enabled or not rows:

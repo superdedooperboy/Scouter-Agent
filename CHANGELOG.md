@@ -52,6 +52,26 @@ agents, versioned independently.
     Only setting names are read from these files. Key values are never kept.
   - Already safe: FileVault and LUKS volumes. Symmetric encryption at AES-128 and stronger stays safe
     against quantum attacks.
+- **Quantum readiness, part 3: Quantum-exposed traffic map.** Both agents. Every 30 minutes, each
+  outbound destination from the last 7 days is checked from both ends, per program:
+  - **Server:** The cached handshake probe.
+  - **Client:** The crypto stack the program uses. Sources: The SSH client's effective settings, the
+    inventoried Python, Node, Java and curl builds, and Go build info. On macOS, also the Chrome, Edge,
+    Firefox, Safari and Electron version, the libraries the program links, or Apple's network stack
+    for system services. On Linux, the TLS library the running process loaded.
+  - **Outcome:** Protected (both sides agree ML-KEM), harvestable (either side can't), unknown or
+    pending. Each comes with a confidence level and a reason. SSH outcomes are exact: the
+    negotiated algorithm is worked out from the client's preference order and the server's list.
+  - **Ranking:** SSH and VPN first, then internal hosts, then volume. Probes go to destinations in
+    rank order within the per-cycle budget. Plaintext HTTP, FTP and Telnet are listed separately as
+    unencrypted. UDP 443 (QUIC) is judged from the same server's TCP 443.
+  - **Hostnames:** A server often needs its hostname in the handshake. Names come from DNS answers the
+    agent captured, or from re-resolving names this host already looked up. For a destination with no
+    name, only a post-quantum answer is trusted, because servers behind shared front ends often refuse
+    a nameless probe. Anything else is retried with a name read from the server's own certificate, or
+    left as unknown.
+  - The headline, the top three harvestable connections and the ranked rows are served in `/api/pqc`
+    and kept across restarts.
 
 ### Fixed
 

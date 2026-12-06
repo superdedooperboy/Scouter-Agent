@@ -613,7 +613,7 @@ class CollectorInventory(unittest.TestCase):
         c.run_once()
         self.assertIs(seen[0], c)
         d1 = c.detail()
-        self.assertEqual(d1["status"]["phase"], 2)
+        self.assertGreaterEqual(d1["status"]["phase"], 2)
         self.assertEqual(d1["status"]["inventory_at"], 123)
         self.assertEqual(d1["summary"]["libraries"], {"pq-default": 1})
         c2 = agent.PQCCollector(history=h, inventory_fn=inv_fn)       # restart: last inventory is served at once

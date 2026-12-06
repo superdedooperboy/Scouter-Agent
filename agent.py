@@ -15694,7 +15694,8 @@ def alert_evidence(node, related=None):
 
 # >>> PQC core — shared by both agents; keep this block byte-identical (tests/test_pqc_core.py checks)
 # ---------------------------------------------------------------------------
-# Quantum readiness (1.18), Phase 1: handshake probes, capability catalog, probe cache.
+# Quantum readiness (1.18). Phase 1: handshake probes, capability catalog, probe cache.
+# Phase 2: host crypto inventory (shared half; pqc_platform_inventory() is per agent).
 # Design: docs/design/pqc-readiness.md.
 #
 # "Harvest now, decrypt later": traffic recorded today under classical key exchange can be decrypted
@@ -15936,7 +15937,8 @@ def pqc_tls_verdict(parsed, fallback=False):
     """Turn a parsed response into {verdict, family, group, tls13, confidence, note, ambiguous}."""
     kind = parsed.get("kind")
     out = {"verdict": "unknown", "family": None, "group": None, "tls13": None,
-           "confidence": "low", "note": parsed.get("note") or "", "ambiguous": False}
+           "confidence": "low", "note": parsed.get("note") or "", "ambiguous": False,
+           "tls": kind in ("hrr", "server_hello", "alert")}
     if kind in ("hrr", "server_hello"):
         gid = parsed.get("group_id")
         out["group"] = _pqc_group_name(gid)
@@ -16133,14 +16135,806 @@ def pqc_load_catalog(path):
     return PQC_CATALOG
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: host crypto inventory, the shared half. The OS-specific half (libraries, keychain or
+# certbot certificates, VPN services, disk encryption, where runtimes live) is pqc_platform_inventory(),
+# defined separately in each agent. Nothing here reads a private key: certificates come from a TLS
+# handshake or from certificate-only PEM blocks, SSH keys are counted by type from public files, and
+# VPN configs are read for directive NAMES only (a value is never kept).
+# ---------------------------------------------------------------------------
+PQC_KEY_OIDS = {            # SubjectPublicKeyInfo algorithm -> (name, quantum status)
+    "1.2.840.113549.1.1.1": ("RSA", "vulnerable"),
+    "1.2.840.113549.1.1.10": ("RSA-PSS", "vulnerable"),
+    "1.2.840.10045.2.1": ("EC", "vulnerable"),
+    "1.2.840.10040.4.1": ("DSA", "vulnerable"),
+    "1.3.101.110": ("X25519", "vulnerable"),
+    "1.3.101.111": ("X448", "vulnerable"),
+    "1.3.101.112": ("Ed25519", "vulnerable"),
+    "1.3.101.113": ("Ed448", "vulnerable"),
+    "2.16.840.1.101.3.4.3.17": ("ML-DSA-44", "pq"),          # FIPS 204
+    "2.16.840.1.101.3.4.3.18": ("ML-DSA-65", "pq"),
+    "2.16.840.1.101.3.4.3.19": ("ML-DSA-87", "pq"),
+    "2.16.840.1.101.3.4.4.1": ("ML-KEM-512", "pq"),          # FIPS 203
+    "2.16.840.1.101.3.4.4.2": ("ML-KEM-768", "pq"),
+    "2.16.840.1.101.3.4.4.3": ("ML-KEM-1024", "pq"),
+}
+for _i, _n in enumerate(("SHA2-128s", "SHA2-128f", "SHA2-192s", "SHA2-192f", "SHA2-256s", "SHA2-256f",
+                         "SHAKE-128s", "SHAKE-128f", "SHAKE-192s", "SHAKE-192f", "SHAKE-256s", "SHAKE-256f")):
+    PQC_KEY_OIDS["2.16.840.1.101.3.4.3.%d" % (20 + _i)] = ("SLH-DSA-" + _n, "pq")   # FIPS 205
+PQC_CURVE_OIDS = {"1.2.840.10045.3.1.7": ("P-256", 256), "1.3.132.0.34": ("P-384", 384),
+                  "1.3.132.0.35": ("P-521", 521), "1.3.132.0.10": ("secp256k1", 256)}
+PQC_SIG_OIDS = {"1.2.840.113549.1.1.5": "sha1WithRSAEncryption", "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
+                "1.2.840.113549.1.1.12": "sha384WithRSAEncryption", "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
+                "1.2.840.113549.1.1.10": "RSASSA-PSS", "1.2.840.10045.4.3.2": "ecdsa-with-SHA256",
+                "1.2.840.10045.4.3.3": "ecdsa-with-SHA384", "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
+                "1.3.101.112": "Ed25519", "1.3.101.113": "Ed448"}
+PQC_DEPRECATION_DATE = "2030-12-31"     # NIST IR 8547: quantum-vulnerable public-key crypto deprecated after 2030
+PQC_LIB_RE = re.compile(r"\b(OpenSSL|LibreSSL|BoringSSL|GnuTLS|NSS|wolfSSL)[ /_]v?(\d+(?:\.\d+){0,3}[a-z]?)")
+PQC_LIB_STACK = {"openssl": "openssl", "libressl": "libressl", "gnutls": "gnutls", "nss": "nss"}
+PQC_SSH_KEYTYPE_RE = re.compile(
+    r"(?:^|\s)((?:sk-)?(?:ssh-(?:rsa|dss|ed25519|ed448)|ecdsa-sha2-[A-Za-z0-9-]+)"
+    r"(?:-cert-v01)?(?:@openssh\.com)?)\s+AAAA")
+PQC_SSH_CLASSICAL_DEFAULT = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256",
+                             "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256",
+                             "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+                             "diffie-hellman-group14-sha256"]
+PQC_GO_MAGIC = b"\xff Go buildinf:"
+PQC_SCAN_CHUNK = 4 * 1024 * 1024
+PQC_MAX_LISTENERS = 48
+PQC_MAX_GO_BINARIES = 400
+PQC_WILDCARD_ADDRS = ("", "*", "0.0.0.0", "::", "[::]")
+
+
+# --- minimal DER / X.509 reader (public certificates only) ---
+def _pqc_der(b, i):
+    """(tag, content_start, content_end) of the DER element starting at b[i]."""
+    if i + 2 > len(b):
+        raise ValueError("truncated DER")
+    tag, ln = b[i], b[i + 1]
+    i += 2
+    if ln & 0x80:
+        n = ln & 0x7F
+        if n == 0 or n > 4 or i + n > len(b):
+            raise ValueError("bad DER length")
+        ln = int.from_bytes(b[i:i + n], "big")
+        i += n
+    if i + ln > len(b):
+        raise ValueError("truncated DER")
+    return tag, i, i + ln
+
+
+def _pqc_der_children(b, start, end):
+    out, i = [], start
+    while i < end:
+        t, s, e = _pqc_der(b, i)
+        out.append((t, s, e))
+        i = e
+    return out
+
+
+def _pqc_oid(raw):
+    if not raw:
+        return ""
+    first = min(raw[0] // 40, 2)
+    parts, v = [str(first), str(raw[0] - 40 * first)], 0
+    for c in raw[1:]:
+        v = (v << 7) | (c & 0x7F)
+        if not c & 0x80:
+            parts.append(str(v))
+            v = 0
+    return ".".join(parts)
+
+
+def _pqc_der_time(tag, raw):
+    s = raw.decode("ascii", "replace")
+    if tag == 0x17:                                   # UTCTime YYMMDD...
+        yy = int(s[:2])
+        year, rest = (1900 + yy if yy >= 50 else 2000 + yy), s[2:]
+    else:                                             # GeneralizedTime YYYYMMDD...
+        year, rest = int(s[:4]), s[4:]
+    return "%04d-%s-%s" % (year, rest[0:2], rest[2:4])
+
+
+def _pqc_name(b, s, e):
+    """{cn, o} from an X.509 Name."""
+    out = {}
+    for _t, rs, rend in _pqc_der_children(b, s, e):
+        for _t2, a_s, a_e in _pqc_der_children(b, rs, rend):
+            kids = _pqc_der_children(b, a_s, a_e)
+            if len(kids) >= 2 and kids[0][0] == 0x06:
+                key = {"2.5.4.3": "cn", "2.5.4.10": "o"}.get(_pqc_oid(b[kids[0][1]:kids[0][2]]))
+                if key and key not in out:
+                    out[key] = b[kids[1][1]:kids[1][2]].decode("utf-8", "replace")[:200]
+    return out
+
+
+def pqc_cert_summary(der):
+    """Public facts about one X.509 certificate (DER): key algorithm and size, signature algorithm,
+    validity, subject/issuer names, SHA-256 fingerprint, and its quantum status. Raises ValueError on
+    anything that isn't a parseable certificate."""
+    b = bytes(der)
+    try:
+        _t, s, e = _pqc_der(b, 0)
+        top = _pqc_der_children(b, s, e)
+        if len(top) < 3 or top[0][0] != 0x30:
+            raise ValueError("not a certificate")
+        tbs = _pqc_der_children(b, top[0][1], top[0][2])
+        if tbs and tbs[0][0] == 0xA0:                 # explicit version
+            tbs = tbs[1:]
+        if len(tbs) < 6:
+            raise ValueError("short tbsCertificate")
+        _serial, _sig, issuer, validity, subject, spki = tbs[:6]
+        sig_kids = _pqc_der_children(b, top[1][1], top[1][2])
+        sig_oid = _pqc_oid(b[sig_kids[0][1]:sig_kids[0][2]]) if sig_kids else ""
+        times = _pqc_der_children(b, validity[1], validity[2])
+        spki_kids = _pqc_der_children(b, spki[1], spki[2])
+        alg = _pqc_der_children(b, spki_kids[0][1], spki_kids[0][2])
+        key_oid = _pqc_oid(b[alg[0][1]:alg[0][2]])
+    except (IndexError, ValueError, struct.error) as e:
+        raise ValueError("unparseable certificate: %s" % e)
+    name, status = PQC_KEY_OIDS.get(key_oid, (key_oid, "unknown"))
+    bits, curve = None, None
+    try:
+        if name in ("RSA", "RSA-PSS"):
+            bs, be = spki_kids[1][1] + 1, spki_kids[1][2]          # skip the unused-bits byte
+            _t, ks, ke = _pqc_der(b, bs)
+            n_t, n_s, n_e = _pqc_der_children(b, ks, min(ke, be))[0]
+            bits = int.from_bytes(b[n_s:n_e], "big").bit_length()
+        elif name == "EC" and len(alg) > 1 and alg[1][0] == 0x06:
+            curve, bits = PQC_CURVE_OIDS.get(_pqc_oid(b[alg[1][1]:alg[1][2]]), (None, None))
+        elif name in ("Ed25519", "X25519"):
+            bits = 256
+        elif name in ("Ed448", "X448"):
+            bits = 448
+    except (IndexError, ValueError):
+        pass
+    subj, iss = _pqc_name(b, subject[1], subject[2]), _pqc_name(b, issuer[1], issuer[2])
+    not_after = _pqc_der_time(times[1][0], b[times[1][1]:times[1][2]]) if len(times) > 1 else None
+    sig_name = PQC_SIG_OIDS.get(sig_oid) or PQC_KEY_OIDS.get(sig_oid, (sig_oid,))[0]
+    return {"subject": subj.get("cn") or subj.get("o") or "", "issuer": iss.get("cn") or iss.get("o") or "",
+            "self_signed": b[subject[1]:subject[2]] == b[issuer[1]:issuer[2]],
+            "key_alg": name, "key_bits": bits, "curve": curve, "sig_alg": sig_name,
+            "not_before": _pqc_der_time(times[0][0], b[times[0][1]:times[0][2]]) if times else None,
+            "not_after": not_after, "quantum": status,
+            "past_deprecation": bool(status == "vulnerable" and not_after and not_after > PQC_DEPRECATION_DATE),
+            "weak": bool(name in ("RSA", "RSA-PSS", "DSA") and bits and bits < 2048),
+            "sha256": hashlib.sha256(b).hexdigest()}
+
+
+def pqc_pem_certificates(text):
+    """DER bytes of every CERTIFICATE block in PEM text. Other blocks (keys included) are skipped."""
+    out = []
+    for m in re.finditer(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", text or "", re.S):
+        try:
+            out.append(base64.b64decode("".join(m.group(1).split()), validate=True))
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
+def pqc_fetch_served_cert(host, port, sni=None, timeout=PQC_PROBE_TIMEOUT):
+    """(certificate DER, TLS version of THIS handshake) from the host's own listener. Verification is off
+    on purpose: this reads what the server presents, it trusts nothing. The version reflects the agent's
+    own ssl build too (a LibreSSL 2.8 Python can't speak TLS 1.3), so the server's TLS 1.3 support comes
+    from the probe (`tls13`), never from here."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, int(port)), timeout) as raw:
+        with ctx.wrap_socket(raw, server_hostname=sni if sni and not _is_ip(sni) else None) as t:
+            return t.getpeercert(binary_form=True), t.version()
+
+
+# --- versions, runtimes and libraries ---
+def pqc_parse_lib_version(text):
+    """('openssl'|'libressl'|'gnutls'|'nss'|..., version) from strings such as 'OpenSSL 3.5.7 1 Jul
+    2025', 'LibreSSL 3.3.6' or 'libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6'. (None, None) if absent."""
+    m = PQC_LIB_RE.search(text or "")
+    if not m:
+        return None, None
+    return m.group(1).lower(), m.group(2)
+
+
+def _pqc_stack_label(stack):
+    return {"openssl": "OpenSSL", "libressl": "LibreSSL", "gnutls": "GnuTLS", "nss": "NSS",
+            "boringssl": "BoringSSL", "wolfssl": "wolfSSL"}.get(stack or "", stack or "?")
+
+
+def pqc_lib_row(name, stack, version, path=None, source=None, catalog=None, **extra):
+    """An inventory row for a crypto library or runtime, classified against the catalog."""
+    c = pqc_classify_stack(stack, version, catalog) if stack else {"status": "unknown", "note": ""}
+    row = {"name": name, "stack": stack, "version": version, "path": path, "source": source,
+           "status": c.get("status", "unknown"), "note": c.get("note", ""), "basis": c.get("basis"),
+           "confidence": "expected" if c.get("status") != "unknown" else "unknown"}
+    row.update(extra)
+    return row
+
+
+def pqc_binary_lib_version(path, cap=64 * 1024 * 1024):
+    """Scan a shared library for its embedded 'OpenSSL x.y.z' / 'LibreSSL x.y.z' version string."""
+    pat = re.compile(rb"(OpenSSL|LibreSSL) (\d+\.\d+\.\d+[a-z]?)[ \x00]")
+    try:
+        if os.path.getsize(path) > cap:
+            return None, None
+        with open(path, "rb") as f:
+            tail = b""
+            while True:
+                chunk = f.read(PQC_SCAN_CHUNK)
+                if not chunk:
+                    break
+                m = pat.search(tail + chunk)
+                if m:
+                    return m.group(1).decode().lower(), m.group(2).decode()
+                tail = chunk[-64:]
+    except OSError:
+        pass
+    return None, None
+
+
+def _pqc_uvarint(b, i):
+    v = shift = 0
+    while i < len(b):
+        c = b[i]
+        i += 1
+        v |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return v, i
+        shift += 7
+        if shift > 63:
+            break
+    raise ValueError("bad varint")
+
+
+def pqc_looks_like_go(head):
+    """Cheap test on a binary's first 64 KB: a Mach-O __go_buildinfo section or an ELF Go build-id note."""
+    return b"__go_buildinfo" in head or re.search(rb"\x04\x00\x00\x00.{4}\x04\x00\x00\x00Go\x00\x00", head, re.S) is not None
+
+
+def pqc_go_version(path, cap=512 * 1024 * 1024):
+    """The Go toolchain version a binary was built with ('go1.24.3'), read from its build info, or None.
+    Only Go 1.18+ inline build info is understood; older binaries return None."""
+    try:
+        if os.path.getsize(path) > cap:
+            return None
+        with open(path, "rb") as f:
+            head = f.read(65536)
+            if not pqc_looks_like_go(head):
+                return None
+            f.seek(0)
+            tail = b""
+            while True:
+                chunk = f.read(PQC_SCAN_CHUNK)
+                if not chunk:
+                    return None
+                buf = tail + chunk
+                i = buf.find(PQC_GO_MAGIC)
+                if i >= 0:
+                    if len(buf) - i < 64:
+                        buf += f.read(64)
+                    if not buf[i + 15] & 2:
+                        return None
+                    n, p = _pqc_uvarint(buf, i + 32)
+                    if p + n > len(buf):
+                        buf += f.read(p + n - len(buf))
+                    v = buf[p:p + n].decode("ascii", "replace")
+                    return v if v.startswith("go") else None
+                tail = chunk[-32:]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
+    """Python / Node / Java / curl builds at the paths given ({kind: [paths]}), each classified by the
+    crypto stack it negotiates TLS with."""
+    run_cmd = run_cmd or run
+    rows, seen = [], set()
+    for kind in ("python", "node", "java", "curl"):
+        for exe in candidates.get(kind) or []:
+            try:
+                real = os.path.realpath(exe)
+            except OSError:
+                continue
+            if real in seen or not os.path.isfile(real) or not os.access(real, os.X_OK):
+                continue
+            seen.add(real)
+            if kind == "python":
+                rc, out, _ = run_cmd([exe, "-I", "-c", "import ssl,sys;print(ssl.OPENSSL_VERSION);"
+                                      "print('%d.%d.%d' % sys.version_info[:3])"], timeout=8)
+                lines = out.strip().splitlines() if rc == 0 else []
+                if len(lines) >= 2:
+                    stack, ver = pqc_parse_lib_version(lines[0])
+                    rows.append(pqc_lib_row("Python %s" % lines[1].strip(), stack, ver, exe, "runtime", catalog,
+                                            kind="python", runtime_version=lines[1].strip(), lib=lines[0].strip()))
+            elif kind == "node":
+                rc, out, _ = run_cmd([exe, "-p", "process.version+' '+process.versions.openssl"], timeout=8)
+                parts = out.split() if rc == 0 else []
+                if len(parts) >= 2:
+                    ver = re.match(r"\d+(?:\.\d+)*[a-z]?", parts[1])
+                    rows.append(pqc_lib_row("Node.js %s" % parts[0], "openssl", ver.group(0) if ver else None, exe,
+                                            "runtime", catalog, kind="node", runtime_version=parts[0],
+                                            lib="OpenSSL " + parts[1]))
+            elif kind == "java":
+                rc, out, err = run_cmd([exe, "-version"], timeout=10)
+                m = re.search(r'version "(\d+)(?:\.(\d+))?[^"]*"', (err or "") + (out or ""))
+                if m:
+                    major = m.group(2) if m.group(1) == "1" else m.group(1)      # 1.8.0_392 -> 8
+                    rows.append(pqc_lib_row("Java %s" % major, "java", major, exe, "runtime", catalog,
+                                            kind="java", runtime_version=major, lib="JSSE"))
+            elif kind == "curl":
+                rc, out, _ = run_cmd([exe, "-V"], timeout=8)
+                first = out.splitlines()[0] if rc == 0 and out else ""
+                if first:
+                    stack, ver = pqc_parse_lib_version(first)
+                    cv = re.match(r"curl (\S+)", first)
+                    rows.append(pqc_lib_row("curl %s" % (cv.group(1) if cv else ""), stack, ver, exe, "runtime",
+                                            catalog, kind="curl", lib=(stack or "?") + " " + (ver or "")))
+    return rows
+
+
+def pqc_dedup_runtimes(rows):
+    """Collapse rows for the same build reached through several paths (a framework's bin/python3 and
+    its Python.app binary, say) into one row that lists the other paths under `also`."""
+    out, index = [], {}
+    for r in rows:
+        k = (r.get("kind"), r.get("name"), r.get("lib"))
+        if k in index:
+            index[k].setdefault("also", []).append(r.get("path"))
+        else:
+            index[k] = r
+            out.append(r)
+    return out
+
+
+def pqc_go_inventory(procs, skip_prefixes=(), cache=None, catalog=None):
+    """Go binaries among the running processes, with the toolchain that built them. crypto/tls in Go
+    1.24+ offers X25519MLKEM768 by default unless the program sets its own CurvePreferences, so the
+    status is Expected, not Verified."""
+    cache = cache if cache is not None else {}
+    rows, seen = [], set()
+    for p in (procs or {}).values():
+        exe = (p or {}).get("exe") or ""
+        if not exe.startswith("/") or exe in seen or any(exe.startswith(x) for x in skip_prefixes):
+            continue
+        seen.add(exe)
+        if len(seen) > PQC_MAX_GO_BINARIES:
+            break
+        try:
+            st = os.stat(exe)
+        except OSError:
+            continue
+        ck = (exe, st.st_size, int(st.st_mtime))
+        if ck not in cache:
+            cache[ck] = pqc_go_version(exe)
+        gv = cache[ck]
+        if gv:
+            rows.append(pqc_lib_row(os.path.basename(exe), "go", gv, exe, "go-buildinfo", catalog,
+                                    kind="go", runtime_version=gv, lib="crypto/tls"))
+    return rows
+
+
+# --- SSH ---
+def pqc_ssh_version(text):
+    """'OpenSSH_9.9p2, LibreSSL 3.3.6' -> {'openssh': '9.9p2', 'lib_stack': 'libressl', 'lib_version': '3.3.6'}."""
+    m = re.search(r"OpenSSH_([0-9][0-9A-Za-z.]*)", text or "")
+    stack, ver = pqc_parse_lib_version(text)
+    return {"openssh": m.group(1) if m else None, "lib_stack": stack, "lib_version": ver}
+
+
+def pqc_ssh_default_kex(openssh_version):
+    """The post-quantum part of OpenSSH's default KexAlgorithms for a version, followed by the
+    classical defaults. Membership is what matters here, not exact order."""
+    vk = pqc_version_key(openssh_version)
+    pq = []
+    if vk and vk >= (9, 9):
+        pq.append("mlkem768x25519-sha256")
+    if vk and vk >= (9, 0):
+        pq += ["sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"]
+    return pq + list(PQC_SSH_CLASSICAL_DEFAULT)
+
+
+def _pqc_glob_match(pattern, name):
+    return re.fullmatch(re.escape(pattern).replace(r"\*", ".*").replace(r"\?", "."), name) is not None
+
+
+def pqc_apply_kex(value, default):
+    """Apply an ssh KexAlgorithms value (replace, +append, -remove, ^prepend) to `default`."""
+    v = (value or "").strip()
+    if not v:
+        return list(default)
+    op = v[0] if v[0] in "+-^" else ""
+    items = [x.strip() for x in (v[1:] if op else v).split(",") if x.strip()]
+    if op == "+":
+        return list(default) + [x for x in items if x not in default]
+    if op == "^":
+        return items + [x for x in default if x not in items]
+    if op == "-":
+        return [x for x in default if not any(_pqc_glob_match(p, x) for p in items)]
+    return items
+
+
+def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None):
+    """[(file, line_no, keyword, value)] for an ssh_config / sshd_config, with Include expanded inline
+    (up to 3 levels), so the order matches how ssh evaluates it (first value wins)."""
+    reader = reader or _pqc_read_small
+    out = []
+    text = reader(path)
+    if text is None:
+        return out
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = re.split(r"\s*=\s*|\s+", line, 1)
+        key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        if key == "include" and depth < 3:
+            for pat in val.split():
+                pat = os.path.expanduser(pat)
+                if not os.path.isabs(pat):
+                    pat = os.path.join(base_dir, pat)
+                for inc in sorted(glob.glob(pat)):
+                    out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader)
+        else:
+            out.append((path, n, key, val))
+    return out
+
+
+def pqc_ssh_client_verdict(kex):
+    """Verdict for an SSH CLIENT's ordered KexAlgorithms. The client's first algorithm that the server
+    also supports is the one used, so order matters: a classical algorithm ahead of ML-KEM wins against
+    any server that supports both."""
+    real = [k for k in kex if not k.startswith(("ext-info-", "kex-strict-"))]
+    v = pqc_ssh_verdict(real)
+    if v["verdict"] == "pq" and real and real[0] not in PQC_SSH_KEX:
+        return {"verdict": "classical-preferred", "family": v["family"], "group": real[0], "confidence": "high",
+                "note": "prefers %s over %s, so any server that supports %s negotiates classical key exchange"
+                        % (real[0], v["group"], real[0])}
+    return v
+
+
+def pqc_ssh_effective(lines, default, client=True):
+    """From config lines: the effective global KexAlgorithms, where it came from, and per-Host/Match
+    overrides (each with its own verdict). Client lists are judged by preference order, server lists
+    by what they offer (the client's preference decides the outcome)."""
+    judge = pqc_ssh_client_verdict if client else pqc_ssh_verdict
+    scope, glob_val, glob_src, overrides = None, None, None, []
+    for path, n, key, val in lines:
+        if key in ("host", "match"):
+            scope = "%s %s" % (key.capitalize(), val)
+        elif key == "kexalgorithms":
+            if scope is None or scope in ("Host *", "Match all"):
+                if glob_val is None:
+                    glob_val, glob_src = val, "%s:%d" % (path, n)
+            else:
+                eff = pqc_apply_kex(val, default)
+                overrides.append(dict(judge(eff), scope=scope[:160], source="%s:%d" % (path, n),
+                                      value=val[:400]))
+    eff = pqc_apply_kex(glob_val, default) if glob_val is not None else list(default)
+    return dict(judge(eff), kex=eff[:40], configured=glob_val, source=glob_src or "OpenSSH default",
+                overrides=overrides[:40])
+
+
+def pqc_ssh_key_types(text):
+    """{key type: count} for an authorized_keys / known_hosts / *.pub text. Counts only."""
+    out = {}
+    for line in (text or "").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        m = PQC_SSH_KEYTYPE_RE.search(line)
+        if m:
+            out[m.group(1)] = out.get(m.group(1), 0) + 1
+    return out
+
+
+def _pqc_read_small(path, cap=1024 * 1024):
+    try:
+        if os.path.getsize(path) > cap:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _pqc_merge_counts(dst, src):
+    for k, v in src.items():
+        dst[k] = dst.get(k, 0) + v
+
+
+def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh"):
+    """OpenSSH client and server key exchange (effective config), plus counts of key types in host
+    keys, authorized_keys, known_hosts and users' public keys. Never opens a private key."""
+    run_cmd = run_cmd or run
+    euid = os.geteuid() if euid is None else euid
+    rc, out, err = run_cmd(["ssh", "-V"], timeout=6)
+    ver = pqc_ssh_version((err or "") + (out or ""))
+    inv = {"version": ver, "status": pqc_classify_stack("openssh", ver["openssh"]).get("status")
+           if ver["openssh"] else "unknown"}
+    if not ver["openssh"]:
+        inv["note"] = "OpenSSH client not found"
+        return inv
+    default = pqc_ssh_default_kex(ver["openssh"])
+    rc, out, _ = run_cmd(["ssh", "-Q", "kex"], timeout=6)
+    inv["supported_pq"] = [k for k in out.split() if k in PQC_SSH_KEX] if rc == 0 else []
+    system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc)
+    inv["client"] = dict(pqc_ssh_effective(system, default), scope="system")
+    users, keys = [], {"authorized_keys": {}, "known_hosts": {}, "user_keys": {}, "host_keys": {}}
+    for home in homes or []:
+        cfg = os.path.join(home, ".ssh", "config")
+        if os.path.exists(cfg):
+            eff = pqc_ssh_effective(pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh")) + system, default)
+            if eff.get("configured") is not None or eff.get("overrides"):
+                users.append(dict(eff, home=home))
+        for name, bucket in (("authorized_keys", "authorized_keys"), ("authorized_keys2", "authorized_keys"),
+                             ("known_hosts", "known_hosts")):
+            _pqc_merge_counts(keys[bucket], pqc_ssh_key_types(_pqc_read_small(os.path.join(home, ".ssh", name))))
+        for pub in glob.glob(os.path.join(home, ".ssh", "*.pub")):
+            _pqc_merge_counts(keys["user_keys"], pqc_ssh_key_types(_pqc_read_small(pub, 65536)))
+    for pub in glob.glob(os.path.join(etc, "ssh_host_*_key.pub")):
+        _pqc_merge_counts(keys["host_keys"], pqc_ssh_key_types(_pqc_read_small(pub, 65536)))
+    inv["client_users"] = users[:50]
+    inv["keys"] = keys
+    srv = None
+    sshd = next((p for p in ("/usr/sbin/sshd", "/usr/bin/sshd") if os.path.exists(p)), None)
+    if sshd and euid == 0:
+        rc, out, _ = run_cmd([sshd, "-T"], timeout=10)
+        if rc == 0:
+            for line in out.splitlines():
+                if line.lower().startswith("kexalgorithms "):
+                    eff = [x for x in line.split(None, 1)[1].split(",") if x]
+                    srv = dict(pqc_ssh_verdict(eff), kex=eff[:40], source="sshd -T", confidence="high")
+    if srv is None and os.path.exists(os.path.join(etc, "sshd_config")):
+        eff = pqc_ssh_effective(pqc_ssh_config_lines(os.path.join(etc, "sshd_config"), etc), default, client=False)
+        srv = dict(eff, confidence="medium")
+    inv["server"] = srv
+    return inv
+
+
+# --- the host's own listeners ---
+def pqc_sniff(host, port, timeout=1.0, connect=None):
+    """What a listener does before the client speaks: 'ssh' (sends an SSH banner), 'server-first'
+    (sends something else, so not implicit TLS), 'silent' (waits; TLS candidates) or 'closed'."""
+    connect = connect or socket.create_connection
+    try:
+        s = connect((host, int(port)), timeout)
+    except OSError:
+        return "closed"
+    try:
+        s.settimeout(timeout)
+        try:
+            data = s.recv(64)
+        except socket.timeout:
+            return "silent"
+        except OSError:
+            return "closed"
+        if data.startswith(b"SSH-"):
+            return "ssh"
+        return "server-first" if data else "closed"
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def pqc_listener_targets(net, procs):
+    """The host's TCP listeners, one per (address, port): wildcard and loopback listeners are probed on
+    loopback, a listener bound to one specific address on that address. `exposed` = reachable off-host."""
+    out = {}
+    for pid, conns in (net or {}).items():
+        for c in conns or []:
+            if not (c.get("proto") or "").upper().startswith("TCP") or (c.get("state") or "").upper() != "LISTEN":
+                continue
+            try:
+                port = int(c.get("lport") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not port:
+                continue
+            addr = (c.get("laddr") or "").strip("[]")
+            wildcard = addr in PQC_WILDCARD_ADDRS
+            loop = not wildcard and _pqc_is_loopback(addr)
+            key = ("lo", port) if (wildcard or loop) else (addr, port)
+            row = out.setdefault(key, {"port": port, "addresses": [], "exposed": False, "processes": [],
+                                       "targets": []})
+            if addr not in row["addresses"]:
+                row["addresses"].append(addr or "*")
+            row["exposed"] = row["exposed"] or not loop
+            name = ((procs or {}).get(pid) or {}).get("exe") or ""
+            name = os.path.basename(name) or str(pid)
+            if name not in row["processes"]:
+                row["processes"].append(name)
+            t = ("::1" if addr == "::" else "127.0.0.1") if wildcard else addr
+            if t not in row["targets"]:
+                row["targets"].append(t)
+    rows = sorted(out.values(), key=lambda r: (not r["exposed"], r["port"]))
+    for r in rows:
+        r["targets"].sort(key=lambda t: ":" in t)          # IPv4 loopback first
+    return rows[:PQC_MAX_LISTENERS]
+
+
+def pqc_listener_inventory(net, procs, probe, sniff=None, fetch_cert=None):
+    """Probe each of the host's own TCP listeners: SSH servers for their key exchange, silent servers
+    with the TLS probe, then read the certificate a TLS listener serves. `probe` is
+    PQCCollector.probe (own listeners bypass the outbound gates)."""
+    sniff = sniff or pqc_sniff
+    fetch_cert = fetch_cert or pqc_fetch_served_cert
+    rows, other = [], 0
+    for t in pqc_listener_targets(net, procs):
+        kind, host = "closed", None
+        for h in t["targets"]:
+            kind = sniff(h, t["port"])
+            if kind != "closed":
+                host = h
+                break
+        base = {"port": t["port"], "addresses": t["addresses"], "exposed": t["exposed"],
+                "processes": t["processes"][:6], "probe_host": host}
+        if kind == "ssh":
+            r = probe("ssh", host, t["port"], own=True, force=True) or {}
+            rows.append(dict(base, service="ssh", verdict=r.get("verdict", "unknown"), group=r.get("group"),
+                             family=r.get("family"), confidence=r.get("confidence"), note=r.get("note", ""),
+                             banner=r.get("banner")))
+        elif kind == "silent":
+            r = probe("tls", host, t["port"], own=True, force=True) or {}
+            if not r.get("tls"):
+                other += 1
+                continue
+            row = dict(base, service="tls", verdict=r.get("verdict", "unknown"), group=r.get("group"),
+                       family=r.get("family"), confidence=r.get("confidence"), note=r.get("note", ""),
+                       tls13=r.get("tls13"))
+            try:
+                der, _fetch_version = fetch_cert(host, t["port"])
+                if der:
+                    row["cert"] = pqc_cert_summary(der)
+            except (OSError, ValueError, ssl.SSLError) as e:
+                row["cert_error"] = str(e)[:160]
+            rows.append(row)
+        else:
+            other += 1
+    return rows, other
+
+
+def pqc_wireguard_summary(text):
+    """{peers, peers_with_psk} for a WireGuard config. Reads directive NAMES only; key values
+    (PrivateKey, PresharedKey) are never kept or returned."""
+    peers = psk = 0
+    in_peer = cur = False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            if in_peer and cur:
+                psk += 1
+            in_peer, cur = line.lower() == "[peer]", False
+            peers += 1 if in_peer else 0
+        elif in_peer and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "presharedkey" and v.strip():
+                cur = True
+    if in_peer and cur:
+        psk += 1
+    return {"peers": peers, "peers_with_psk": psk}
+
+
+def pqc_wireguard_row(name, path, text):
+    s = pqc_wireguard_summary(text)
+    if s["peers"] and s["peers_with_psk"] == s["peers"]:
+        status, note = "pq", "every peer sets a PresharedKey, which adds quantum resistance to the handshake"
+    elif s["peers_with_psk"]:
+        status, note = "classical", "%d of %d peers set a PresharedKey" % (s["peers_with_psk"], s["peers"])
+    else:
+        status, note = "classical", "no PresharedKey: the handshake relies on Curve25519 alone"
+    return dict(s, name=name, kind="wireguard", path=path, status=status, note=note, confidence="high")
+
+
+def pqc_ike_proposals_row(name, path, proposals):
+    """strongSwan / IKE proposals -> status. ML-KEM in an (additional) key exchange is post-quantum."""
+    joined = ",".join(proposals).lower()
+    if "mlkem" in joined:
+        status, note = "pq", "an ML-KEM key exchange is proposed (RFC 9370 additional key exchange)"
+    elif "kyber" in joined:
+        status, note = "pre-standard", "a pre-standard Kyber key exchange is proposed"
+    elif proposals:
+        status, note = "classical", "no ML-KEM in the configured proposals"
+    else:
+        status, note = "classical", "default proposals (no ML-KEM)"
+    return {"name": name, "kind": "ipsec", "path": path, "status": status, "note": note,
+            "proposals": [p[:200] for p in proposals[:20]], "confidence": "medium"}
+
+
+def pqc_config_values(text, keys):
+    """Values of the given directive names (`key = value` or `key value`), skipping inline
+    <block>...</block> sections (OpenVPN keeps keys inline there)."""
+    out, in_block = [], None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if in_block:
+            if line.lower() == "</%s>" % in_block:
+                in_block = None
+            continue
+        m = re.match(r"<([A-Za-z0-9_-]+)>$", line)
+        if m:
+            in_block = m.group(1).lower()
+            continue
+        if not line or line[0] in "#;":
+            continue
+        parts = re.split(r"\s*=\s*|\s+", line, 1)
+        if parts[0].lower() in keys and len(parts) > 1:
+            out.append(parts[1].strip().strip('"'))
+    return out
+
+
+def pqc_proc_exes(procs, name_pattern):
+    """Absolute executable paths of running processes whose file name matches `name_pattern`."""
+    rx = re.compile(name_pattern)
+    out = []
+    for p in (procs or {}).values():
+        exe = (p or {}).get("exe") or ""
+        if exe.startswith("/") and rx.fullmatch(os.path.basename(exe)) and exe not in out:
+            out.append(exe)
+    return out[:40]
+
+
+def pqc_collect_inventory(procs, net, platform=None, probe=None, run_cmd=None, catalog=None, go_cache=None):
+    """The host crypto inventory: libraries, runtimes, SSH, own listeners, certificates, VPN and the
+    already-safe list. Each section fails on its own (recorded under `errors`) without losing the rest."""
+    inv = {"collected_at": int(time.time()), "libraries": [], "runtimes": [], "ssh": None, "listeners": [],
+           "other_listeners": 0, "certificates": [], "vpn": [], "safe": [], "errors": []}
+
+    def guard(section, fn):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 — one broken source must not sink the inventory
+            inv["errors"].append({"section": section, "error": "%s: %s" % (type(e).__name__, str(e)[:160])})
+            return None
+    plat = guard("platform", lambda: platform(procs, catalog) if platform else {}) or {}
+    for k in ("libraries", "certificates", "vpn", "safe"):
+        inv[k] = list(plat.get(k) or [])
+    inv["errors"] += plat.get("errors") or []
+    inv["runtimes"] = (guard("runtimes", lambda: pqc_runtime_inventory(plat.get("runtime_candidates") or {},
+                                                                       run_cmd, catalog)) or [])
+    inv["runtimes"] = pqc_dedup_runtimes(inv["runtimes"])
+    inv["runtimes"] += guard("go", lambda: pqc_go_inventory(procs, plat.get("go_skip_prefixes") or (),
+                                                            go_cache, catalog)) or []
+    inv["ssh"] = guard("ssh", lambda: pqc_ssh_inventory(plat.get("ssh_homes") or [], run_cmd))
+    if probe is not None:
+        res = guard("listeners", lambda: pqc_listener_inventory(net, procs, probe))
+        if res:
+            inv["listeners"], inv["other_listeners"] = res
+            for r in inv["listeners"]:
+                if r.get("cert"):
+                    inv["certificates"].append(dict(r["cert"], source="served on port %d" % r["port"],
+                                                    exposed=r["exposed"]))
+    return inv
+
+
+def pqc_inventory_summary(inv):
+    """Counts per section and status, for the status line and (later) the Quantum tab's summary strip."""
+    if not inv:
+        return {}
+
+    def tally(rows, key="status"):
+        t = {}
+        for r in rows or []:
+            k = r.get(key) or "unknown"
+            t[k] = t.get(k, 0) + 1
+        return t
+    certs = inv.get("certificates") or []
+    return {"libraries": tally(inv.get("libraries")), "runtimes": tally(inv.get("runtimes")),
+            "listeners": tally(inv.get("listeners"), "verdict"), "vpn": tally(inv.get("vpn")),
+            "certificates": {"total": len(certs),
+                             "quantum_vulnerable": sum(1 for c in certs if c.get("quantum") == "vulnerable"),
+                             "valid_past_2030": sum(1 for c in certs if c.get("past_deprecation"))},
+            "ssh_client": ((inv.get("ssh") or {}).get("client") or {}).get("verdict"),
+            "ssh_server": ((inv.get("ssh") or {}).get("server") or {}).get("verdict"),
+            "safe": len(inv.get("safe") or []), "errors": len(inv.get("errors") or [])}
+
+
 class PQCCollector:
-    """Quantum-readiness collector. Phase 1 holds the probe cache and serves /api/pqc; later phases add
-    the host inventory and the exposure map, which choose what to probe. Default on (`--no-pqc` turns the
-    feature off; `--no-pqc-probe` stops outbound probes while loopback probes of the host's own
-    listeners stay allowed)."""
+    """Quantum-readiness collector: the probe cache (Phase 1) and the host crypto inventory (Phase 2),
+    served by /api/pqc. Default on (`--no-pqc` turns the feature off; `--no-pqc-probe` stops outbound
+    probes, while probes of the host's own listeners stay allowed)."""
 
     def __init__(self, history, enabled=True, probe_enabled=True, interval=6 * 3600,
-                 catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None):
+                 catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None, inventory_fn=None):
         self.history = history
         self.enabled = enabled
         self.probe_enabled = probe_enabled
@@ -16149,11 +16943,21 @@ class PQCCollector:
         self.is_isolated = is_isolated or (lambda: False)
         self._probe_tls = probe_tls or pqc_probe_tls
         self._probe_ssh = probe_ssh or pqc_probe_ssh
+        self._inventory_fn = inventory_fn or self._default_inventory
+        self._go_cache = {}
         self.budget = PQC_PROBE_BUDGET
         self.counts = {"probes": 0, "cache_hits": 0, "refused": 0}
         self.last_run = None
+        self.inventory = None
+        self.inventory_seconds = None
         self.note = "starting" if enabled else "disabled (--no-pqc)"
         self.lock = threading.Lock()
+        if enabled and history is not None:
+            try:
+                saved = history.meta_get("pqc_inventory")
+                self.inventory = json.loads(saved) if saved else None
+            except (TypeError, ValueError):
+                self.inventory = None
 
     def start(self):
         if not self.enabled:
@@ -16168,23 +16972,39 @@ class PQCCollector:
                 self.note = "cycle failed: %s" % str(e)[:160]
             time.sleep(self.interval)
 
+    def _default_inventory(self, collector):
+        procs = collect_processes()
+        return pqc_collect_inventory(procs, collect_network(), platform=pqc_platform_inventory,
+                                     probe=collector.probe, catalog=collector.catalog, go_cache=collector._go_cache)
+
     def run_once(self):
-        """One cycle: refill the probe budget and drop stale cache rows. Phase 2+ adds targets here."""
+        """One cycle: refill the probe budget, drop stale cache rows, rebuild the host inventory."""
+        if not self.enabled:
+            return
         with self.lock:
             self.budget = PQC_PROBE_BUDGET
         if self.history is not None:
             self.history.pqc_probes_prune(int(time.time()) - 4 * PQC_PROBE_TTL)
+        self.note = "collecting the host crypto inventory"
+        t0 = time.time()
+        inv = self._inventory_fn(self)
+        self.inventory_seconds = round(time.time() - t0, 1)
+        if inv is not None:
+            self.inventory = inv
+            if self.history is not None:
+                self.history.meta_set("pqc_inventory", json.dumps(inv, default=str))
         self.last_run = int(time.time())
-        self.note = "ready — probe targets arrive with the host inventory (Phase 2)"
+        self.note = "ready"
 
     @staticmethod
     def cache_key(proto, host, port, sni=None):
         return "%s|%s|%d|%s" % (proto, str(host).lower(), int(port), (sni or "").lower())
 
-    def probe(self, proto, host, port, sni=None, force=False):
+    def probe(self, proto, host, port, sni=None, force=False, own=False):
         """A cached probe result for (proto, host, port, sni), probing when there is none younger than
         PQC_PROBE_TTL. Returns None when the probe is not allowed right now (feature off, outbound probes
-        off or host isolated for a non-loopback target, or this cycle's budget is spent)."""
+        off or host isolated for a non-loopback target, or this cycle's budget is spent). `own=True`
+        marks the host's own listener: it skips the outbound gates and the budget."""
         if not self.enabled or proto not in ("tls", "ssh"):
             return None
         key = self.cache_key(proto, host, port, sni)
@@ -16193,7 +17013,7 @@ class PQCCollector:
             if hit and int(time.time()) - int(hit.get("probed_at") or 0) < PQC_PROBE_TTL:
                 self.counts["cache_hits"] += 1
                 return hit
-        local = _pqc_is_loopback(host)
+        local = own or _pqc_is_loopback(host)
         if not local and (not self.probe_enabled or self.is_isolated()):
             self.counts["refused"] += 1
             return None
@@ -16205,26 +17025,194 @@ class PQCCollector:
                 self.budget -= 1
         res = (self._probe_tls(host, port, sni=sni) if proto == "tls" else self._probe_ssh(host, port))
         res["key"] = key
+        res["own"] = bool(own)
         self.counts["probes"] += 1
         if self.history is not None:
             self.history.pqc_probe_put(res)
         return res
 
     def status(self):
-        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 1,
+        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 2,
                 "catalog_version": self.catalog.get("version"), "last_run": self.last_run,
-                "note": self.note, "counts": dict(self.counts), "budget_left": self.budget}
+                "note": self.note, "counts": dict(self.counts), "budget_left": self.budget,
+                "inventory_at": (self.inventory or {}).get("collected_at"),
+                "inventory_seconds": self.inventory_seconds}
 
     def detail(self, limit=500):
         probes = self.history.pqc_probes_recent(limit) if (self.enabled and self.history is not None) else []
         by = {}
         for r in probes:
             by[r.get("verdict") or "unknown"] = by.get(r.get("verdict") or "unknown", 0) + 1
+        inv = self.inventory if self.enabled else None
         return {"status": self.status(), "probes": probes, "by_verdict": by,
+                "inventory": inv, "summary": pqc_inventory_summary(inv),
                 "catalog": {"version": self.catalog.get("version"),
                             "stacks": self.catalog.get("stacks", []),
                             "deadlines": self.catalog.get("deadlines", [])}}
 # <<< PQC core
+
+
+# >>> PQC host inventory (macOS) — the OS-specific half of quantum-readiness Phase 2
+PQC_MAC_OPENSSL_BINS = ("/opt/homebrew/opt/openssl*/bin/openssl", "/opt/homebrew/opt/libressl/bin/openssl",
+                        "/usr/local/opt/openssl*/bin/openssl", "/usr/local/opt/libressl/bin/openssl",
+                        "/opt/local/bin/openssl")
+PQC_MAC_WG_GLOBS = ("/opt/homebrew/etc/wireguard/*.conf", "/usr/local/etc/wireguard/*.conf", "/etc/wireguard/*.conf")
+PQC_MAC_PY_GLOBS = ("/Library/Frameworks/Python.framework/Versions/*/bin/python3*", "/opt/homebrew/bin/python3*",
+                    "/usr/local/bin/python3*", "/opt/homebrew/opt/python@*/bin/python3*")
+
+
+def _pqc_mac_bundled_libs(catalog=None, max_apps=400):
+    """OpenSSL / LibreSSL copies that applications ship inside their bundle (Contents/Frameworks)."""
+    rows = []
+    apps = sorted(set(glob.glob("/Applications/*.app") + glob.glob("/Applications/*/*.app")))[:max_apps]
+    for app in apps:
+        fw = os.path.join(app, "Contents", "Frameworks")
+        if not os.path.isdir(fw):
+            continue
+        seen, n = set(), 0
+        for root, dirs, files in os.walk(fw):
+            if root[len(fw):].count(os.sep) >= 4:
+                dirs[:] = []
+            for f in files:
+                n += 1
+                if n > 3000:
+                    break
+                if not ((f.startswith("libcrypto") and f.endswith(".dylib")) or f in ("OpenSSL", "openssl", "libcrypto")):
+                    continue
+                p = os.path.join(root, f)
+                if os.path.islink(p):
+                    continue
+                stack, ver = pqc_binary_lib_version(p)
+                if stack and (stack, ver) not in seen:
+                    seen.add((stack, ver))
+                    name = os.path.basename(app)[:-4]
+                    rows.append(pqc_lib_row("%s (bundled %s %s)" % (name, _pqc_stack_label(stack), ver),
+                                            stack, ver, p, "app-bundle", catalog, app=name))
+            if n > 3000:
+                break
+    return rows
+
+
+def _pqc_mac_libraries(catalog=None):
+    rows = []
+    rc, out, _ = run(["/usr/bin/openssl", "version"], timeout=6)
+    stack, ver = pqc_parse_lib_version(out)
+    if stack:
+        rows.append(pqc_lib_row("System %s %s (/usr/bin/openssl)" % (_pqc_stack_label(stack), ver), stack, ver,
+                                "/usr/bin/openssl",
+                                "system", catalog))
+    seen = set()
+    for pat in PQC_MAC_OPENSSL_BINS:
+        for exe in sorted(glob.glob(pat)):
+            real = os.path.realpath(exe)
+            if real in seen:
+                continue
+            seen.add(real)
+            rc, out, _ = run([exe, "version"], timeout=6)
+            stack, ver = pqc_parse_lib_version(out)
+            if stack:
+                src = "Homebrew" if "/homebrew/" in exe or "/usr/local/opt/" in exe else "MacPorts"
+                rows.append(pqc_lib_row("%s %s %s" % (src, _pqc_stack_label(stack), ver), stack, ver, exe,
+                                        "package-manager", catalog))
+    rc, out, _ = run(["sw_vers", "-productVersion"], timeout=6)
+    if rc == 0 and out.strip():
+        v = out.strip()
+        rows.append(pqc_lib_row("Apple network stack (URLSession, Network.framework), macOS %s" % v,
+                                "apple-network", v, None, "system", catalog))
+    return rows + _pqc_mac_bundled_libs(catalog)
+
+
+def _pqc_mac_identities():
+    """Keychain identities (certificates that have a private key) — certificate side only."""
+    rc, out, _ = run(["security", "find-identity"], timeout=15)
+    names = {}
+    for m in re.finditer(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"(.*)"', out or "", re.M):
+        names.setdefault(m.group(1), m.group(2)[:200])
+    if not names:
+        return []
+    rc, out, _ = run(["security", "find-certificate", "-a", "-Z", "-p"], timeout=30)
+    rows = []
+    for m in re.finditer(r"SHA-1 hash: ([0-9A-F]{40})\s*\n(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)",
+                         out or "", re.S):
+        if m.group(1) not in names:
+            continue
+        for der in pqc_pem_certificates(m.group(2)):
+            try:
+                rows.append(dict(pqc_cert_summary(der), source="keychain identity", label=names.pop(m.group(1))))
+            except ValueError:
+                pass
+            break
+    return rows
+
+
+def _pqc_mac_vpn():
+    rows = []
+    rc, out, _ = run(["scutil", "--nc", "list"], timeout=10)
+    for line in (out or "").splitlines():
+        name = re.search(r'"([^"]*)"', line)
+        kind = re.search(r"\[([^\]]+)\]\s*$", line)
+        if not name or not kind:
+            continue
+        k = kind.group(1).lower()
+        if "wireguard" in k:
+            status, note = "unknown", "WireGuard app: its configuration (and any PresharedKey) is not readable here"
+        elif "ikev2" in k:
+            status, note = "classical", "built-in IKEv2 client: no ML-KEM key exchange option"
+        elif any(x in k for x in ("ipsec", "l2tp", "pptp")):
+            status, note = "classical", "legacy VPN protocol with classical key exchange"
+        else:
+            status, note = "unknown", "third-party VPN; check the vendor for ML-KEM support"
+        rows.append({"name": name.group(1)[:120], "kind": kind.group(1)[:80], "status": status, "note": note,
+                     "confidence": "medium" if status == "classical" else "unknown",
+                     "enabled": line.lstrip().startswith("*")})
+    for pat in PQC_MAC_WG_GLOBS:
+        for p in sorted(glob.glob(pat)):
+            text = _pqc_read_small(p, 65536)
+            if text is not None:
+                rows.append(pqc_wireguard_row(os.path.basename(p)[:-5], p, text))
+    return rows
+
+
+def _pqc_mac_safe():
+    fv = get_filevault_on()
+    if fv:
+        return [{"name": "FileVault", "status": "safe", "detail": "AES-XTS full-volume encryption",
+                 "note": "Symmetric encryption: Grover's algorithm at most halves effective key strength, so "
+                         "AES-128 and stronger stay safe (NIST IR 8547)"}]
+    return []
+
+
+def _pqc_mac_runtime_candidates(procs):
+    py = [p for g in PQC_MAC_PY_GLOBS for p in sorted(glob.glob(g)) if re.search(r"python3(\.\d+)?$", p)]
+    py.append(sys.executable)
+    # /usr/bin/python3 is a shim that offers to install the developer tools when they're absent.
+    if run(["xcode-select", "-p"], timeout=5)[0] == 0:
+        py.append("/usr/bin/python3")
+    py += pqc_proc_exes(procs, r"(?i)python3?(\.\d+)?")
+    node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"] + pqc_proc_exes(procs, r"node")
+    java = sorted(glob.glob("/opt/homebrew/opt/openjdk*/bin/java"))
+    rc, out, _ = run(["/usr/libexec/java_home"], timeout=6)       # no dialog; /usr/bin/java would offer one
+    if rc == 0 and out.strip():
+        java.insert(0, os.path.join(out.strip(), "bin", "java"))
+    curl = ["/usr/bin/curl", "/opt/homebrew/opt/curl/bin/curl", "/usr/local/opt/curl/bin/curl"]
+    return {"python": py, "node": node, "java": java, "curl": curl}
+
+
+def pqc_platform_inventory(procs, catalog=None):
+    """macOS half of the host crypto inventory."""
+    out, errors = {}, []
+    for key, fn in (("libraries", lambda: _pqc_mac_libraries(catalog)), ("certificates", _pqc_mac_identities),
+                    ("vpn", _pqc_mac_vpn), ("safe", _pqc_mac_safe),
+                    ("runtime_candidates", lambda: _pqc_mac_runtime_candidates(procs))):
+        try:
+            out[key] = fn()
+        except Exception as e:  # noqa: BLE001
+            errors.append({"section": key, "error": "%s: %s" % (type(e).__name__, str(e)[:160])})
+    out["ssh_homes"] = RemoteAccessCollector._ssh_homes()
+    out["go_skip_prefixes"] = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/")
+    out["errors"] = errors
+    return out
+# <<< PQC host inventory (macOS)
 
 
 class HistoryDB:

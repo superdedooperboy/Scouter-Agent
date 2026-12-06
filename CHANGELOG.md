@@ -27,6 +27,31 @@ agents, versioned independently.
   - New endpoint: `/api/pqc` (status, cached results and catalog). The Mesh can read it.
   - On by default. `--no-pqc` turns quantum-readiness checks off. `--no-pqc-probe` stops outbound
     probes and still lets the agent probe its own listeners over loopback.
+- **Quantum readiness, part 2: Host crypto inventory.** Both agents. Every 6 hours, each agent records
+  which parts of the host can use post-quantum key exchange. Results are served in `/api/pqc` and kept
+  across restarts.
+  - Crypto libraries: The system OpenSSL or LibreSSL, Homebrew and MacPorts builds, and copies bundled
+    inside applications (macOS). Distro OpenSSL, GnuTLS and NSS packages, and copies under `/opt` and
+    `/usr/local` (Linux).
+  - Runtimes: Each Python, Node.js, Java and curl build, judged by the TLS library it uses. Go programs
+    that are running, judged by the Go version that built them.
+  - SSH: The effective client and server key exchange, with `Include` files, per-host overrides and
+    the first-value-wins rule. The client verdict follows preference order. A client that lists a
+    classical algorithm ahead of ML-KEM is reported as "classical preferred", because any server that
+    supports the classical algorithm will use it. macOS 26 ships this way:
+    `/etc/ssh/crypto.conf` puts `ecdh-sha2-nistp256` first. Key types in host keys, `authorized_keys`,
+    `known_hosts` and users' public keys are counted. Key material is never recorded.
+  - The host's own listeners: Each TCP listener is checked. SSH servers are probed for their key
+    exchange. Other listeners get the TLS probe, and the certificate each TLS listener serves is read.
+  - Certificates: The key algorithm and size, signature algorithm, expiry, and whether the
+    certificate stays valid past NIST's 2030 deprecation date. ML-DSA and SLH-DSA certificates are
+    recognized as post-quantum. Certificates come from keychain identities (macOS), certbot (Linux)
+    and listener handshakes. Private keys are never opened.
+  - VPN: macOS VPN services, and WireGuard configs (a PresharedKey on every peer adds quantum
+    resistance). On Linux, also strongSwan proposals (ML-KEM is detected) and OpenVPN `tls-groups`.
+    Only setting names are read from these files. Key values are never kept.
+  - Already safe: FileVault and LUKS volumes. Symmetric encryption at AES-128 and stronger stays safe
+    against quantum attacks.
 
 ### Fixed
 

@@ -15055,18 +15055,44 @@ def pqc_lib_row(name, stack, version, path=None, source=None, catalog=None, **ex
     return row
 
 
+def pqc_open_regular(path, cap, mode="rb"):
+    """An open file for `path` only when it is a regular file of at most `cap` bytes, else None. The
+    inventory reads paths other users control (home folders, app bundles, running executables) as root,
+    so the type and size are checked on the opened descriptor, and the open never blocks: a FIFO can't
+    stall the collector and a device such as /dev/zero is refused instead of read without end."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_size <= cap:
+            if "b" in mode:
+                return os.fdopen(fd, mode)
+            return os.fdopen(fd, mode, encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        pass
+    os.close(fd)
+    return None
+
+
 def pqc_binary_lib_version(path, cap=64 * 1024 * 1024):
     """Scan a shared library for its embedded 'OpenSSL x.y.z' / 'LibreSSL x.y.z' version string."""
     pat = re.compile(rb"(OpenSSL|LibreSSL|NSS|GnuTLS) (\d+\.\d+(?:\.\d+)?[a-z]?)[ \x00]")
     try:
-        if os.path.getsize(path) > cap:
+        f = pqc_open_regular(path, cap)
+        if f is None:
             return None, None
-        with open(path, "rb") as f:
-            tail = b""
-            while True:
+        with f:
+            tail, total = b"", 0
+            while total <= cap:
                 chunk = f.read(PQC_SCAN_CHUNK)
                 if not chunk:
                     break
+                total += len(chunk)
                 m = pat.search(tail + chunk)
                 if m:
                     return m.group(1).decode().lower(), m.group(2).decode()
@@ -15099,18 +15125,20 @@ def pqc_go_version(path, cap=512 * 1024 * 1024):
     """The Go toolchain version a binary was built with ('go1.24.3'), read from its build info, or None.
     Only Go 1.18+ inline build info is understood; older binaries return None."""
     try:
-        if os.path.getsize(path) > cap:
+        f = pqc_open_regular(path, cap)
+        if f is None:
             return None
-        with open(path, "rb") as f:
+        with f:
             head = f.read(65536)
             if not pqc_looks_like_go(head):
                 return None
             f.seek(0)
-            tail = b""
-            while True:
+            tail, total = b"", 0
+            while total <= cap:
                 chunk = f.read(PQC_SCAN_CHUNK)
                 if not chunk:
                     return None
+                total += len(chunk)
                 buf = tail + chunk
                 i = buf.find(PQC_GO_MAGIC)
                 if i >= 0:
@@ -15119,11 +15147,14 @@ def pqc_go_version(path, cap=512 * 1024 * 1024):
                     if not buf[i + 15] & 2:
                         return None
                     n, p = _pqc_uvarint(buf, i + 32)
+                    if n > 64:                             # a Go version string; anything longer is not one
+                        return None
                     if p + n > len(buf):
                         buf += f.read(p + n - len(buf))
                     v = buf[p:p + n].decode("ascii", "replace")
                     return v if v.startswith("go") else None
                 tail = chunk[-32:]
+            return None
     except (OSError, ValueError, IndexError):
         return None
 
@@ -15479,11 +15510,12 @@ def pqc_ssh_key_types(text):
 
 
 def _pqc_read_small(path, cap=1024 * 1024):
+    f = pqc_open_regular(path, cap, "r")
+    if f is None:
+        return None
     try:
-        if os.path.getsize(path) > cap:
-            return None
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
+        with f:
+            return f.read(cap)
     except OSError:
         return None
 

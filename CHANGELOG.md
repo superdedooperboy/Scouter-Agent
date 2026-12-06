@@ -37,7 +37,9 @@ agents, versioned independently.
     that are running, judged by the Go version that built them.
   - Reading a version means running the program, so the agent never runs, as root, a program that
     another user owns or can change (the file or any folder above it). That program runs as its owner
-    instead, with a minimal environment, and one that can't be checked is skipped.
+    instead, with a minimal environment, and one that can't be checked is skipped. Files read from
+    places other users control (home folders, app bundles, running programs) must be regular files
+    under a size limit, so a planted pipe or device can't stall or exhaust the agent.
   - SSH: The effective client and server key exchange, with `Include` files, per-host overrides and
     the first-value-wins rule. The client verdict follows preference order. A client that lists a
     classical algorithm ahead of ML-KEM is reported as "classical preferred", because any server that

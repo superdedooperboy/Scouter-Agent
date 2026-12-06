@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quantum readiness (1.18): root never executes a binary another user controls.
+"""Quantum readiness (1.18): root never executes a binary another user controls, and never blocks on or\nreads without end a file another user controls.
 
 The host crypto inventory runs Python, Node, Java, curl and openssl builds to read their TLS library
 version, including executables of running processes. As root, any binary that a non-root user owns or can
@@ -149,6 +149,64 @@ class Inventory(unittest.TestCase):
             agent._pqc_run_demoted, agent.os.geteuid = orig_dem, orig_euid
         self.assertEqual(rec.calls, [])
         self.assertEqual([uid for _, uid in dem.calls], [os.getuid()])
+
+
+def _bounded(fn, secs=5):
+    """Run fn in a thread; (finished, result). A regression to a blocking read fails, not hangs."""
+    import threading
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("r", fn()), daemon=True)
+    t.start()
+    t.join(secs)
+    return (not t.is_alive()), box.get("r")
+
+
+class UntrustedFiles(unittest.TestCase):
+    """Root reads files other users control; none of them may block, read without end, or exceed a cap."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="pqc-files-"))
+        self.fifo = os.path.join(self.tmp, "fifo")
+        os.mkfifo(self.fifo)
+        self.zero = os.path.join(self.tmp, "zero")
+        os.symlink("/dev/zero", self.zero)
+
+    def test_open_regular_refuses_fifo_and_devices(self):
+        for p in (self.fifo, self.zero, "/dev/zero", self.tmp):
+            done, f = _bounded(lambda p=p: agent.pqc_open_regular(p, 1024))
+            self.assertTrue(done, p)
+            self.assertIsNone(f, p)
+
+    def test_open_regular_enforces_the_cap(self):
+        p = os.path.join(self.tmp, "big")
+        with open(p, "wb") as f:
+            f.write(b"x" * 2048)
+        self.assertIsNone(agent.pqc_open_regular(p, 1024))
+        f = agent.pqc_open_regular(p, 4096)
+        self.assertIsNotNone(f)
+        with f:
+            self.assertEqual(len(f.read()), 2048)
+
+    def test_readers_return_nothing_for_hostile_paths(self):
+        for p in (self.fifo, self.zero):
+            for fn in (lambda: agent._pqc_read_small(p), lambda: agent.pqc_binary_lib_version(p),
+                       lambda: agent.pqc_go_version(p)):
+                done, r = _bounded(fn)
+                self.assertTrue(done, p)
+                self.assertIn(r, (None, (None, None)))
+
+    def test_ssh_inventory_survives_a_hostile_home(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".ssh"))
+        os.mkfifo(os.path.join(home, ".ssh", "known_hosts"))
+        os.symlink("/dev/zero", os.path.join(home, ".ssh", "authorized_keys"))
+        os.mkfifo(os.path.join(home, ".ssh", "config"))
+        rec = lambda cmd, timeout=None: (0, "", "OpenSSH_9.9p2, LibreSSL 3.3.6") if cmd[1] == "-V" else (0, "", "")
+        done, inv = _bounded(lambda: agent.pqc_ssh_inventory([home], run_cmd=rec, euid=501,
+                                                             etc=os.path.join(self.tmp, "etc")))
+        self.assertTrue(done)
+        self.assertEqual(inv["keys"]["known_hosts"], {})
+        self.assertEqual(inv["keys"]["authorized_keys"], {})
 
 
 if __name__ == "__main__":

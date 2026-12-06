@@ -149,7 +149,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
 })();
 </script>
 
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Linux Scouter — Size Up Your Linux Threats</title>
 <style>
   :root{
@@ -881,9 +881,165 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
 .dechd{display:flex;align-items:center;gap:8px;font-size:11px;margin-bottom:5px}
 .decwhat{font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--accent2);font-size:10px}
 .decbody{max-height:190px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+/* ===== Phone layout =====================================================================================
+   html.phone is set (early, before first paint, and on every viewport change) for portrait phones up to
+   600px wide and for landscape phones (short + coarse pointer). It is a separate layout, not a squeeze of
+   the desktop one: a compact app bar with the open group's tabs as a swipeable strip, a bottom tab bar
+   for the groups (thumb reach), the detail and controls panels as full-screen sheets, a More sheet for
+   Sensor Health, Metrics and the host's status, tables as cards, 44px-class touch targets and notch /
+   home-indicator safe areas. Desktop and tablet layouts are untouched. */
+.mnav,.mbar,.msheet,.sheetbar,.sheetscrim,.phonly{display:none}
+html.phone .dkonly{display:none}
+html.phone .phonly{display:inline}
+html.phone{-webkit-text-size-adjust:100%}
+html.phone button,html.phone .pill,html.phone .btn,html.phone a{touch-action:manipulation}
+/* app bar: brand + live + search on one row, the open group's tabs underneath */
+html.phone header{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"brand bar" "nav nav";
+  align-items:center;gap:6px 8px;min-height:0;padding:calc(6px + env(safe-area-inset-top)) 12px 0}
+html.phone header h1{grid-area:brand;min-width:0;gap:7px}
+html.phone header h1 .ico svg{height:30px}
+html.phone header h1 .brand-name{font-size:17px}
+html.phone header h1 .slogan{display:none}
+html.phone header .grow,html.phone header .mobtab{display:none}
+html.phone .mbar{grid-area:bar;display:flex;align-items:center;gap:8px}
+html.phone .mbar .mbtn{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:12px;
+  background:var(--chip);border:1px solid var(--line);color:var(--txt);cursor:pointer;padding:0}
+html.phone .mbar .mbtn svg{width:20px;height:20px}
+html.phone .mbar #livePill{height:30px;padding:0 10px}
+html.phone header .tabnav{grid-area:nav;min-width:0;gap:0}
+html.phone header .tabnav>.tabs{display:none}
+html.phone header .subtabs{min-height:0;margin:0 -12px;padding:2px 12px 9px;overflow-x:auto;overscroll-behavior-x:contain;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch}
+html.phone header .subtabs::-webkit-scrollbar{display:none}
+html.phone header .subtabs.none{display:none}
+html.phone header .tsub{flex-wrap:nowrap;gap:6px;padding:0;border:none;background:none}
+html.phone header .tsub button{padding:8px 14px;border-radius:18px;font-size:13.5px;background:var(--chip);border:1px solid var(--line);color:var(--muted)}
+html.phone header .tsub button.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+/* body: one column, room for the bottom bar */
+html.phone #app{grid-template-columns:1fr;padding-bottom:calc(60px + env(safe-area-inset-bottom))}
+html.phone main{grid-column:1}
+html.phone .pane-tab{display:none!important}
+/* bottom tab bar */
+html.phone .mnav{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:50;height:calc(60px + env(safe-area-inset-bottom));
+  padding:0 max(4px,env(safe-area-inset-left)) env(safe-area-inset-bottom) max(4px,env(safe-area-inset-right));
+  background:var(--panel);border-top:1px solid var(--line);box-shadow:0 -4px 18px var(--shadow-sm)}
+html.phone .mnav button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  background:none;border:none;color:var(--muted);font:inherit;font-size:10.5px;font-weight:650;letter-spacing:.1px;cursor:pointer;position:relative;padding:6px 0 4px}
+html.phone .mnav button svg{width:23px;height:23px}
+html.phone .mnav button.on{color:var(--accent)}
+html.phone .mnav button.on::before{content:"";position:absolute;top:0;left:28%;right:28%;height:3px;border-radius:0 0 3px 3px;background:var(--accent)}
+.mnbadge{display:none;position:absolute;top:4px;left:calc(50% + 6px);min-width:17px;height:17px;padding:0 4px;border-radius:9px;
+  background:var(--sev-high);color:var(--on-hot);font-size:10px;font-weight:800;line-height:17px;font-style:normal;text-align:center;box-sizing:border-box}
+.mnbadge.crit{background:var(--hot)}
+/* full-screen sheets: the detail (right) and controls (left) panels */
+html.phone aside,html.phone aside.right.expanded{position:fixed;inset:0;width:auto;max-width:none;z-index:70;display:block;
+  border:none;padding:0 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;
+  transform:translateY(100%);visibility:hidden;transition:transform .26s cubic-bezier(.2,.8,.2,1),visibility 0s .26s}
+html.phone aside.open{transform:none;visibility:visible;transition:transform .26s cubic-bezier(.2,.8,.2,1)}
+html.phone .sheetbar{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:3;margin:0 -14px 10px;
+  padding:calc(8px + env(safe-area-inset-top)) 14px 8px;background:var(--panel);border-bottom:1px solid var(--line)}
+html.phone .sheetbar b{font-size:16px}
+html.phone .sheetback{display:inline-flex;align-items:center;gap:4px;min-height:40px;padding:0 12px 0 6px;border-radius:10px;
+  background:var(--chip);border:1px solid var(--line);color:var(--accent);font:inherit;font-size:15px;font-weight:650;cursor:pointer}
+html.phone .sheetback svg{width:18px;height:18px}
+html.phone #detail .dclose,html.phone .dexpand{display:none}
+html.phone #detail .dhead .dt{white-space:normal;font-size:15px}
+/* More: a bottom sheet over a scrim */
+html.phone .sheetscrim{display:block;position:fixed;inset:0;z-index:65;background:var(--shadow-md);opacity:0;pointer-events:none;transition:opacity .2s}
+html.phone .sheetscrim.on{opacity:1;pointer-events:auto}
+html.phone .msheet{display:block;position:fixed;left:0;right:0;bottom:0;z-index:66;max-height:86vh;overflow-y:auto;overscroll-behavior:contain;
+  background:var(--panel);border-top:1px solid var(--line);border-radius:18px 18px 0 0;box-shadow:0 -12px 40px var(--shadow);
+  padding:6px 14px calc(16px + env(safe-area-inset-bottom));transform:translateY(105%);visibility:hidden;
+  transition:transform .26s cubic-bezier(.2,.8,.2,1),visibility 0s .26s}
+html.phone .msheet.open{transform:none;visibility:visible;transition:transform .26s cubic-bezier(.2,.8,.2,1)}
+.msheet .grab{width:38px;height:5px;border-radius:3px;background:var(--line);margin:4px auto 10px}
+.msheet .mrow{display:flex;align-items:center;gap:12px;width:100%;min-height:54px;padding:8px 12px;margin:0 0 6px;border-radius:12px;
+  background:var(--chip);border:1px solid var(--line);color:var(--txt);font:inherit;font-size:15px;font-weight:600;text-align:left;cursor:pointer;position:relative}
+.msheet .mrow svg{width:22px;height:22px;flex:0 0 auto;color:var(--accent)}
+.msheet .mrow .mrt{flex:1;min-width:0;display:flex;flex-direction:column}
+.msheet .mrow .mrs{font-size:12px;font-weight:400;color:var(--muted);margin-top:1px}
+.msheet .mrow .chev{color:var(--muted);font-size:20px;line-height:1}
+.msheet .mrow .mnbadge{position:static;display:none}
+.msheet .mlbl{font-size:11px;letter-spacing:.5px;text-transform:uppercase;color:var(--muted);font-weight:700;margin:14px 2px 8px}
+html.phone #moreStatus .hstatus{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px;order:0;flex-basis:auto}
+html.phone #moreStatus #hostTag{order:-1;flex-basis:100%;white-space:normal;color:var(--muted);font-size:12.5px}
+html.phone #moreStatus #obPill{display:none}
+html.phone #moreStatus .pill{font-size:13px;padding:7px 12px;border-radius:16px}
+html.phone .obkbd{display:none}
+/* dialogs become bottom sheets; search goes full screen */
+html.phone .modal{align-items:flex-end}
+html.phone .modalpanel{width:100%;max-height:88vh;border-radius:18px 18px 0 0;border-bottom:none;padding-bottom:env(safe-area-inset-bottom)}
+html.phone .modalhd{flex-wrap:wrap;row-gap:2px}
+html.phone .obmodal{align-items:stretch}
+html.phone .obpanel{width:100%;max-height:none;height:100%;margin:0;border-radius:0;border:none;padding-top:env(safe-area-inset-top)}
+html.phone .obhd{padding:10px 12px}
+html.phone .obrow{padding:11px 14px}
+html.phone .obfoot{display:none}
+html.phone #toasts{position:fixed;top:auto;left:12px;right:12px;bottom:calc(70px + env(safe-area-inset-bottom));max-width:none;align-items:stretch;z-index:80}
+/* touch targets + no auto-zoom on focus (iOS zooms inputs under 16px) */
+html.phone input[type=checkbox],html.phone input[type=radio]{width:20px;height:20px}
+html.phone input[type=text],html.phone input[type=search],html.phone input[type=number],html.phone input[type=email],
+html.phone input[type=password],html.phone input[type=url],html.phone select,html.phone textarea,html.phone #obInput{font-size:16px}
+html.phone .btn{min-height:38px}
+html.phone .trow{padding:8px 6px}
+html.phone .drule{flex-wrap:wrap;padding:10px 12px}
+html.phone .drule .dact{margin-left:0;width:100%;justify-content:flex-end}
+html.phone #metrics .mcardrow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:8px}
+html.phone #metrics .mcard{min-width:0;margin:0;padding:10px 12px}
+html.phone aside h2{min-height:40px;margin:6px 0 2px}
+html.phone #managedBar{font-size:12px;padding:calc(6px + env(safe-area-inset-top)) 12px 6px}
+html.phone #managedBar~#app header{padding-top:6px}
+/* Alerts: one card per alert */
+html.phone .atoolbar{gap:6px 14px}
+html.phone .atoolbar .hint{display:none}
+html.phone #alerts .atbl,html.phone .atbl tbody{display:block;width:100%;min-width:0}
+html.phone .atbl thead{display:none}
+html.phone .atbl tr.arow{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:7px 10px;
+  padding:11px 12px;margin:0 0 9px;border:1px solid var(--line);border-left:4px solid var(--line);border-radius:12px;background:var(--panel)}
+html.phone .atbl tr.arow[data-sev=critical]{border-left-color:var(--sev-critical)}
+html.phone .atbl tr.arow[data-sev=high]{border-left-color:var(--sev-high)}
+html.phone .atbl tr.arow[data-sev=medium]{border-left-color:var(--sev-medium)}
+html.phone .atbl tr.arow[data-sev=low]{border-left-color:var(--sev-low)}
+html.phone .atbl tr.arow>td{display:block;border:none;padding:0;min-width:0;white-space:normal;background:none}
+html.phone .atbl tr.arow>td:nth-child(1){grid-column:4;grid-row:1;justify-self:end}
+html.phone .atbl tr.arow>td:nth-child(2){grid-column:1;grid-row:1}
+html.phone .atbl tr.arow>td:nth-child(3){grid-column:2;grid-row:1}
+html.phone .atbl tr.arow>td:nth-child(4){grid-column:3;grid-row:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html.phone .atbl tr.arow>td:nth-child(5){grid-column:1/-1;grid-row:2;font-size:14.5px;font-weight:600;word-break:break-word}
+html.phone .atbl tr.arow>td:nth-child(7){grid-column:1/-1;grid-row:3;font-size:12px;color:var(--muted);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+html.phone .atbl tr.arow>td:nth-child(6){grid-column:1/4;grid-row:4;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+html.phone .atbl tr.arow>td:nth-child(8) select{max-width:138px}
+html.phone .atbl tr.arow>td:nth-child(8){grid-column:4;grid-row:4;justify-self:end}
+html.phone .atbl tr.arow.rowsel{box-shadow:0 0 0 2px var(--accent)}
+/* every other data table: label/value cards (labels come from the header, set by phCardify) */
+html.phone table.pcard,html.phone table.pcard>tbody{display:block;width:100%;min-width:0!important}
+html.phone table.pcard>thead{display:none}
+html.phone table.pcard>tbody>tr{display:block;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:8px 12px;margin:0 0 8px}
+html.phone table.pcard>tbody>tr>td{display:block;position:relative;border:none!important;padding:4px 0 4px 104px!important;min-height:24px;max-width:none!important;
+  width:auto!important;white-space:normal!important;word-break:break-word;text-align:left!important;min-width:0}
+html.phone table.pcard>tbody>tr>td[data-l=""]{padding-left:0!important}
+html.phone table.pcard>tbody>tr>td[data-l]:not([data-l=""])::before{content:attr(data-l);position:absolute;left:0;top:6px;width:96px;color:var(--muted);
+  font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.3px;line-height:1.3}
+html.phone table.pcard>tbody>tr>td:empty{display:none}
+#grpSvg{touch-action:none}
+/* landscape phone: brand, tab strip and actions share one row; a slimmer bottom bar */
+@media (max-height:500px){
+  html.phone header{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"brand nav bar";padding-bottom:6px}
+  html.phone header .subtabs{margin:0;padding:0 2px}
+  html.phone #app{padding-bottom:calc(46px + env(safe-area-inset-bottom))}
+  html.phone .mnav{height:calc(46px + env(safe-area-inset-bottom))}
+  html.phone .mnav button{flex-direction:row;gap:7px;font-size:12px}
+  html.phone .mnav button svg{width:20px;height:20px}
+  html.phone .mnav button.on::before{left:18%;right:18%}
+  html.phone .mnav .mnbadge{top:3px;left:calc(50% + 2px)}
+  html.phone #toasts{bottom:calc(54px + env(safe-area-inset-bottom))}
+}
+@media (prefers-reduced-motion:reduce){html.phone aside,html.phone .msheet,html.phone .sheetscrim{transition:none!important}}
 </style>
 </head>
 <body>
+<script>(function(){try{if(matchMedia("(max-width:600px), (max-height:500px) and (pointer:coarse)").matches)document.documentElement.classList.add("phone");}catch(e){}})();</script>
 <div id="bgBanner" style="display:none"></div>
 <div id="managedBar" style="display:none">🔒 <b>Managed by your security provider.</b> This console is read-only:
   Everything is visible, and changes are made by the team that monitors this machine. Ask them for any change.
@@ -977,10 +1133,12 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
     </nav>
     <button class="btn mobtab" onclick="toggleAside('left')">☰</button>
     <button class="btn mobtab" onclick="toggleAside('right')">ℹ</button>
+    <div class="mbar"><span id="mLiveSlot"></span><button class="mbtn" onclick="obToggle()" aria-label="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
   </header>
 
   <!-- LEFT: controls -->
   <aside class="left" id="asideLeft">
+    <div class="sheetbar"><button class="sheetback" onclick="sheetClose('left')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Back</button><b>Controls &amp; Settings</b></div>
     <h2>Live</h2>
     <div class="row">
       <button class="btn pri" id="pauseBtn" style="flex:1" onclick="togglePause()">⏸ Pause</button>
@@ -1332,11 +1490,28 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
 
   <!-- RIGHT: detail -->
   <aside class="right" id="asideRight">
+    <div class="sheetbar"><button class="sheetback" onclick="sheetClose('right')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Back</button><b>Details</b></div>
     <div id="detail"><div class="empty">Click a node to inspect it.<br><br>Flagged items are colored
       <span style="color:var(--sev-low)">yellow</span> /
       <span style="color:var(--sev-medium)">orange</span> /
       <span style="color:var(--sev-high)">red</span> by severity.</div></div>
   </aside>
+</div>
+<nav class="mnav" id="mnav" aria-label="Sections">
+  <button data-g="dr" onclick="showGroup('dr')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="M12 8v5"/><circle cx="12" cy="16" r=".6" fill="currentColor"/></svg><span>D&amp;R</span><i class="mnbadge" id="mnBadgeDR"></i></button>
+  <button data-g="deth" onclick="showGroup('deth')" title="Detection Engineering &amp; Threat Hunting"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><span>DE&amp;TH</span><i class="mnbadge" id="mnBadgeDETH"></i></button>
+  <button data-g="exp" onclick="showGroup('exp')" title="Exposure Management"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 12L19 5"/><path d="M20.5 12A8.5 8.5 0 1 1 12 3.5"/><path d="M16.2 12A4.2 4.2 0 1 1 12 7.8"/></svg><span>Exposure</span><i class="mnbadge" id="mnBadgeEXP"></i></button>
+  <button data-g="ti" onclick="showGroup('ti')" title="Threat Intelligence"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"/></svg><span>Intel</span><i class="mnbadge" id="mnBadgeTI"></i></button>
+  <button data-g="more" onclick="moreOpen()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor"/></svg><span>More</span><i class="mnbadge" id="mnBadgeMORE"></i></button>
+</nav>
+<div class="sheetscrim" id="sheetScrim" onclick="moreClose()"></div>
+<div class="msheet" id="moreSheet" role="dialog" aria-label="More">
+  <div class="grab"></div>
+  <button class="mrow" onclick="moreGo('sensors')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span class="mrt">Sensor Health<span class="mrs">Collector status and coverage</span></span><i class="mnbadge" id="mnBadgeSEN"></i><span class="chev">›</span></button>
+  <button class="mrow" onclick="moreGo('metrics')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span class="mrt">Metrics<span class="mrs">Detection volume, fidelity and flows</span></span><span class="chev">›</span></button>
+  <button class="mrow" onclick="moreClose();sheetOpen('left')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="mrt">Controls &amp; Settings<span class="mrs">Live, severity, filters, notifications, feeds</span></span><span class="chev">›</span></button>
+  <div class="mlbl">This host</div>
+  <div id="moreStatus"></div>
 </div>
     <div id="obModal" class="modal obmodal" style="display:none" onclick="if(event.target===this)obClose()">
       <div class="obpanel">
@@ -1344,7 +1519,7 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
           <input id="obInput" type="text" autocomplete="off" spellcheck="false"
             placeholder="Search processes, IPs, hashes, files, alerts, ATT&CK techniques, threat groups…"
             oninput="obOnInput()" onkeydown="obKey(event)">
-          <button class="btn" onclick="obClose()">Esc</button></div>
+          <button class="btn" onclick="obClose()"><span class="dkonly">Esc</span><span class="phonly">Cancel</span></button></div>
         <div id="obResults" class="obresults"></div>
         <div class="obfoot"><span><kbd class="obkbd">↑</kbd><kbd class="obkbd">↓</kbd> navigate · <kbd class="obkbd">↵</kbd> open · <kbd class="obkbd">esc</kbd> close</span><span id="obDbHint"></span></div>
       </div>
@@ -1402,10 +1577,18 @@ function zoomBy(f){ const cx=W/2, cy=H/2; const w=toWorld(svg.getBoundingClientR
 svg.addEventListener('wheel',e=>{ e.preventDefault(); const r=svg.getBoundingClientRect();
   const w=toWorld(e.clientX,e.clientY); const f=e.deltaY<0?1.12:0.9;
   scale=Math.min(4,Math.max(0.12,scale*f)); tx=e.clientX-r.left-w.x*scale; ty=e.clientY-r.top-w.y*scale; applyTransform(); },{passive:false});
-(function panSetup(){ let panning=false,sx,sy,stx,sty;
-  svg.addEventListener('pointerdown',e=>{ if(e.target.closest('.node'))return; panning=true; sx=e.clientX;sy=e.clientY;stx=tx;sty=ty; svg.classList.add('grabbing'); });
-  window.addEventListener('pointermove',e=>{ if(!panning)return; tx=stx+(e.clientX-sx); ty=sty+(e.clientY-sy); applyTransform(); });
-  window.addEventListener('pointerup',()=>{ panning=false; svg.classList.remove('grabbing'); });
+(function panSetup(){ let panning=false,sx,sy,stx,sty; const pts=new Map(); let pinch=null;
+  svg.addEventListener('pointerdown',e=>{
+    if(e.pointerType==='touch'){ pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+      if(pts.size===2){ const [a,b]=[...pts.values()]; panning=false; pinch={d:Math.hypot(a.x-b.x,a.y-b.y)||1,s:scale}; return; } }
+    if(e.target.closest('.node'))return; panning=true; sx=e.clientX;sy=e.clientY;stx=tx;sty=ty; svg.classList.add('grabbing'); });
+  window.addEventListener('pointermove',e=>{
+    if(pts.has(e.pointerId)) pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if(pinch&&pts.size===2){ const [a,b]=[...pts.values()], r=svg.getBoundingClientRect(), mx=(a.x+b.x)/2, my=(a.y+b.y)/2, w=toWorld(mx,my);
+      scale=Math.min(4,Math.max(0.12,pinch.s*(Math.hypot(a.x-b.x,a.y-b.y)/pinch.d))); tx=mx-r.left-w.x*scale; ty=my-r.top-w.y*scale; applyTransform(); return; }
+    if(!panning)return; tx=stx+(e.clientX-sx); ty=sty+(e.clientY-sy); applyTransform(); });
+  const up=e=>{ pts.delete(e.pointerId); if(pts.size<2) pinch=null; panning=false; svg.classList.remove('grabbing'); };
+  window.addEventListener('pointerup',up); window.addEventListener('pointercancel',up);
 })();
 function fitView(){
   if(!view.nodes.length){tx=0;ty=0;scale=1;applyTransform();return;}
@@ -2579,13 +2762,13 @@ function renderAlerts(){
   lastAlertRowIds=rows.map(i=>i.id);
   const allSel=lastAlertRowIds.length && lastAlertRowIds.every(id=>alertSel.has(id));
   const th=(k,l)=>`<th onclick="setSort('${k}')">${l}${sortKey===k?(sortDir<0?' ▾':' ▴'):''}</th>`;
-  let h=toolbar+'<table><thead><tr>'+
+  let h=toolbar+'<table class="atbl"><thead><tr>'+
     `<th class="cbcol"><input type="checkbox" title="Select all" ${allSel?'checked':''} onchange="toggleAlertSelAll(this.checked)"></th>`+
     th('sev','Sev')+th('score','Score')+th('type','Type')+th('label','Item')+th('time','Generated (UTC)')+'<th>Why (top reasons · MITRE)</th><th>Status / action</th></tr></thead><tbody>';
   for(const i of rows.slice(0, alertShowN)){
     const reasons=(i.reasons||[]).slice(0,3).map(r=>(r.mitre?`<b style="color:var(--accent)">${esc(r.mitre)}</b> `:'')+esc(r.text)).join('<br>');
     const histBadge = i.historical ? `<span class="tbadge gone" title="This node is no longer live — last seen ${esc(timeAgo(i.lastSeen))}">⊘ inactive · ${esc(timeAgo(i.lastSeen))}</span>` : '';
-    h+=`<tr class="arow${i.historical?' hist':''}${alertSel.has(i.id)?' rowsel':''}" onclick="selectAlert('${esc(i.id)}')">
+    h+=`<tr class="arow${i.historical?' hist':''}${alertSel.has(i.id)?' rowsel':''}" data-sev="${esc(i.effSev||i.sev||'')}" onclick="selectAlert('${esc(i.id)}')">
       <td class="cbcol"><input type="checkbox" class="rsel" ${alertSel.has(i.id)?'checked':''} onclick="event.stopPropagation()" onchange="toggleAlertSel('${esc(i.id)}',this.checked)"></td>
       <td>${sevCell(i)}</td>
       <td class="val">${i.score}</td>
@@ -2920,6 +3103,7 @@ function syncTabGroups(t){
     if(row) row.style.display=on?'':'none';
   }
   const st=document.getElementById('subtabs'); if(st) st.classList.toggle('none',!cur);
+  if(typeof syncMnav==='function') syncMnav();
 }
 // A parent shows the total of its children's badges (critical if any child is), so a count on
 // Investigations or AI Surface is still visible while another group is open.
@@ -2929,11 +3113,83 @@ function syncGroupBadges(){
     let n=0, crit=false;
     row.querySelectorAll('.tabbadge').forEach(b=>{ if(b.style.display==='none') return; const v=parseInt(b.textContent,10); if(v>0){ n+=v; crit=crit||b.classList.contains('crit'); } });
     pb.textContent=n; pb.style.display=n?'inline-block':'none'; pb.classList.toggle('crit',crit);
+    const mb=document.getElementById('mnBadge'+TG_IDS[g]); if(mb){ mb.textContent=n; mb.style.display=n?'block':'none'; mb.classList.toggle('crit',crit); }
   }
 }
 (function(){
   const obs=new MutationObserver(syncGroupBadges);
   document.querySelectorAll('.subtabs .tabbadge').forEach(b=>obs.observe(b,{attributes:true,attributeFilter:['style','class'],childList:true,characterData:true,subtree:true}));
+})();
+// ---- Phone layout (html.phone; see the CSS) ----
+// The same DOM serves both layouts: a few header pills move into the app bar / More sheet while the phone
+// layout is active and go back when it ends (a comment marks each one's home), detail renders slide the
+// detail sheet up, and data tables get header labels so they can render as cards.
+const PHONE_Q='(max-width:600px), (max-height:500px) and (pointer:coarse)';
+let isPhone=false;
+const _phSlots=new Map();
+function phMove(el,dest){ if(!el||!dest) return; if(!_phSlots.has(el)){ const c=document.createComment('phone-slot'); el.parentNode.insertBefore(c,el); _phSlots.set(el,c); } dest.appendChild(el); }
+function phRestore(el){ const c=_phSlots.get(el); if(c&&c.parentNode){ c.parentNode.insertBefore(el,c); c.remove(); } _phSlots.delete(el); }
+function applyPhone(on){
+  isPhone=!!on; document.documentElement.classList.toggle('phone',isPhone);
+  const hs=document.querySelector('.hstatus'), live=document.getElementById('livePill');
+  if(isPhone){ phMove(live,document.getElementById('mLiveSlot')); phMove(hs,document.getElementById('moreStatus')); phCardify(); }
+  else{
+    phRestore(hs); phRestore(live);
+    ['asideLeft','asideRight'].forEach(id=>{ const a=document.getElementById(id); if(a) a.classList.remove('open'); });
+    moreClose();
+  }
+  syncMnav(); if(typeof syncHeaderH==='function') syncHeaderH();
+}
+function sheetOpen(side){ const a=document.getElementById(side==='left'?'asideLeft':'asideRight'); if(a) a.classList.add('open'); }
+function sheetClose(side){
+  const a=document.getElementById(side==='left'?'asideLeft':'asideRight'); if(!a) return;
+  a.classList.remove('open');
+  if(side==='right'){ a.classList.remove('expanded'); const x=a.querySelector('#detail .dclose'); if(x) x.click(); }
+}
+function moreOpen(){ const s=document.getElementById('moreSheet'), r=document.getElementById('sheetScrim'); if(s) s.classList.add('open'); if(r) r.classList.add('on'); }
+function moreClose(){ const s=document.getElementById('moreSheet'), r=document.getElementById('sheetScrim'); if(s) s.classList.remove('open'); if(r) r.classList.remove('on'); }
+function moreGo(t){ moreClose(); showTab(t); }
+function syncMnav(){
+  const cur=(typeof currentTab!=='undefined')?(tabGroupOf(currentTab)||'more'):'dr';
+  document.querySelectorAll('#mnav button[data-g]').forEach(b=>b.classList.toggle('on',b.dataset.g===cur));
+  if(isPhone) requestAnimationFrame(()=>{   // after showTab has marked the new tab (keep it in view in the strip)
+    const on=document.querySelector('header .subtabs .tsub button.on'); if(on&&on.scrollIntoView) on.scrollIntoView({block:'nearest',inline:'nearest'}); });
+}
+// Opening a detail on a phone slides its sheet up; clearing it (or closing via Back) slides it away.
+let _phDetSig=null;
+(function(){
+  const d=document.getElementById('detail'); if(!d) return;
+  new MutationObserver(()=>{
+    const h=d.querySelector('.dhead'), t=h&&(h.querySelector('.dt')||h);
+    const sig=t?(t.textContent||'').trim()||'detail':null;
+    if(sig===_phDetSig) return; _phDetSig=sig;
+    if(!isPhone) return;
+    const a=document.getElementById('asideRight'); if(a) a.classList.toggle('open',!!sig);
+  }).observe(d,{childList:true,subtree:true,characterData:true});
+})();
+// Data tables become label/value cards: each cell carries its column name.
+function phCardify(){
+  if(!isPhone) return;
+  const m=document.querySelector('main'); if(!m) return;
+  m.querySelectorAll('table:not(.atbl):not(.nocard)').forEach(t=>{
+    const hr=t.tHead&&t.tHead.rows[0]; if(!hr) return;
+    const heads=[...hr.cells].map(c=>(c.textContent||'').replace(/[▾▴]/g,'').trim());
+    if(heads.length<4){ t.classList.remove('pcard'); return; }
+    t.classList.add('pcard');
+    [...t.tBodies].forEach(tb=>[...tb.rows].forEach(r=>[...r.cells].forEach((c,i)=>{ if(!c.hasAttribute('data-l')) c.setAttribute('data-l',heads[i]||''); })));
+  });
+}
+(function(){
+  const m=document.querySelector('main'); let q=0;
+  if(m) new MutationObserver(()=>{ if(!isPhone||q) return; q=requestAnimationFrame(()=>{ q=0; phCardify(); }); }).observe(m,{childList:true,subtree:true});
+  const sb=document.getElementById('senBadge');
+  const mirror=()=>{ ['mnBadgeMORE','mnBadgeSEN'].forEach(id=>{ const b=document.getElementById(id); if(!b||!sb) return;
+    const n=parseInt(sb.textContent,10)||0, shown=sb.style.display!=='none'&&n>0;
+    b.textContent=n; b.style.display=shown?(id==='mnBadgeSEN'?'inline-block':'block'):'none'; b.classList.toggle('crit',sb.classList.contains('crit')); }); };
+  if(sb){ new MutationObserver(mirror).observe(sb,{attributes:true,childList:true,characterData:true,subtree:true}); mirror(); }
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&isPhone) moreClose(); });
+  if(window.matchMedia){ const mq=matchMedia(PHONE_Q); applyPhone(mq.matches);
+    if(mq.addEventListener) mq.addEventListener('change',e=>applyPhone(e.matches)); else if(mq.addListener) mq.addListener(e=>applyPhone(e.matches)); }
 })();
 function showTab(t){
   currentTab=t;
@@ -3447,7 +3703,9 @@ function grpBindEvents(){
   const svg=document.getElementById('grpSvg'); if(!svg) return;
   const vbRatio=()=>{ const r=svg.getBoundingClientRect(); const sf=Math.min(r.width/GRP_W,r.height/GRP_H)||1; return {k:1/sf,rect:r}; };
   const toVB=e=>{ const {k,rect}=vbRatio(); return {x:(e.clientX-rect.left)*k, y:(e.clientY-rect.top)*k}; };
-  svg.onmousedown=e=>{
+  svg.onpointerdown=e=>{
+    if(e.pointerType==='touch'){ grpPts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+      if(grpPts.size===2){ const [a,b]=[...grpPts.values()]; grpPinch={d:Math.hypot(a.x-b.x,a.y-b.y)||1,s:grpScale}; grpDrag={mode:null}; return; } }
     const g=e.target.closest('.gnode');
     grpDrag={mode:g?'node':'pan', sx:e.clientX, sy:e.clientY, moved:false, startTx:grpTx, startTy:grpTy,
              node:g?grpNodes.find(n=>n.id===g.getAttribute('data-id')):null};
@@ -3457,18 +3715,27 @@ function grpBindEvents(){
     const cx=(vb.x-grpTx)/grpScale, cy=(vb.y-grpTy)/grpScale;
     grpScale=Math.max(0.2,Math.min(6,grpScale*f)); grpTx=vb.x-cx*grpScale; grpTy=vb.y-cy*grpScale; grpApplyVP(); };
   if(grpWinBound) return; grpWinBound=true;      // window-level move/up bound once (survives re-inits)
-  window.addEventListener('mousemove', e=>{
+  window.addEventListener('pointermove', e=>{
+    if(grpPts.has(e.pointerId)) grpPts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if(grpPinch&&grpPts.size===2){ const s=document.getElementById('grpSvg'); if(!s) return;
+      const [a,b]=[...grpPts.values()], r=s.getBoundingClientRect(), kf=1/(Math.min(r.width/GRP_W,r.height/GRP_H)||1);
+      const vx=((a.x+b.x)/2-r.left)*kf, vy=((a.y+b.y)/2-r.top)*kf, cx=(vx-grpTx)/grpScale, cy=(vy-grpTy)/grpScale;
+      grpScale=Math.max(0.2,Math.min(6,grpPinch.s*(Math.hypot(a.x-b.x,a.y-b.y)/grpPinch.d))); grpTx=vx-cx*grpScale; grpTy=vy-cy*grpScale; grpApplyVP(); return; }
     const D=grpDrag; if(!D.mode) return;
     if(Math.abs(e.clientX-D.sx)+Math.abs(e.clientY-D.sy)>3) D.moved=true;
     if(D.mode==='pan'){ const {k}=vbRatioSafe(); grpTx=D.startTx+(e.clientX-D.sx)*k; grpTy=D.startTy+(e.clientY-D.sy)*k; grpApplyVP(); }
     else if(D.mode==='node' && D.node){ const s=document.getElementById('grpSvg'); if(!s)return; const r=s.getBoundingClientRect(); const kf=1/(Math.min(r.width/GRP_W,r.height/GRP_H)||1); const vx=(e.clientX-r.left)*kf, vy=(e.clientY-r.top)*kf; D.node.x=(vx-grpTx)/grpScale; D.node.y=(vy-grpTy)/grpScale; grpUpdateNode(D.node); }
   });
-  window.addEventListener('mouseup', ()=>{
+  const grpUp=e=>{ grpPts.delete(e.pointerId); if(grpPts.size<2) grpPinch=null; };
+  window.addEventListener('pointercancel', e=>{ grpUp(e); grpDrag={mode:null}; });
+  window.addEventListener('pointerup', e=>{
+    grpUp(e);
     const D=grpDrag; if(D.mode==='node' && D.node && !D.moved) grpSelect(D.node.id);
     const s=document.getElementById('grpSvg'); if(s) s.style.cursor='grab';
     grpDrag={mode:null};
   });
 }
+const grpPts=new Map(); let grpPinch=null;   // active touches on the group graph (pinch)
 function vbRatioSafe(){ const s=document.getElementById('grpSvg'); const r=s?s.getBoundingClientRect():{width:GRP_W,height:GRP_H}; return {k:1/(Math.min(r.width/GRP_W,r.height/GRP_H)||1)}; }
 function grpTopLabels(){                             // label the biggest groups + any selected/neighbor
   return new Set(grpNodes.slice().sort((a,b)=>b.techCount-a.techCount).slice(0,28).map(n=>n.id));

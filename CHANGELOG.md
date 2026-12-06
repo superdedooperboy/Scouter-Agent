@@ -126,6 +126,20 @@ agents, versioned independently.
   - The scouter logo is as tall as the two tab rows (the drawing is cropped to the glyph so the visible
     logo, not just its box, matches), with a larger name and slogan. The sub-row keeps its height when
     Sensor Health or Metrics is open, so the header never jumps.
+- **A console built for phones.** Both agents. On a phone (up to 600 px wide, or a landscape phone) the
+  console now has its own layout instead of a squeezed desktop one. Desktop is unchanged.
+  - **Bottom tab bar:** Detection & Response, DE&TH, Exposure, Intel and More, with badges. The
+    group's tabs sit in a scrolling strip under a slim header, which went from about 40% of the
+    screen to under 100 px.
+  - **More:** A bottom sheet with Sensor Health, Metrics, Controls & Settings and this host's status.
+  - **Details:** Tapping an alert, node or threat group opens its detail as a full-screen sheet with a
+    Back button. Controls & Settings opens the same way.
+  - **Cards, not wide tables:** Alerts show as cards with a severity stripe. Other wide tables become
+    labeled cards instead of scrolling sideways. The ATT&CK matrix still scrolls sideways.
+  - **Touch:** Larger touch targets, pinch to zoom on the Node Graph and Threat Group Graph, and
+    dialogs that open as bottom sheets. Search (⌘K) opens full screen with a Cancel button.
+  - **Accessibility:** Page zoom is allowed again, inputs no longer make iOS zoom in, and the layout
+    respects the notch and home indicator.
 
 ### Fixed
 

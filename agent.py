@@ -16362,9 +16362,30 @@ def pqc_fetch_served_cert(host, port, sni=None, timeout=PQC_PROBE_TIMEOUT):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    # A memory-BIO handshake so every read goes through the probe deadline and byte cap: the server may be
+    # remote, or a listener any local user opened, and must not be able to hold the collector.
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ctx.wrap_bio(inc, out, server_hostname=sni if sni and not _is_ip(sni) else None)
+    deadline, got = time.monotonic() + PQC_PROBE_DEADLINE, 0
     with socket.create_connection((host, int(port)), timeout) as raw:
-        with ctx.wrap_socket(raw, server_hostname=sni if sni and not _is_ip(sni) else None) as t:
-            return t.getpeercert(binary_form=True), t.version()
+        raw.settimeout(timeout)
+        while True:
+            try:
+                tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                if out.pending:
+                    raw.sendall(out.read())
+                data = _pqc_recv_by(raw, 16384, deadline)
+                got += len(data)
+                if not data:
+                    raise OSError("handshake did not finish")
+                if got > 8 * PQC_READ_CAP:
+                    raise ValueError("handshake larger than %d bytes" % (8 * PQC_READ_CAP))
+                inc.write(data)
+        if out.pending:
+            raw.sendall(out.read())
+        return tls.getpeercert(binary_form=True), tls.version()
 
 
 # --- versions, runtimes and libraries ---

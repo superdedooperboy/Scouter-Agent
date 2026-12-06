@@ -283,5 +283,87 @@ class HostileServers(unittest.TestCase):
         self.assertLess(took, 3)
 
 
+class ServedCertificate(unittest.TestCase):
+    """pqc_fetch_served_cert: a real handshake still works; a trickling server hits the deadline."""
+
+    def serve(self, handler):
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+
+        def run():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                handler(conn)
+        threading.Thread(target=run, daemon=True).start()
+        return srv.getsockname()[1]
+
+    def test_real_handshake_returns_the_served_certificate(self):
+        import shutil
+        import ssl
+        import subprocess
+        exe = shutil.which("openssl")
+        if not exe:
+            self.skipTest("no openssl CLI to make a throwaway certificate")
+        tmp = tempfile.mkdtemp(prefix="pqc-cert-")
+        key, crt = os.path.join(tmp, "k.pem"), os.path.join(tmp, "c.pem")
+        r = subprocess.run([exe, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt,
+                            "-days", "1", "-subj", "/CN=localhost"], capture_output=True)
+        if r.returncode != 0:
+            self.skipTest("openssl could not make a certificate")
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(crt, key)
+
+        def handler(conn):
+            try:
+                with sctx.wrap_socket(conn, server_side=True) as t:
+                    t.recv(1)
+            except (OSError, ssl.SSLError):
+                pass
+        port = self.serve(handler)
+        done, res = _bounded(lambda: agent.pqc_fetch_served_cert("127.0.0.1", port), 10)
+        self.assertTrue(done)
+        with open(crt) as f:
+            self.assertEqual(res[0], ssl.PEM_cert_to_DER_cert(f.read()))
+        self.assertTrue(res[1].startswith("TLS"))
+
+    def test_trickling_handshake_hits_the_deadline(self):
+        import time
+
+        def handler(conn):
+            conn.recv(4096)                                    # the ClientHello
+            try:
+                conn.sendall(b"\x16\x03\x03\x40\x00")              # a 16 KiB handshake record...
+                for _ in range(100):                           # ...delivered one byte at a time
+                    time.sleep(0.1)
+                    conn.sendall(b"\x00")
+            except OSError:
+                pass
+        port = self.serve(handler)
+        orig = agent.PQC_PROBE_DEADLINE
+        agent.PQC_PROBE_DEADLINE = 0.5
+        try:
+            t0 = time.monotonic()
+            done, res = _bounded(lambda: self._fetch_err(port), 10)
+        finally:
+            agent.PQC_PROBE_DEADLINE = orig
+        self.assertTrue(done)
+        self.assertIsInstance(res, Exception)
+        self.assertLess(time.monotonic() - t0, 3)
+
+    @staticmethod
+    def _fetch_err(port):
+        try:
+            return agent.pqc_fetch_served_cert("127.0.0.1", port)
+        except Exception as e:  # noqa: BLE001
+            return e
+
+
 if __name__ == "__main__":
     unittest.main()

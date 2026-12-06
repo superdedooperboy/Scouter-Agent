@@ -228,7 +228,8 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   header h1 .ico[data-threat="high"]  {--scouter:var(--sev-high);  --spd:.42s}
   header h1 .ico[data-threat="boom"]  {--scouter:var(--sev-high);  --spd:.16s}
   header h1 .ico[data-threat="critical"]{--scouter:var(--sev-critical);--spd:.1s}  /* any critical alert -> most frantic */
-  header h1 .ico svg{display:block;width:46px;height:46px;overflow:visible}
+  header h1 .ico svg{display:block;height:64.5px;width:auto;aspect-ratio:24.3/18.6;overflow:visible}   /* glyph = the two tab rows (.tabnav) */
+  @media(max-width:900px){ header h1 .ico svg{height:44px} header h1 .brand-name{font-size:20px} header h1 .slogan{font-size:11.5px} }
   /* readout glyphs flicker; period scales with --spd, per-glyph multipliers keep them desynced */
   @keyframes scouterBlink{0%,100%{opacity:.12}50%{opacity:1}}
   header h1 .ico .blip{fill:currentColor;animation-name:scouterBlink;animation-duration:var(--spd);animation-timing-function:steps(1,end);animation-iteration-count:infinite}
@@ -265,8 +266,8 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
     header h1 .ico[data-threat="critical"] .spark{animation:none}
     header h1 .ico[data-threat="boom"] .flash{opacity:.4}}
   header h1 .brand-txt{display:flex;flex-direction:column;line-height:1.05}
-  header h1 .brand-name{font-size:20px}
-  header h1 .slogan{font-size:11.5px;font-weight:500;letter-spacing:.3px;color:var(--muted);
+  header h1 .brand-name{font-size:25px}
+  header h1 .slogan{font-size:12.5px;font-weight:500;letter-spacing:.3px;color:var(--muted);
     text-transform:uppercase;margin-top:3px}
   header .tag{color:var(--muted);font-size:11px;white-space:nowrap}
   header .grow{display:none}   /* legacy spacers — layout is now an explicit two-row flow */
@@ -385,17 +386,19 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
     animation:pulse 2s infinite}
   .live-dot.paused{background:var(--muted);animation:none;box-shadow:none}
   @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,185,80,.5)}70%{box-shadow:0 0 0 7px rgba(63,185,80,0)}100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}}
-  .tabs{display:flex;gap:4px;flex-wrap:wrap;order:1;min-width:0}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap;min-width:0}
+  /* The two tab rows stack in one column beside the brand; the brand is sized to the same height (--nav-h). */
+  .tabnav{order:1;display:flex;flex-direction:column;gap:4px;min-width:0;--nav-h:64px}
   .tabs button{background:var(--chip);color:var(--muted);border:1px solid var(--line);
     padding:6px 12px;border-radius:7px;cursor:pointer;font-size:12.5px;font-weight:600}
   .tabs button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
   /* Tab groups: the parent row (.tabs) holds the groups plus the standalone tabs; the selected group's
-     constituent tabs show on their own row (.subtabs) underneath, left-aligned with the parent row
-     (--tabs-x, set by syncTabsX, is the parent row's left edge). */
+     constituent tabs show on the row underneath (.subtabs), which keeps its height when a standalone
+     tab is open so the header (and the brand sized to match it) never jumps. */
   .tabs button .tgcaret{display:inline-block;margin-left:6px;font-size:10px;opacity:.7;transition:transform .15s}
   .tabs button.tgroup.on .tgcaret{transform:rotate(180deg)}
-  .subtabs{order:2;flex-basis:100%;display:flex;justify-content:flex-start;min-width:0;padding-left:var(--tabs-x,0px)}
-  .subtabs:empty,.subtabs.none{display:none}
+  .subtabs{display:flex;min-width:0;min-height:31px}
+  .subtabs.none{visibility:hidden}
   .tsub{display:flex;gap:2px;flex-wrap:wrap;justify-content:flex-start;padding:2px;border-radius:8px;
     background:var(--lift-sm);border:1px solid var(--line)}
   .tsub button{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid transparent;
@@ -647,6 +650,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .mobtab{display:none}
   @media(max-width:900px){
     #app{grid-template-columns:1fr}
+    main{grid-column:1}   /* the desktop pin (column 2) would open an implicit second column here */
     aside{position:absolute;top:48px;bottom:0;width:88%;max-width:340px;z-index:25;display:none}
     aside.left{left:0} aside.right{right:0}
     aside.open{display:block}
@@ -898,7 +902,7 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
   <header>
     <h1>
       <span class="ico" id="scouterIco" data-threat="calm" aria-hidden="true" onclick="scouterDemo()">
-        <svg viewBox="0 0 30 30" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <svg viewBox="3.15 5.35 24.3 18.6" fill="none" xmlns="http://www.w3.org/2000/svg">
           <!-- ear arm + hook -->
           <path d="M21 9 H25 Q26.6 9 26.6 11 V15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
           <!-- scouter lens / eyepiece (taller, more square) -->
@@ -936,7 +940,8 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
       <span class="pill" id="verPill" title="Version" onclick="onVerClick()" style="cursor:pointer">v…</span>
     </div>
     <div class="grow"></div>
-    <div class="tabs" role="tablist" aria-label="Views">
+    <nav class="tabnav" aria-label="Views">
+    <div class="tabs" role="tablist">
       <button id="tgDR" class="tgroup on" onclick="showGroup('dr')" aria-controls="tsubDR">Detection &amp; Response<span id="tgBadgeDR" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
       <button id="tgDETH" class="tgroup" onclick="showGroup('deth')" aria-controls="tsubDETH" title="Detection Engineering &amp; Threat Hunting">DE&amp;TH<span id="tgBadgeDETH" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
       <button id="tgEXP" class="tgroup" onclick="showGroup('exp')" aria-controls="tsubEXP">Exposure Management<span id="tgBadgeEXP" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
@@ -969,6 +974,7 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
         <button id="tabGroups" onclick="showTab('groups')">Threat Group Graph</button>
       </div>
     </div>
+    </nav>
     <button class="btn mobtab" onclick="toggleAside('left')">☰</button>
     <button class="btn mobtab" onclick="toggleAside('right')">ℹ</button>
   </header>
@@ -2914,12 +2920,7 @@ function syncTabGroups(t){
     if(row) row.style.display=on?'':'none';
   }
   const st=document.getElementById('subtabs'); if(st) st.classList.toggle('none',!cur);
-  syncTabsX();
 }
-// Line the tab sub-row up under the groups (the parent row's left edge moves with the brand width / wrapping).
-function syncTabsX(){ const h=document.querySelector('header'), tb=h&&h.querySelector('.tabs'), st=document.getElementById('subtabs'); if(!tb||!st) return;
-  st.style.setProperty('--tabs-x', Math.max(0, tb.getBoundingClientRect().left-h.getBoundingClientRect().left-parseFloat(getComputedStyle(h).paddingLeft||0))+'px'); }
-window.addEventListener('resize', syncTabsX);
 // A parent shows the total of its children's badges (critical if any child is), so a count on
 // Investigations or AI Surface is still visible while another group is open.
 function syncGroupBadges(){

@@ -123,9 +123,14 @@ agents, versioned independently.
   - Renamed tabs: Response is now Response Actions, ATT&CK is now ATT&CK Coverage, Sensors is now
     Sensor Health and Threat Groups is now Threat Group Graph. Search (⌘K) "Go to" uses the new names
     and still finds the old ones.
+  - The scouter logo is as tall as the two tab rows (the drawing is cropped to the glyph so the visible
+    logo, not just its box, matches), with a larger name and slogan. The sub-row keeps its height when
+    Sensor Health or Metrics is open, so the header never jumps.
 
 ### Fixed
 
+- **Phone-width layout.** Below 900 px the main pane stayed pinned to a second grid column, squeezing
+  the alerts list into a narrow strip beside the header (since 1.11.2). It now spans the full width.
 - **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps
   all of its evidence after its process exits or its finding leaves the live view.
   - Stored alerts used to keep only a short list of fields. An alert such as "AI agent reached a new

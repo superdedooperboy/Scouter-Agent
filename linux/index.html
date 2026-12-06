@@ -337,6 +337,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   #auth{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
   #vulns{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
   #aisurface{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
+  #pqc{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
   .aisurf-tbl{width:100%;border-collapse:collapse;font-size:12px}
   .aisurf-tbl th{text-align:left;padding:4px 10px 4px 0;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);white-space:nowrap}
   .aisurf-tbl td{padding:5px 10px 5px 0;vertical-align:top;border-bottom:1px solid var(--line)}
@@ -962,6 +963,7 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
       <div class="tsub" id="tsubEXP" data-g="exp" style="display:none">
         <button id="tabVulns" onclick="showTab('vulns')">Vulnerabilities</button>
         <button id="tabAiSurface" onclick="showTab('aisurface')">AI Surface<span id="aiSurfBadge" class="tabbadge" style="display:none"></span></button>
+        <button id="tabPqc" onclick="showTab('pqc')">PQC Coverage<span id="pqcBadge" class="tabbadge" style="display:none"></span></button>
       </div>
       <div class="tsub" id="tsubTI" data-g="ti" style="display:none">
         <button id="tabGroups" onclick="showTab('groups')">Threat Group Graph</button>
@@ -1247,6 +1249,7 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
     <div id="metrics"></div>
     <div id="vulns"><div id="shodanBox"></div><div id="vulnMain"></div></div>
     <div id="aisurface"><div id="aiSurfMain"></div></div>
+    <div id="pqc"><div id="pqcMain"></div></div>
     <div id="auth"></div>
     <div id="response"></div>
     <div id="sensors"></div>
@@ -2898,7 +2901,7 @@ if(document.readyState==='loading') document.addEventListener('DOMContentLoaded'
 // ---- tabs / meta ----
 // Tab groups: each parent expands to its constituent tabs; Sensor Health and Metrics stand alone.
 const TAB_GROUPS={dr:['alerts','incidents','timeline','tree','auth','graph'],deth:['hunt','detections','response','attack'],
-  exp:['vulns','aisurface'],ti:['groups']};
+  exp:['vulns','aisurface','pqc'],ti:['groups']};
 const TG_IDS={dr:'DR',deth:'DETH',exp:'EXP',ti:'TI'};
 const tgLast={};   // last-used child per group, so re-opening a group returns to where you were
 function tabGroupOf(t){ for(const g in TAB_GROUPS) if(TAB_GROUPS[g].includes(t)) return g; return null; }
@@ -2934,8 +2937,8 @@ function syncGroupBadges(){
 function showTab(t){
   currentTab=t;
   syncTabGroups(t);
-  document.getElementById('app').classList.toggle('nodetail', t==='metrics'||t==='auth'||t==='vulns'||t==='aisurface');  // reclaim the unused right rail
-  for(const [tab,btn] of [['graph','tabGraph'],['tree','tabTree'],['hunt','tabHunt'],['timeline','tabTimeline'],['alerts','tabAlerts'],['detections','tabDetections'],['sensors','tabSensors'],['response','tabResponse'],['metrics','tabMetrics'],['vulns','tabVulns'],['aisurface','tabAiSurface'],['auth','tabAuth'],['incidents','tabIncidents'],['attack','tabAttack'],['groups','tabGroups']])
+  document.getElementById('app').classList.toggle('nodetail', t==='metrics'||t==='auth'||t==='vulns'||t==='aisurface'||t==='pqc');  // reclaim the unused right rail
+  for(const [tab,btn] of [['graph','tabGraph'],['tree','tabTree'],['hunt','tabHunt'],['timeline','tabTimeline'],['alerts','tabAlerts'],['detections','tabDetections'],['sensors','tabSensors'],['response','tabResponse'],['metrics','tabMetrics'],['vulns','tabVulns'],['aisurface','tabAiSurface'],['pqc','tabPqc'],['auth','tabAuth'],['incidents','tabIncidents'],['attack','tabAttack'],['groups','tabGroups']])
     document.getElementById(btn).classList.toggle('on',t===tab);
   document.getElementById('auth').style.display=t==='auth'?'block':'none';
   document.getElementById('alerts').style.display=t==='alerts'?'block':'none';
@@ -2948,6 +2951,7 @@ function showTab(t){
   document.getElementById('metrics').style.display=t==='metrics'?'block':'none';
   document.getElementById('vulns').style.display=t==='vulns'?'block':'none';
   document.getElementById('aisurface').style.display=t==='aisurface'?'block':'none';
+  document.getElementById('pqc').style.display=t==='pqc'?'block':'none';
   document.getElementById('incidents').style.display=t==='incidents'?'block':'none';
   document.getElementById('attack').style.display=t==='attack'?'block':'none';
   document.getElementById('groups').style.display=t==='groups'?'block':'none';
@@ -2964,6 +2968,7 @@ function showTab(t){
   if(t==='metrics') renderMetrics();
   if(t==='vulns') renderVulns();
   if(t==='aisurface') renderAiSurface();
+  if(t==='pqc') renderPqc();
   if(t==='auth') renderAuthMap();
   if(t==='incidents') openIncidents();   // one-shot load + render; no auto-refresh (use the Refresh button)
   if(t==='attack') renderAttack();
@@ -3820,7 +3825,7 @@ const OB_TAB_COLORS={ 'Live host':'var(--accent)','Alerts':'var(--sev-high)','AT
 const OB_NAV=[['alerts','Alerts'],['incidents','Investigations','incidents'],['timeline','Event Timeline'],
   ['tree','Process Tree'],['auth','Authentications','logins'],['graph','Node Graph'],['hunt','Hunt'],['detections','Detections'],
   ['response','Response Actions','playbooks'],['attack','ATT&CK Coverage','attack'],['vulns','Vulnerabilities','cve'],
-  ['aisurface','AI Surface'],['groups','Threat Group Graph','threat groups'],['sensors','Sensor Health','sensors'],['metrics','Metrics']];
+  ['aisurface','AI Surface'],['pqc','PQC Coverage','quantum post-quantum crypto readiness'],['groups','Threat Group Graph','threat groups'],['sensors','Sensor Health','sensors'],['metrics','Metrics']];
 let obResults=[], obSel=0, obDbTimer=null, obDbSeq=0, obAttackTried=false;
 
 // ===== Authentications map: where logins to this host come from (remote source IPs; local logins
@@ -4752,6 +4757,200 @@ function aiSurfFindingsHTML(){
   return h;
 }
 
+// ---- PQC Coverage (1.18 quantum readiness), fed by /api/pqc. Posture: only a downgrade raises an alert. ----
+var PQC=null, PQC_FILTER='harvestable', PQC_ALL=false, PQC_INFO=false, PQC_VIEW=[], PQC_REPROBING={}, PQC_POLL=null;
+var PQC_COL={'pq':'var(--good)','pq-default':'var(--good)','pq-capable':'var(--sev-low)','pre-standard':'var(--sev-medium)',
+  'classical':'var(--sev-medium)','classical-preferred':'var(--sev-medium)','no-tls13':'var(--sev-medium)','safe':'var(--good)',
+  'check':'var(--sev-medium)','unknown':'var(--muted)'};
+var PQC_LBL={'pq':'post-quantum','pq-default':'PQ by default','pq-capable':'PQ capable','pre-standard':'pre-standard Kyber',
+  'classical':'classical only','classical-preferred':'classical preferred','no-tls13':'no TLS 1.3','safe':'safe','check':'check','unknown':'unknown'};
+var PQC_OUT={'harvestable':['harvestable','var(--sev-high)'],'protected':['protected','var(--good)'],'unknown':['unknown','var(--muted)'],
+  'pending':['not probed yet','var(--muted)'],'not-assessed':['not assessed','var(--muted)'],'unencrypted':['unencrypted','var(--hot)']};
+var PQC_SEVCOL={'medium':'var(--sev-medium)','low':'var(--sev-low)','info':'var(--muted)'};
+function pqcChip(s){ s=s||'unknown'; return aiChip(PQC_LBL[s]||s, PQC_COL[s]||'var(--muted)'); }
+function pqcOutChip(o){ const x=PQC_OUT[o]||[o||'unknown','var(--muted)']; return aiChip(x[0],x[1]); }
+function pqcTile(n,of,label,tone){
+  const col=tone==='bad'?'var(--sev-high)':tone==='warn'?'var(--sev-medium)':tone==='good'?'var(--good)':'var(--txt)';
+  return '<div style="flex:1;min-width:120px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--panel2)">'+
+    '<b style="display:block;font-size:20px;font-variant-numeric:tabular-nums;color:'+col+'">'+n+(of!=null?'<span style="font-size:13px;color:var(--muted)"> / '+of+'</span>':'')+'</b>'+
+    '<span style="color:var(--muted);font-size:11px">'+label+'</span></div>';
+}
+function updatePqcBadge(){
+  const b=document.getElementById('pqcBadge'); if(!b) return;
+  const m=(raw&&raw.meta&&raw.meta.pqc)||{};
+  const n=((m.by_severity||{}).medium||0)+(m.downgrades_active||0);
+  if(m.enabled&&n){ b.textContent=n; b.style.display=''; b.classList.toggle('crit',(m.downgrades_active||0)>0); }
+  else b.style.display='none';
+  const l=document.getElementById('pqcVulnLink'); if(l) l.outerHTML=pqcVulnLink();   // keep the Vulnerabilities link current
+}
+// The Vulnerabilities tab's link here: crypto readiness stays out of the CVE totals.
+function pqcVulnLink(){
+  const m=(raw&&raw.meta&&raw.meta.pqc)||{}; if(!m.enabled) return '';
+  const bs=m.by_severity||{}, n=(bs.medium||0)+(bs.low||0);
+  const col=m.downgrades_active?'var(--hot)':(bs.medium?'var(--sev-medium)':'var(--muted)');
+  return '<span class="pill" id="pqcVulnLink" style="cursor:pointer;border-color:'+col+'" title="Post-quantum findings live in PQC Coverage and are not counted in the CVE totals" onclick="showTab(\'pqc\')">'+
+    'Crypto readiness: <b style="color:'+col+'">'+n+'</b> finding'+(n===1?'':'s')+(m.downgrades_active?' · '+m.downgrades_active+' downgrade':'')+' →</span>';
+}
+function renderPqc(){
+  const box=document.getElementById('pqcMain'); if(!box) return;
+  if(!PQC) box.innerHTML='<div class="hint">Loading quantum readiness…</div>';
+  fetch('/api/pqc').then(r=>r.json()).then(d=>{ PQC=d; pqcDraw(); if((d.status||{}).busy) pqcPollBusy(); })
+    .catch(e=>{ box.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; });
+}
+function pqcPollBusy(){
+  if(PQC_POLL) return;
+  PQC_POLL=setInterval(function(){
+    if(currentTab!=='pqc'){ clearInterval(PQC_POLL); PQC_POLL=null; return; }
+    fetch('/api/pqc').then(r=>r.json()).then(d=>{ PQC=d; if(!(d.status||{}).busy && !Object.keys(PQC_REPROBING).length){ clearInterval(PQC_POLL); PQC_POLL=null; } pqcDraw(); }).catch(()=>{});
+  }, 3000);
+}
+function pqcPost(body){
+  return fetch('/api/pqc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+}
+function pqcRescan(){
+  pqcPost({action:'rescan'}).then(d=>{
+    if(d&&d.ok){ if(PQC&&PQC.status) PQC.status.busy=true; pqcDraw(); pqcPollBusy(); }
+    else if(d&&!d.managed) alert((d&&d.error)||'Rescan failed');
+  }).catch(()=>{});
+}
+function pqcReprobe(i){
+  const r=PQC_VIEW[i]; if(!r) return;
+  const k=r.ip+'|'+r.port+'|'+r.kind; PQC_REPROBING[k]=Date.now(); pqcDraw();
+  pqcPost({action:'reprobe',ip:r.ip,port:r.port,kind:r.kind,name:r.dest}).then(d=>{
+    if(!(d&&d.ok)){ delete PQC_REPROBING[k]; pqcDraw(); if(d&&!d.managed) alert((d&&d.error)||'Re-probe failed'); return; }
+    setTimeout(function(){ delete PQC_REPROBING[k]; renderPqc(); }, 4500);
+  }).catch(()=>{ delete PQC_REPROBING[k]; pqcDraw(); });
+}
+function pqcSetFilter(f){ PQC_FILTER=f; PQC_ALL=false; pqcDraw(); }
+function pqcShowAll(){ PQC_ALL=true; pqcDraw(); }
+function pqcToggleInfo(){ PQC_INFO=!PQC_INFO; pqcDraw(); }
+function pqcFinding(f){
+  const col=PQC_SEVCOL[f.severity]||'var(--muted)', dl=f.deadline;
+  return '<div style="border:1px solid var(--line);border-left:3px solid '+col+';border-radius:8px;background:var(--panel);padding:9px 12px;margin-bottom:8px">'+
+    '<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">'+aiChip(f.severity,col)+
+    '<b style="flex:1;min-width:240px">'+esc(f.title)+'</b>'+
+    (dl?'<span class="hint" style="white-space:nowrap" title="'+esc(dl.label||'')+'">by <b style="font-variant-numeric:tabular-nums">'+esc(dl.date||'')+'</b> · '+esc(dl.label||'')+'</span>':'')+'</div>'+
+    (f.detail?'<div class="hint" style="margin-top:4px">'+esc(f.detail)+'</div>':'')+
+    (f.remediation?'<div style="margin-top:5px;font-size:12px"><b>Fix:</b> '+esc(f.remediation).replace(/`([^`]+)`/g,'<code>$1</code>')+'</div>':'')+'</div>';
+}
+function pqcDraw(){
+  const box=document.getElementById('pqcMain'); if(!box) return;
+  const d=PQC||{}, st=d.status||{};
+  if(d.enabled===false||st.enabled===false){ box.innerHTML='<div class="empty-big">Quantum readiness is disabled on this host (<code>--no-pqc</code>).</div>'; return; }
+  const inv=d.inventory||{}, ssh=inv.ssh||{}, cli=ssh.client||{}, srv=ssh.server||{};
+  const exp=d.exposure||{}, cnt=exp.counts||{}, rows=exp.rows||[], findings=d.findings||[];
+  const ok=s=>s==='pq'||s==='pq-default';
+  const lst=inv.listeners||[], libs=inv.libraries||[], rts=inv.runtimes||[], certs=inv.certificates||[];
+  const deadlines=((d.catalog||{}).deadlines||[]).slice().sort((a,b)=>a.date<b.date?-1:1);
+  const today=new Date().toISOString().slice(0,10), next=deadlines.find(x=>x.date>=today);
+  const downs=(d.downgrades||[]).filter(x=>x.active);
+  let h='';
+  // header
+  h+='<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px">';
+  h+='<div><div style="font-size:15px;font-weight:700">PQC Coverage</div>'+
+     '<div class="hint" style="margin-top:2px;max-width:720px">Which connections from this host can agree a post-quantum (ML-KEM) key exchange today. Traffic recorded now under classical key exchange can be decrypted later by a quantum computer (“harvest now, decrypt later”). These are posture findings; only a downgrade raises an alert.</div></div>';
+  h+='<div style="display:flex;gap:10px;align-items:center"><span class="hint" style="text-align:right;white-space:nowrap">Inventory '+esc(vAgo(st.inventory_at))+
+     ' · traffic map '+esc(vAgo(st.exposure_at))+'<br>Catalog '+esc(st.catalog_version||'—')+(st.probe_enabled===false?' · outbound probes off':'')+'</span>'+
+     '<button class="btn" onclick="pqcRescan()"'+(st.busy?' disabled':'')+'>'+(st.busy?'Scanning…':'Rescan')+'</button></div></div>';
+  if(!st.inventory_at && !st.exposure_at){ h+='<div class="empty-big">The first scan runs shortly after launch: it inventories this host’s crypto libraries, SSH and listeners, then maps the last 7 days of outbound traffic.</div>'; box.innerHTML=h; return; }
+  // active downgrades
+  downs.forEach(x=>{
+    h+='<div style="border:1px solid var(--hot);border-left:3px solid var(--hot);border-radius:8px;background:var(--tint-hot-bg);padding:9px 12px;margin-bottom:10px">'+
+       '<b style="color:var(--tint-hot-txt)">Downgrade: '+esc(x.what)+'</b>'+
+       '<div class="hint" style="margin-top:3px">'+(x.removed&&x.removed.length?'Removed: <code>'+esc(x.removed.join(', '))+'</code> · ':'')+'detected '+esc(vAgo(x.detected_at))+
+       (x.source?' · '+esc(x.source):'')+'. Raised as an alert; it clears when the change is undone.</div></div>';
+  });
+  // summary strip
+  const assessed=exp.destinations||0, harv=cnt.harvestable||0, unk=(cnt.unknown||0)+(cnt.pending||0);
+  h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">'+
+     pqcTile(cnt.protected||0, assessed, 'Destinations PQ-protected', (cnt.protected||0)&&(cnt.protected===assessed)?'good':null)+
+     pqcTile(harv, null, 'Harvestable today', harv?'bad':'good')+
+     pqcTile(unk, null, 'Unknown or not probed yet', null)+
+     pqcTile(lst.filter(l=>ok(l.verdict)).length, lst.length, 'Own listeners PQ', lst.some(l=>l.exposed&&!ok(l.verdict))?'warn':null)+
+     '<div style="flex:1;min-width:150px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--panel2)">'+
+       '<span style="color:var(--muted);font-size:11px">SSH client</span><div style="margin-top:4px">'+pqcChip(cli.verdict)+'</div></div>'+
+     '<div style="flex:1.4;min-width:180px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--panel2)">'+
+       '<span style="color:var(--muted);font-size:11px">Next deadline</span><div style="font-weight:700;font-variant-numeric:tabular-nums">'+esc(next?next.date:'—')+'</div>'+
+       '<div class="hint" style="font-size:11px">'+esc(next?next.label:'')+'</div></div></div>';
+  // what to do
+  const act=findings.filter(f=>f.severity!=='info'), info=findings.filter(f=>f.severity==='info');
+  h+='<div style="margin-top:14px"><div style="font-weight:700">What to do <span class="hint" style="font-weight:400">· '+act.length+'</span></div>'+
+     '<div class="hint" style="margin:2px 0 8px;max-width:720px">Highest-impact first. Each fix names the deadline it helps meet; the dates come from the capability catalog.</div>';
+  if(!act.length) h+='<div class="hint" style="padding:4px 0">Nothing to fix right now.</div>';
+  act.forEach(f=>{ h+=pqcFinding(f); });
+  if(info.length){
+    h+='<div class="hint" style="cursor:pointer;margin-top:2px" onclick="pqcToggleInfo()">'+(PQC_INFO?'▾':'▸')+' Informational ('+info.length+')</div>';
+    if(PQC_INFO) info.forEach(f=>{ h+=pqcFinding(f); });
+  }
+  h+='</div>';
+  // traffic map
+  const outs=['harvestable','protected','unknown','pending','not-assessed'];
+  const sel=PQC_FILTER==='all'?rows:rows.filter(r=>r.outcome===PQC_FILTER);
+  PQC_VIEW=PQC_ALL?sel:sel.slice(0,60);
+  h+='<div style="margin-top:16px"><div style="font-weight:700">Quantum-exposed traffic <span class="hint" style="font-weight:400">· '+esc(exp.headline||'')+'</span></div>'+
+     '<div class="hint" style="margin:2px 0 6px;max-width:720px">Every outbound destination from the last 7 days, ranked: SSH and VPN first, then internal hosts, then volume. A destination is protected only when both the server and the program connecting to it agree ML-KEM. New destinations are probed a few at a time, so a large backlog fills in over a few hours.</div>';
+  h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">'+['all'].concat(outs).map(o=>{
+       const n=o==='all'?rows.length:(cnt[o]||0), on=PQC_FILTER===o;
+       return '<button class="btn'+(on?' pri':'')+'" style="padding:3px 9px;font-size:11.5px" onclick="pqcSetFilter(\''+o+'\')">'+esc(o==='all'?'All':(PQC_OUT[o]||[o])[0])+' · '+n+'</button>';
+     }).join('')+'</div>';
+  if(!sel.length) h+='<div class="hint" style="padding:4px 0">None.</div>';
+  else {
+    h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Process</th><th>Destination</th><th>Port</th><th>Outcome</th><th>Confidence</th><th>Why</th><th>Connections</th><th></th></tr></thead><tbody>';
+    PQC_VIEW.forEach((r,i)=>{
+      const busy=PQC_REPROBING[r.ip+'|'+r.port+'|'+r.kind], can=['tls','quic','ssh'].includes(r.kind);
+      h+='<tr><td title="'+esc(r.exe||'')+'">'+esc(r.process||'')+'</td>'+
+         '<td><code>'+esc(r.dest||r.ip)+'</code>'+(r.dest!==r.ip?'<div class="hint" style="font-size:10.5px">'+esc(r.ip)+(r.name_source?' · name from '+esc(r.name_source):'')+'</div>':'')+(r.internal?' '+aiChip('internal','var(--sev-low)'):'')+'</td>'+
+         '<td style="font-variant-numeric:tabular-nums">'+esc(r.port)+' <span class="hint">'+esc(r.kind==='quic'?'QUIC':(r.kind||'').toUpperCase())+'</span></td>'+
+         '<td>'+pqcOutChip(r.outcome)+'</td><td class="hint">'+esc(r.confidence||'')+'</td>'+
+         '<td class="hint" style="max-width:380px">'+esc(r.note||'')+(r.client&&r.client.name?'<div style="font-size:10.5px">client: '+esc(r.client.name)+(r.client.via?' ('+esc(r.client.via)+')':'')+'</div>':'')+'</td>'+
+         '<td style="font-variant-numeric:tabular-nums;text-align:right">'+esc(r.volume||0)+'</td>'+
+         '<td>'+(can?'<button class="btn" style="padding:2px 8px;font-size:11px;white-space:nowrap"'+(busy||st.probe_enabled===false?' disabled':'')+' onclick="pqcReprobe('+i+')">'+(busy?'Probing…':'Re-probe')+'</button>':'')+'</td></tr>';
+    });
+    h+='</tbody></table></div>';
+    if(!PQC_ALL && sel.length>PQC_VIEW.length) h+='<div class="hint" style="margin-top:6px;cursor:pointer;color:var(--accent)" onclick="pqcShowAll()">Show all '+sel.length+'</div>';
+    if(exp.truncated) h+='<div class="hint" style="margin-top:4px">'+exp.truncated+' lower-ranked destinations are not listed.</div>';
+  }
+  h+='</div>';
+  const plain=exp.unencrypted||[];
+  if(plain.length) h+=aiSurfSection('Unencrypted','Plaintext protocols: post-quantum key exchange is beside the point until these use TLS or SSH at all.',
+     plain, r=>'<td>'+esc(r.process||'')+'</td><td><code>'+esc(r.dest||r.ip)+':'+esc(r.port)+'</code></td><td class="hint">'+esc(r.note||'')+'</td><td style="font-variant-numeric:tabular-nums">'+esc(r.volume||0)+'</td>',
+     ['Process','Destination','Why','Connections']);
+  // inventory
+  h+='<div style="font-size:14px;font-weight:700;margin-top:22px">Host crypto inventory</div>';
+  h+='<div style="margin-top:8px"><div style="font-weight:700">SSH</div><div class="hint" style="margin:2px 0 6px;max-width:720px">'+
+     esc('OpenSSH '+(((ssh.version||{}).openssh)||'?')+' with '+(((ssh.version||{}).lib_stack)||'?')+' '+(((ssh.version||{}).lib_version)||''))+'. The client’s first algorithm that the server also supports is the one used, so the client is judged by its preference order.</div>';
+  h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Side</th><th>Status</th><th>Preferred</th><th>Set by</th><th>Why</th></tr></thead><tbody>';
+  h+='<tr><td>Client (outbound)</td><td>'+pqcChip(cli.verdict)+'</td><td><code>'+esc((cli.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(cli.source||'built-in default')+'</code></td><td class="hint">'+esc(cli.note||'')+'</td></tr>';
+  h+='<tr><td>Server (sshd)</td><td>'+(srv.verdict?pqcChip(srv.verdict):'<span class="hint">not configured</span>')+'</td><td><code>'+esc(srv.group||'—')+'</code></td><td class="hint"><code>'+esc(srv.source||'')+'</code></td><td class="hint">'+esc(srv.note||'')+'</td></tr>';
+  (ssh.client_users||[]).forEach(u=>{ h+='<tr><td>Client ('+esc(u.home)+')</td><td>'+pqcChip(u.verdict)+'</td><td><code>'+esc((u.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(u.source||'')+'</code></td><td class="hint">'+esc(u.note||'')+'</td></tr>'; });
+  h+='</tbody></table></div>';
+  const k=ssh.keys||{}; const kt=o=>Object.keys(o||{}).map(t=>esc(t)+' ×'+o[t]).join(', ')||'—';
+  h+='<div class="hint" style="margin-top:6px">Key types (counts only): host keys '+kt(k.host_keys)+' · authorized_keys '+kt(k.authorized_keys)+' · known_hosts '+kt(k.known_hosts)+' · user keys '+kt(k.user_keys)+'</div></div>';
+  h+=aiSurfSection('This host’s listeners','TCP services on this host, probed over loopback: SSH servers for their key exchange, everything that answers TLS for its groups and the certificate it serves. '+(inv.other_listeners||0)+' other listeners speak neither.',
+     lst, l=>'<td style="font-variant-numeric:tabular-nums">'+esc(l.port)+'</td><td>'+esc((l.processes||[]).join(', '))+'</td><td>'+esc((l.service||'').toUpperCase())+'</td><td>'+pqcChip(l.verdict)+'</td><td>'+(l.exposed?aiChip('reachable off-host','var(--sev-medium)'):aiChip('loopback','var(--good)'))+'</td><td class="hint">'+esc(l.cert?(l.cert.key_alg+(l.cert.key_bits?' '+l.cert.key_bits:'')+', expires '+l.cert.not_after):'—')+'</td>',
+     ['Port','Process','Service','Status','Reach','Certificate']);
+  h+=aiSurfSection('Crypto libraries','TLS libraries on this host, classified by version against the capability catalog (inferred from the version, so the confidence is “expected”).',
+     libs, l=>'<td>'+esc(l.name)+'</td><td>'+pqcChip(l.status)+'</td><td class="hint">'+esc(l.note||'')+'</td><td class="hint" style="word-break:break-all"><code>'+esc(l.path||'—')+'</code></td>',
+     ['Library','Status','Why','Path']);
+  h+=aiSurfSection('Runtimes','Python, Node.js, Java and curl builds, judged by the TLS library each one uses, plus running Go programs by the Go version that built them.',
+     rts, r=>'<td>'+esc(r.name)+'</td><td class="hint">'+esc(r.lib||'')+'</td><td>'+pqcChip(r.status)+'</td><td class="hint" style="word-break:break-all"><code>'+esc(r.path||'')+'</code>'+((r.also||[]).length?' <span class="hint">+'+r.also.length+' more</span>':'')+'</td>',
+     ['Runtime','TLS library','Status','Path']);
+  h+=aiSurfSection('Certificates','Certificates with a private key on this host, and those its listeners serve. RSA and ECC are quantum-vulnerable; NIST deprecates them after 2030.',
+     certs, c=>'<td>'+esc(c.label||c.subject||'—')+'</td><td>'+esc((c.key_alg||'?')+(c.key_bits?' '+c.key_bits:'')+(c.curve?' ('+c.curve+')':''))+'</td><td>'+(c.quantum==='pq'?aiChip('post-quantum','var(--good)'):aiChip('quantum-vulnerable','var(--sev-medium)'))+'</td><td style="font-variant-numeric:tabular-nums">'+esc(c.not_after||'')+(c.past_deprecation?' '+aiChip('past 2030','var(--sev-medium)'):'')+'</td><td class="hint">'+esc(c.source||'')+'</td>',
+     ['Certificate','Key','Quantum','Expires','Source']);
+  h+=aiSurfSection('VPN','Configured VPN services and tunnels.',
+     inv.vpn||[], v=>'<td>'+esc(v.name)+'</td><td class="hint">'+esc(v.kind||'')+'</td><td>'+pqcChip(v.status)+'</td><td class="hint">'+esc(v.note||'')+'</td>',
+     ['VPN','Type','Status','Why']);
+  h+=aiSurfSection('Already safe','Symmetric encryption at AES-128 and stronger stays safe: Grover’s algorithm at most halves effective key strength.',
+     inv.safe||[], s=>'<td>'+esc(s.name)+'</td><td>'+pqcChip(s.status)+'</td><td class="hint">'+esc(s.detail||'')+'</td>',
+     ['Item','Status','Detail']);
+  h+=aiSurfSection('Deadlines','Migration dates from the capability catalog, each with its source.',
+     deadlines, x=>'<td style="font-variant-numeric:tabular-nums">'+esc(x.date)+'</td><td>'+esc(x.label)+'</td><td class="hint">'+esc(x.scope||'')+'</td>',
+     ['Date','Milestone','Applies to']);
+  if((inv.errors||[]).length) h+='<div class="hint" style="margin-top:10px">Sections that could not be read: '+esc(inv.errors.map(e=>e.section+' ('+e.error+')').join('; '))+'</div>';
+  if(st.watch_error) h+='<div class="hint" style="margin-top:6px">Downgrade watch error: '+esc(st.watch_error)+'</div>';
+  box.innerHTML=h;
+}
 function renderVulns(){
   renderShodanExposure();
   loadKev(function(){ if(VHOST) vulnDrawHost(); });
@@ -4778,7 +4977,7 @@ function vulnDrawHost(){
   const active=findings.filter(vIsActive), resolved=findings.filter(function(f){return !vIsActive(f);});
   let h='';
   h+='<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:2px 0 12px">';
-  h+='<div style="font-size:15px;font-weight:600">Vulnerability posture</div><span style="flex:1"></span>';
+  h+='<div style="font-size:15px;font-weight:600">Vulnerability posture</div>'+pqcVulnLink()+'<span style="flex:1"></span>';
   if(resolved.length) h+='<label class="hint" style="margin:0;cursor:pointer"><input type="checkbox" '+(VSHOWRES?'checked':'')+' onchange="vulnToggleResolved()"> show resolved ('+resolved.length+')</label>';
   h+='<span class="hint" style="margin:0">last scan '+vAgo(d&&d.scanned)+(d&&d.scanning?' · scanning…':'')+'</span>';
   h+='<button class="btn" onclick="vulnRescan()">Rescan</button></div>';
@@ -6139,6 +6338,7 @@ function updateMeta(){
   else { p.className='pill warn'; p.innerHTML='<span class="dot" style="background:var(--tint-warn-txt)"></span>User-Level View'; p.title='Sees only your own processes/sockets. Relaunch with: sudo python3 agent.py — for full system visibility.'; }
   updateSevCounts();   // left-pane counts = all open/investigating alerts (live + historical)
   updateSensorBadge();
+  updatePqcBadge();
   if(currentTab==='sensors') renderSensors();   // keep the health panel live
   const inc=m.incidents||{};
   // "open" = all persisted open cases (matches the Incidents tab); fall back to the live-snapshot

@@ -365,6 +365,7 @@ class Collector(unittest.TestCase):
             return {"proto": "ssh", "host": host, "port": port, "sni": None, "verdict": "classical",
                     "group": None, "probed_at": int(time.time())}
         kw.setdefault("history", _db())
+        kw.setdefault("watch_fn", lambda col: None)
         kw.setdefault("inventory_fn", lambda col: None)      # Phase 2's inventory has its own tests
         col = agent.PQCCollector(probe_tls=fake_tls, probe_ssh=fake_ssh, **kw)
         return col, calls

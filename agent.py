@@ -17260,7 +17260,7 @@ def pqc_exposure_summary(rows, unencrypted):
     top = [r for r in rows if r["outcome"] == "harvestable"][:3]
     headline = "%d of %d destinations are post-quantum protected" % (counts.get("protected", 0), len(assessed))
     if counts.get("harvestable"):
-        headline += "; %d are harvestable today" % counts["harvestable"]
+        headline += "; %d %s harvestable today" % (counts["harvestable"], "is" if counts["harvestable"] == 1 else "are")
     return {"generated": int(time.time()), "headline": headline, "counts": counts,
             "destinations": len(assessed), "top": ["%s → %s:%d (%s)" % (r["process"], r["dest"], r["port"], r["note"])
                                                    for r in top],
@@ -17268,14 +17268,428 @@ def pqc_exposure_summary(rows, unencrypted):
             "unencrypted": unencrypted[:100]}
 
 
+# ---------------------------------------------------------------------------
+# Phase 4: findings and downgrade detection. Findings are posture (category "pqc"): they show in the
+# PQC Coverage tab and the Vulnerabilities "Crypto readiness" count, and never raise alerts. The one
+# alert is a downgrade: a post-quantum algorithm removed from an SSH or OpenSSL config, an SSH client
+# that stops preferring post-quantum key exchange, or Apple's PQ TLS fallback switch turned on. The
+# first check only records the baseline (learn-first).
+# ---------------------------------------------------------------------------
+PQC_SEVERITIES = ("medium", "low", "info")
+PQC_SEV_RANK = {"medium": 0, "low": 1, "info": 2}
+PQC_FINDING_CAP = 15                 # per finding family, so one noisy area can't bury the rest
+PQC_SSH_VERDICT_RANK = {"pq": 2, "pq-default": 2, "classical-preferred": 1, "pre-standard": 1, "classical": 0}
+PQC_SSH_KEX_FIX = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256"
+PQC_DOWNGRADE_RULE = "b-pqc-downgrade"
+PQC_DOWNGRADE_MITRE = "T1600"        # Weaken Encryption (ATT&CK scopes it to network devices; closest match)
+PQC_DOWNGRADE_SCORE = 30
+PQC_DOWNGRADE_KEEP = 50
+PQC_DOWNGRADE_EXPLAIN = ("A configuration change removed post-quantum key exchange that this host had before. "
+                         "Traffic negotiated after the change uses classical key exchange only, which an "
+                         "adversary can record now and decrypt once a large quantum computer exists. Admins "
+                         "sometimes do this on purpose to work around a broken middlebox; confirm who changed it.")
+
+
+def _pqc_deadline(catalog, did):
+    for d in (catalog or PQC_CATALOG).get("deadlines", []):
+        if d.get("id") == did:
+            return {"id": did, "date": d.get("date"), "label": d.get("label")}
+    return None
+
+
+def _pqc_finding(key, severity, area, title, detail, remediation, deadline=None, catalog=None, **evidence):
+    return {"id": "pqc:" + key, "key": key, "severity": severity, "area": area, "title": title,
+            "detail": detail, "remediation": remediation,
+            "deadline": _pqc_deadline(catalog, deadline) if deadline else None, "evidence": evidence}
+
+
+def _pqc_app_root(path):
+    """'/Applications/X.app/Contents/...' -> '/Applications/X.app/' (None outside an app bundle)."""
+    i = (path or "").find(".app/")
+    return path[:i + 5] if i > 0 else None
+
+
+def _pqc_row_used(row, ext_rows):
+    """Is this library/runtime the crypto stack of a client seen talking to an external server?"""
+    paths = [p for p in [row.get("path")] + list(row.get("also") or []) if p]
+    roots = {r for r in (_pqc_app_root(p) for p in paths) if r}
+    for e in ext_rows:
+        c = e.get("client") or {}
+        exe = e.get("exe") or ""
+        if exe in paths or any(exe.startswith(r) for r in roots):
+            return True
+        if c.get("stack") == row.get("stack") and c.get("version") and c.get("version") == row.get("version"):
+            return True
+    return False
+
+
+def pqc_findings(inv, exposure, catalog=None, watch=None):
+    """Prioritized posture findings from the inventory (Phase 2), the exposure map (Phase 3) and the
+    downgrade watch state. Each carries remediation text and, where one applies, a dated deadline."""
+    inv = inv or {}
+    rows = list((exposure or {}).get("rows") or [])
+    out = []
+    cat = catalog
+
+    # 1) the host's own listeners
+    for r in (inv.get("listeners") or [])[:PQC_MAX_LISTENERS]:
+        svc, port, v = r.get("service"), r.get("port"), r.get("verdict")
+        procs = ", ".join(r.get("processes") or []) or "unknown process"
+        if r.get("exposed") and v in ("classical", "no-tls13"):
+            if svc == "ssh":
+                fix = ("Upgrade OpenSSH to 10.0 or later, where mlkem768x25519-sha256 is the default, or put "
+                       "mlkem768x25519-sha256 first in KexAlgorithms in sshd_config (OpenSSH 9.9+).")
+            else:
+                fix = ("Move the service to a TLS library with ML-KEM (OpenSSL 3.5+, BoringSSL, Go 1.24+, "
+                       "rustls 0.23.27+) and enable the X25519MLKEM768 group.")
+            out.append(_pqc_finding(
+                "listener:%s:%s" % (svc, port), "medium", "listener",
+                "%s on port %s is reachable off-host with classical-only key exchange" % (svc.upper(), port),
+                "%s (%s). %s" % (procs, ", ".join(r.get("addresses") or []), r.get("note") or ""),
+                fix, "omb-key-establishment", cat, port=port, service=svc, processes=r.get("processes") or []))
+        elif v == "pre-standard":
+            out.append(_pqc_finding(
+                "listener-kyber:%s" % port, "low", "listener",
+                "%s on port %s only offers the pre-standard Kyber draft" % ((svc or "TLS").upper(), port),
+                "%s. X25519Kyber768Draft00 predates FIPS 203 and current clients no longer offer it." % procs,
+                "Upgrade the server's TLS library so it offers X25519MLKEM768.", "omb-key-establishment", cat,
+                port=port, processes=r.get("processes") or []))
+        if svc == "tls" and v == "no-tls13":
+            out.append(_pqc_finding(
+                "tls12:listener:%s" % port, "low", "tls",
+                "TLS service on port %s only speaks TLS 1.2" % port,
+                "%s. Post-quantum key exchange in TLS needs TLS 1.3." % procs,
+                "Enable TLS 1.3 on this service (and keep TLS 1.2 only for clients that need it).",
+                "omb-tls13", cat, port=port, processes=r.get("processes") or []))
+
+    # 2) the SSH client's preference order (system default, then per-user overrides)
+    ssh = inv.get("ssh") or {}
+    cli = ssh.get("client") or {}
+    users = ssh.get("client_users") or []
+    ssh_rows = [e for e in rows if e.get("kind") == "ssh"]
+    pref_hit = [e for e in ssh_rows if e.get("outcome") == "harvestable" and "client prefers" in (e.get("note") or "")]
+    if cli.get("verdict") in ("classical-preferred", "classical"):
+        fixed_users = [u for u in users if u.get("verdict") in ("pq", "pq-default")]
+        sev = "medium" if pref_hit else "low"
+        if users and len(fixed_users) == len(users) and not pref_hit:
+            sev = "info"
+        if cli["verdict"] == "classical-preferred":
+            title = "The SSH client prefers classical key exchange"
+            fix = ("Put `KexAlgorithms %s` near the top of ~/.ssh/config, before any Host or Match block. ssh "
+                   "uses the first value it reads, and your config is read before the system one." % PQC_SSH_KEX_FIX)
+        else:
+            title = "The SSH client has no post-quantum key exchange"
+            fix = "Upgrade OpenSSH to 9.9 or later (10.0+ uses mlkem768x25519-sha256 by default)."
+        extra = ""
+        if fixed_users:
+            extra = " Overridden in %s." % ", ".join(u.get("home", "?") for u in fixed_users[:4])
+        if pref_hit:
+            extra += " %d SSH destination%s affected." % (len(pref_hit), "" if len(pref_hit) == 1 else "s")
+        out.append(_pqc_finding(
+            "ssh-client", sev, "ssh", title,
+            "%s (set by %s).%s" % (cli.get("note") or "", cli.get("source") or "the built-in default", extra),
+            fix, "omb-key-establishment", cat, source=cli.get("source"), preferred=(cli.get("kex") or [None])[0]))
+    for u in users[:PQC_FINDING_CAP]:
+        if u.get("verdict") in ("classical-preferred", "classical") and cli.get("verdict") not in (
+                "classical-preferred", "classical"):
+            out.append(_pqc_finding(
+                "ssh-client:%s" % u.get("home"), "low", "ssh",
+                "SSH config in %s prefers classical key exchange" % u.get("home"),
+                "%s (set by %s)." % (u.get("note") or "", u.get("source") or "?"),
+                "Put mlkem768x25519-sha256 first in that KexAlgorithms line.", "omb-key-establishment", cat,
+                source=u.get("source")))
+
+    # 3) outbound SSH sessions that negotiate classical key exchange
+    for e in [e for e in ssh_rows if e.get("outcome") == "harvestable"][:PQC_FINDING_CAP]:
+        client_side = "client prefers" in (e.get("note") or "")
+        out.append(_pqc_finding(
+            "ssh-out:%s:%s" % (e.get("dest"), e.get("port")), "medium", "ssh",
+            "SSH to %s:%s negotiates classical key exchange" % (e.get("dest"), e.get("port")),
+            "%s → %s:%s, %s." % (e.get("process"), e.get("dest"), e.get("port"), e.get("note")),
+            "Fix the SSH client's preference order (see the SSH client finding)." if client_side else
+            "Ask the server's owner to upgrade OpenSSH to 10.0+ (or 9.9+ with mlkem768x25519-sha256 enabled).",
+            "omb-key-establishment", cat, dest=e.get("dest"), port=e.get("port"), process=e.get("process")))
+
+    # 4) VPN tunnels
+    for v in (inv.get("vpn") or [])[:PQC_FINDING_CAP]:
+        kind, st, name = v.get("kind"), v.get("status"), v.get("name") or "?"
+        if kind == "wireguard" and st == "classical":
+            out.append(_pqc_finding(
+                "vpn:wg:%s" % name, "medium", "vpn",
+                "WireGuard tunnel %s has %s" % (name, "peers without a PresharedKey" if v.get("peers_with_psk")
+                                                else "no PresharedKey"),
+                "%s. Without one, recorded tunnel traffic falls to anyone who can break Curve25519." % v.get("note", ""),
+                "Add a PresharedKey to every peer (generate it with `wg genpsk` and share it out of band). It mixes "
+                "a symmetric secret into the handshake, which a quantum computer can't recover.",
+                "omb-key-establishment", cat, path=v.get("path")))
+        elif st == "classical":
+            out.append(_pqc_finding(
+                "vpn:%s:%s" % (kind, name), "medium", "vpn",
+                "%s tunnel %s uses classical key exchange" % ((kind or "VPN").upper() if kind == "ipsec"
+                                                             else (kind or "VPN").capitalize(), name),
+                v.get("note") or "", "Add an ML-KEM additional key exchange (RFC 9370; strongSwan 6.0+ "
+                "`ke1_mlkem768`) or move the tunnel to a post-quantum-capable VPN." if kind == "ipsec" else
+                "Move the tunnel to a VPN with post-quantum key exchange, or upgrade its crypto library.",
+                "omb-key-establishment", cat, path=v.get("path")))
+        elif st == "pre-standard":
+            out.append(_pqc_finding(
+                "vpn-kyber:%s" % name, "low", "vpn", "VPN %s proposes the pre-standard Kyber draft" % name,
+                v.get("note") or "", "Replace the Kyber proposal with ML-KEM (FIPS 203).",
+                "omb-key-establishment", cat, path=v.get("path")))
+
+    # 5) client crypto stacks: classical and used for external traffic (low) vs. installed but unused (info)
+    ext = [e for e in rows if not e.get("internal")]
+    clients = {}
+    for e in ext:
+        c = e.get("client") or {}
+        if c.get("status") in ("classical", "pre-standard") and e.get("outcome") == "harvestable":
+            k = c.get("name") or e.get("process")
+            clients.setdefault(k, {"client": c, "dests": []})["dests"].append(e)
+    for k, g in sorted(clients.items(), key=lambda kv: -len(kv[1]["dests"]))[:PQC_FINDING_CAP]:
+        c = g["client"]
+        kyber = c.get("status") == "pre-standard"
+        out.append(_pqc_finding(
+            "client:%s" % k, "low", "library",
+            "%s %s and talks to %d external server%s" % (
+                k, "only offers the pre-standard Kyber draft" if kyber else "can't negotiate post-quantum key exchange",
+                len(g["dests"]), "" if len(g["dests"]) == 1 else "s"),
+            "Uses %s%s. Destinations include %s." % (c.get("via") or c.get("stack") or "?",
+                                                    (" " + c["version"]) if c.get("version") else "",
+                                                    ", ".join(sorted({d.get("dest") for d in g["dests"]})[:4])),
+            "Update the program (or the TLS library it bundles) to a version with ML-KEM: OpenSSL 3.5+, "
+            "BoringSSL/Chromium 131+, Go 1.24+, GnuTLS 3.8.8+.", "omb-key-establishment", cat,
+            client=k, destinations=len(g["dests"])))
+    unused = []
+    for r in (inv.get("libraries") or []) + (inv.get("runtimes") or []):
+        if r.get("status") == "pre-standard":
+            out.append(_pqc_finding(
+                "kyber:%s" % (r.get("path") or r.get("name")), "low", "library",
+                "%s offers the pre-standard Kyber draft" % r.get("name"),
+                r.get("note") or "X25519Kyber768Draft00 predates FIPS 203.",
+                "Upgrade to a release with X25519MLKEM768.", "omb-key-establishment", cat, path=r.get("path")))
+        elif r.get("status") == "classical" and not _pqc_row_used(r, ext):
+            unused.append(r.get("name"))
+    if unused:
+        out.append(_pqc_finding(
+            "unused-classical", "info", "library",
+            "%d classical-only crypto librar%s installed but not seen talking to external servers"
+            % (len(unused), "y is" if len(unused) == 1 else "ies are"),
+            "; ".join(unused[:12]) + (" (+%d more)" % (len(unused) - 12) if len(unused) > 12 else ""),
+            "No action needed while they stay unused. Update or remove them as part of normal patching.",
+            None, cat, items=unused[:50]))
+
+    # 6) servers this host talks to that only offer the Kyber draft, and internal TLS 1.2-only servers
+    seen = set()
+    for e in rows:
+        sv = (e.get("server") or {}).get("verdict")
+        key = (e.get("dest"), e.get("port"))
+        if key in seen:
+            continue
+        if sv == "pre-standard":
+            seen.add(key)
+            out.append(_pqc_finding(
+                "server-kyber:%s:%s" % key, "low", "tls",
+                "%s:%s only offers the pre-standard Kyber draft" % key,
+                "Seen from %s." % e.get("process"), "Ask the server's owner to move to X25519MLKEM768.",
+                "omb-key-establishment", cat, dest=key[0], port=key[1]))
+        elif sv == "no-tls13" and e.get("internal"):
+            seen.add(key)
+            out.append(_pqc_finding(
+                "tls12:internal:%s:%s" % key, "low", "tls",
+                "Internal server %s:%s only speaks TLS 1.2" % key,
+                "Seen from %s. Post-quantum key exchange in TLS needs TLS 1.3." % e.get("process"),
+                "Enable TLS 1.3 on the server.", "omb-tls13", cat, dest=key[0], port=key[1]))
+
+    # 7) certificates valid past the NIST deprecation date
+    certs = [c for c in inv.get("certificates") or [] if c.get("past_deprecation")]
+    for c in certs[:PQC_FINDING_CAP]:
+        label = c.get("label") or c.get("subject") or "certificate"
+        out.append(_pqc_finding(
+            "cert:%s:%s" % (label, c.get("not_after")), "low", "certificate",
+            "Certificate %s (%s) is valid past 2030" % (label, (c.get("key_alg") or "?") +
+                                                        (" %s" % c["key_bits"] if c.get("key_bits") else "")),
+            "Expires %s; %s." % (c.get("not_after"), c.get("source") or "on this host"),
+            "Reissue it with a shorter lifetime now, and plan an ML-DSA (or hybrid) replacement once your CA "
+            "offers one.", "nist-deprecated", cat, not_after=c.get("not_after"), source=c.get("source")))
+
+    # 8) Apple's post-quantum TLS fallback switch
+    fb = (watch or {}).get("tls_fallback") or {}
+    if fb.get("on"):
+        out.append(_pqc_finding(
+            "apple-pq-fallback", "medium", "tls",
+            "Apple's post-quantum TLS fallback switch is on",
+            "AllowPQTLSFallback is set in %s. It lets the system network stack fall back from quantum-secure "
+            "TLS. Apple describes it as a temporary compatibility switch." % ", ".join(fb.get("where") or ["?"]),
+            "Run `defaults delete com.apple.network.tls AllowPQTLSFallback` (with sudo for /Library/Preferences) "
+            "once the server or middlebox that needed it is fixed.", "omb-key-establishment", cat,
+            where=fb.get("where") or []))
+
+    out.sort(key=lambda f: (PQC_SEV_RANK.get(f["severity"], 9), f["area"], f["title"]))
+    return out
+
+
+def pqc_findings_tally(findings):
+    t = {s: 0 for s in PQC_SEVERITIES}
+    for f in findings or []:
+        t[f["severity"]] = t.get(f["severity"], 0) + 1
+    return t
+
+
+# --- downgrade watch ---
+def pqc_openssl_groups(text):
+    """Group names from the Groups (or Curves) setting in an openssl.cnf, or None when nothing sets them.
+    Handles OpenSSL 3.5's `?`/`*` prefixes and `/` tuple separators; `-name` removals are dropped."""
+    found = None
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip().lower() not in ("groups", "curves"):
+            continue
+        found = []
+        for tok in re.split(r"[:/,\s]+", v.strip()):
+            tok = tok.strip()
+            if not tok or tok.startswith("-"):
+                continue
+            found.append(tok.lstrip("?*"))
+    return found
+
+
+def _pqc_pq_group(name):
+    n = (name or "").lower()
+    return "mlkem" in n or "kyber" in n or n == "default"
+
+
+def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None):
+    """What the downgrade watch compares: post-quantum algorithms present in each SSH/OpenSSL config and
+    the SSH clients' verdicts. `openssl` maps a config path to its text (None when unreadable)."""
+    def side(x):
+        if not x or not x.get("kex"):
+            return None
+        return {"pq": [k for k in x["kex"] if k in PQC_SSH_KEX], "verdict": x.get("verdict"),
+                "source": x.get("source")}
+    st = {"ssh_client": side((ssh or {}).get("client")), "ssh_server": side((ssh or {}).get("server")),
+          "ssh_users": {}, "openssl": {}, "tls_fallback": tls_fallback or {"on": False, "where": []}}
+    for u in (ssh or {}).get("client_users") or []:
+        s = side(u)
+        if s and u.get("home"):
+            st["ssh_users"][u["home"]] = s
+    for path, text in (openssl or {}).items():
+        if text is None:
+            continue
+        g = pqc_openssl_groups(text)
+        st["openssl"][path] = None if g is None else {"groups": g, "pq": [x for x in g if _pqc_pq_group(x)]}
+    return st
+
+
+def _pqc_watch_targets(st):
+    t = {}
+    for k in ("ssh_client", "ssh_server"):
+        t[k] = st.get(k)
+    for home, s in (st.get("ssh_users") or {}).items():
+        t["ssh_user:" + home] = s
+    for path, s in (st.get("openssl") or {}).items():
+        t["openssl:" + path] = s if s is not None else "unset"
+    t["tls_fallback"] = st.get("tls_fallback") or {"on": False}
+    return t
+
+
+def pqc_watch_diff(target, before, now):
+    """The downgrade between two states of one target, or None. `before`/`now` are target values."""
+    if target == "tls_fallback":
+        if (now or {}).get("on") and not (before or {}).get("on"):
+            return {"what": "Apple's post-quantum TLS fallback switch was turned on",
+                    "removed": ["quantum-secure TLS required"], "where": (now or {}).get("where") or []}
+        return None
+    if target.startswith("openssl:"):
+        if not isinstance(now, dict):
+            return None              # setting removed: the library default applies again
+        if isinstance(before, dict):
+            removed = [g for g in before["pq"] if g not in now["pq"]]
+            if removed:
+                return {"what": "post-quantum TLS groups removed from %s" % target[8:], "removed": removed}
+            return None
+        if not now["pq"]:            # a Groups setting without any post-quantum group was added
+            return {"what": "a Groups setting without post-quantum groups was added to %s" % target[8:],
+                    "removed": ["library default groups"], "groups": now["groups"][:12]}
+        return None
+    if not isinstance(before, dict) or not isinstance(now, dict):
+        return None
+    removed = [k for k in before["pq"] if k not in now["pq"]]
+    worse = (PQC_SSH_VERDICT_RANK.get(now.get("verdict"), 1) < PQC_SSH_VERDICT_RANK.get(before.get("verdict"), 1))
+    if not (removed or worse):
+        return None
+    who = {"ssh_client": "the SSH client", "ssh_server": "the SSH server (sshd)"}.get(
+        target, "the SSH config in " + target[9:])
+    if removed:
+        what = "post-quantum key exchange removed from %s" % who
+    else:
+        what = "%s now prefers classical key exchange (%s → %s)" % (who, before.get("verdict"), now.get("verdict"))
+    return {"what": what, "removed": removed, "verdict_before": before.get("verdict"),
+            "verdict_now": now.get("verdict"), "source": now.get("source")}
+
+
+def pqc_watch_compare(base, cur):
+    """All downgrades from baseline `base` to current `cur`: [{target, before, what, removed, ...}]."""
+    if not base:
+        return []
+    b, c = _pqc_watch_targets(base), _pqc_watch_targets(cur)
+    out = []
+    for target, now in c.items():
+        if target not in b:
+            if target.startswith("openssl:") and isinstance(now, dict) and not now["pq"]:
+                before = "absent"   # a new config file that sets classical-only groups
+            else:
+                continue
+        else:
+            before = b[target]
+        d = pqc_watch_diff(target, before, now)
+        if d:
+            out.append(dict(d, target=target, before=before))
+    return out
+
+
+def pqc_downgrade_node(ev):
+    """The alert node for one downgrade event (built-in rule hit, so it is never auto-closed as noise)."""
+    txt = "%s%s." % (ev["what"][0].upper() + ev["what"][1:],
+                     (": " + ", ".join(ev.get("removed") or [])) if ev.get("removed") else "")
+    return {"id": ev["id"], "type": "config", "label": "Post-quantum downgrade: " + ev["what"],
+            "score": PQC_DOWNGRADE_SCORE, "severity": "low",
+            "reasons": [reason(txt, PQC_DOWNGRADE_MITRE, PQC_DOWNGRADE_SCORE)],
+            "detail": {"source": "Quantum readiness", "category": "pqc", "finding": "downgrade",
+                       "target": ev["target"], "removed": ev.get("removed") or [],
+                       "verdict_before": ev.get("verdict_before"), "verdict_now": ev.get("verdict_now"),
+                       "config": ev.get("source"), "where": ev.get("where") or [],
+                       "detected_at": ev.get("detected_at"),
+                       "rule_hits": [{"id": PQC_DOWNGRADE_RULE, "name": "Post-quantum key exchange downgraded",
+                                      "mitre": PQC_DOWNGRADE_MITRE, "severity": "low", "confidence": 2,
+                                      "builtin": True, "explanation": PQC_DOWNGRADE_EXPLAIN}]}}
+
+
+def pqc_openssl_cnf_texts(candidates):
+    """{path: text} for the OpenSSL config files that exist among `candidates` (globs allowed), one entry
+    per real file. Text is None when the file can't be read."""
+    out, seen = {}, set()
+    for pat in candidates:
+        for p in (sorted(glob.glob(pat)) if any(ch in pat for ch in "*?[") else [pat]):
+            rp = os.path.realpath(p)
+            if rp in seen or not os.path.isfile(rp):
+                continue
+            seen.add(rp)
+            out[p] = _pqc_read_small(p, 256 * 1024)
+    return out
+
+
 class PQCCollector:
     """Quantum-readiness collector: the probe cache (Phase 1), the host crypto inventory (Phase 2, every
-    6 hours) and the quantum-exposed traffic map (Phase 3, every cycle), served by /api/pqc. Default on (`--no-pqc` turns the feature off; `--no-pqc-probe` stops outbound
+    6 hours), the quantum-exposed traffic map (Phase 3, every cycle), and findings plus the downgrade
+    watch (Phase 4, every cycle), served by /api/pqc. Default on (`--no-pqc` turns the feature off; `--no-pqc-probe` stops outbound
     probes, while probes of the host's own listeners stay allowed)."""
 
     def __init__(self, history, enabled=True, probe_enabled=True, interval=1800, inventory_interval=6 * 3600,
                  catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None, inventory_fn=None,
-                 exposure_fn=None, fetch_cert=None):
+                 exposure_fn=None, fetch_cert=None, watch_fn=None):
         self.history = history
         self.enabled = enabled
         self.probe_enabled = probe_enabled
@@ -17287,6 +17701,7 @@ class PQCCollector:
         self._probe_ssh = probe_ssh or pqc_probe_ssh
         self._inventory_fn = inventory_fn or self._default_inventory
         self._exposure_fn = exposure_fn or self._default_exposure
+        self._watch_fn = watch_fn or self._default_watch
         self._go_cache, self._client_cache, self._name_cache, self._cert_names = {}, {}, {}, {}
         self._fetch_cert = fetch_cert or pqc_fetch_served_cert
         self.exposure = None
@@ -17298,13 +17713,23 @@ class PQCCollector:
         self.inventory_seconds = None
         self.note = "starting" if enabled else "disabled (--no-pqc)"
         self.lock = threading.Lock()
+        self.run_lock = threading.Lock()     # one cycle at a time (the loop, a rescan or a re-probe refresh)
+        self.watch = None                    # current downgrade-watch state
+        self.watch_baseline = None           # last state seen; None until the first (learn-only) check
+        self.downgrades = []                 # downgrade events; active ones are alert nodes
+        self.findings = []
+        self.watch_error = None
         if enabled and history is not None:
-            for attr, key in (("inventory", "pqc_inventory"), ("exposure", "pqc_exposure")):
+            for attr, key in (("inventory", "pqc_inventory"), ("exposure", "pqc_exposure"),
+                              ("watch_baseline", "pqc_watch_baseline"), ("downgrades", "pqc_downgrades")):
                 try:
                     saved = history.meta_get(key)
-                    setattr(self, attr, json.loads(saved) if saved else None)
+                    setattr(self, attr, json.loads(saved) if saved else getattr(self, attr))
                 except (TypeError, ValueError):
-                    setattr(self, attr, None)
+                    pass
+            if not isinstance(self.downgrades, list):
+                self.downgrades = []
+            self.findings = pqc_findings(self.inventory, self.exposure, self.catalog)
 
     def start(self):
         if not self.enabled:
@@ -17341,6 +17766,42 @@ class PQCCollector:
         return pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
                                   learn_name=collector.learn_name)
 
+    def _default_watch(self, collector):
+        w = pqc_platform_watch()
+        ssh = pqc_ssh_inventory(w.get("ssh_homes") or [])
+        return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"))
+
+    def check_watch(self):
+        """Compare the downgrade-watch state with the last one seen. The first check only records the
+        baseline. A downgrade becomes an event that stays active (an alert node) until it is undone."""
+        cur = self._watch_fn(self)
+        if cur is None:
+            return
+        now = int(time.time())
+        with self.lock:
+            if self.watch_baseline is not None:
+                targets = _pqc_watch_targets(cur)
+                for ev in pqc_watch_compare(self.watch_baseline, cur):
+                    sig = "%s|%s|%s" % (ev["target"], ",".join(ev.get("removed") or []), ev.get("verdict_now"))
+                    if any(d.get("sig") == sig and d.get("active") for d in self.downgrades):
+                        continue
+                    ev.update(sig=sig, detected_at=now, active=True,
+                              id="pqc:downgrade:" + hashlib.sha256(("%s|%d" % (sig, now)).encode()).hexdigest()[:12])
+                    self.downgrades.append(ev)
+                for d in self.downgrades:
+                    if d.get("active"):
+                        d["active"] = pqc_watch_diff(d["target"], d.get("before"), targets.get(d["target"])) is not None
+                        if not d["active"]:
+                            d["resolved_at"] = now
+                live = [d for d in self.downgrades if d.get("active")]
+                old = [d for d in self.downgrades if not d.get("active") and now - (d.get("resolved_at") or now) < 30 * 86400]
+                self.downgrades = live + old[-max(0, PQC_DOWNGRADE_KEEP - len(live)):]
+            self.watch_baseline = cur
+            self.watch = cur
+        if self.history is not None:
+            self.history.meta_set("pqc_watch_baseline", json.dumps(cur, default=str))
+            self.history.meta_set("pqc_downgrades", json.dumps(self.downgrades, default=str))
+
     def learn_name(self, ip, port):
         """A server name for `ip` from the certificate it serves without SNI. Outbound, so it honours the
         same gates and budget as a probe; cached for a week (None is cached too)."""
@@ -17374,6 +17835,10 @@ class PQCCollector:
         is due (every 6 hours), then rebuild the exposure map (probing new destinations in rank order)."""
         if not self.enabled:
             return
+        with self.run_lock:
+            self._run_once(force_inventory)
+
+    def _run_once(self, force_inventory=False):
         with self.lock:
             self.budget = PQC_PROBE_BUDGET
         if self.history is not None:
@@ -17396,18 +17861,76 @@ class PQCCollector:
             self.exposure = exp
             if self.history is not None:
                 self.history.meta_set("pqc_exposure", json.dumps(exp, default=str))
+        self.note = "checking for downgrades"
+        try:
+            self.check_watch()
+            self.watch_error = None
+        except Exception as e:  # noqa: BLE001 — the watch failing must not lose the rest of the cycle
+            self.watch_error = "%s: %s" % (type(e).__name__, str(e)[:160])
+        self.findings = pqc_findings(self.inventory, self.exposure, self.catalog, self.watch)
         self.last_run = int(time.time())
         self.note = "ready"
+
+    def refresh_exposure(self):
+        """Rebuild only the exposure map and findings (after a re-probe)."""
+        with self.run_lock:
+            exp = self._exposure_fn(self)
+            if exp is not None:
+                self.exposure = exp
+                if self.history is not None:
+                    self.history.meta_set("pqc_exposure", json.dumps(exp, default=str))
+            self.findings = pqc_findings(self.inventory, self.exposure, self.catalog, self.watch)
+
+    def rescan(self, background=True):
+        """Operator 'Rescan': rebuild the inventory, exposure map and findings now."""
+        if not self.enabled:
+            return {"ok": False, "error": "quantum readiness is disabled (--no-pqc)"}
+        if self.run_lock.locked():
+            return {"ok": True, "busy": True, "note": "a scan is already running"}
+        if background:
+            threading.Thread(target=self.run_once, kwargs={"force_inventory": True}, name="pqc-rescan",
+                             daemon=True).start()
+        else:
+            self.run_once(force_inventory=True)
+        return {"ok": True, "started": True}
+
+    def reprobe(self, ip, port, kind, name=None, background=True):
+        """Operator 're-probe' of one destination in the exposure map. Only destinations this host already
+        talked to can be probed (the map is the allow-list), and the outbound gates still apply."""
+        if not self.enabled:
+            return {"ok": False, "error": "quantum readiness is disabled (--no-pqc)"}
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad port"}
+        rows = (self.exposure or {}).get("rows") or []
+        row = next((r for r in rows if r.get("ip") == ip and r.get("port") == port and r.get("kind") == kind), None)
+        if row is None or kind not in ("tls", "quic", "ssh"):
+            return {"ok": False, "error": "not a TLS or SSH destination in the exposure map"}
+        if not self.probe_enabled or self.is_isolated():
+            return {"ok": False, "error": "outbound probes are off (--no-pqc-probe or host isolation)"}
+        proto, pport = ("ssh", port) if kind == "ssh" else ("tls", 443 if kind == "quic" else port)
+        sni = ((row.get("server") or {}).get("sni") or (name if name == row.get("dest") else None)) if proto == "tls" else None
+
+        def go():
+            self.probe(proto, ip, pport, sni=sni, force=True, user=True)
+            self.refresh_exposure()
+        if background:
+            threading.Thread(target=go, name="pqc-reprobe", daemon=True).start()
+        else:
+            go()
+        return {"ok": True, "started": True}
 
     @staticmethod
     def cache_key(proto, host, port, sni=None):
         return "%s|%s|%d|%s" % (proto, str(host).lower(), int(port), (sni or "").lower())
 
-    def probe(self, proto, host, port, sni=None, force=False, own=False):
+    def probe(self, proto, host, port, sni=None, force=False, own=False, user=False):
         """A cached probe result for (proto, host, port, sni), probing when there is none younger than
         PQC_PROBE_TTL. Returns None when the probe is not allowed right now (feature off, outbound probes
         off or host isolated for a non-loopback target, or this cycle's budget is spent). `own=True`
-        marks the host's own listener: it skips the outbound gates and the budget."""
+        marks the host's own listener: it skips the outbound gates and the budget. `user=True` (an operator
+        re-probe) skips only the budget."""
         if not self.enabled or proto not in ("tls", "ssh"):
             return None
         key = self.cache_key(proto, host, port, sni)
@@ -17421,7 +17944,7 @@ class PQCCollector:
             self.counts["refused"] += 1
             return None
         with self.lock:
-            if not local:
+            if not local and not user:
                 if self.budget <= 0:
                     self.counts["refused"] += 1
                     return None
@@ -17435,7 +17958,9 @@ class PQCCollector:
         return res
 
     def status(self):
-        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 3,
+        return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 4,
+                "busy": self.run_lock.locked(), "watch_learned": self.watch_baseline is not None,
+                "watch_error": self.watch_error,
                 "catalog_version": self.catalog.get("version"), "last_run": self.last_run,
                 "note": self.note, "counts": dict(self.counts), "budget_left": self.budget,
                 "inventory_at": (self.inventory or {}).get("collected_at"),
@@ -17451,9 +17976,32 @@ class PQCCollector:
         return {"status": self.status(), "probes": probes, "by_verdict": by,
                 "inventory": inv, "summary": pqc_inventory_summary(inv),
                 "exposure": self.exposure if self.enabled else None,
+                "findings": self.findings if self.enabled else [],
+                "findings_tally": pqc_findings_tally(self.findings if self.enabled else []),
+                "downgrades": self.downgrades if self.enabled else [],
+                "watch": self.watch if self.enabled else None,
                 "catalog": {"version": self.catalog.get("version"),
                             "stacks": self.catalog.get("stacks", []),
                             "deadlines": self.catalog.get("deadlines", [])}}
+
+    def snapshot(self):
+        """Alert nodes: active downgrades only. Findings are posture and never become nodes."""
+        if not self.enabled:
+            return []
+        with self.lock:
+            return [pqc_downgrade_node(d) for d in self.downgrades if d.get("active")]
+
+    def summary(self):
+        """Counts for the snapshot meta (Vulnerabilities 'Crypto readiness' link, Mesh fleet rollup)."""
+        if not self.enabled:
+            return {"enabled": False}
+        exp = self.exposure or {}
+        return {"enabled": True, "findings": len(self.findings or []),
+                "by_severity": pqc_findings_tally(self.findings), "headline": exp.get("headline"),
+                "counts": exp.get("counts") or {}, "destinations": exp.get("destinations"),
+                "downgrades_active": sum(1 for d in self.downgrades if d.get("active")),
+                "inventory_at": (self.inventory or {}).get("collected_at"), "exposure_at": exp.get("generated"),
+                "last_run": self.last_run}
 # <<< PQC core
 
 
@@ -17618,6 +18166,30 @@ def pqc_platform_inventory(procs, catalog=None):
     out["errors"] = errors
     return out
 
+
+
+PQC_MAC_OPENSSL_CNF = ("/private/etc/ssl/openssl.cnf", "/opt/homebrew/etc/openssl*/openssl.cnf",
+                       "/usr/local/etc/openssl*/openssl.cnf", "/opt/local/etc/openssl/openssl.cnf")
+PQC_MAC_TLS_PREFS = "Library/Preferences/com.apple.network.tls.plist"
+
+
+def _pqc_mac_tls_fallback(homes):
+    """Apple's temporary switch (`defaults write com.apple.network.tls AllowPQTLSFallback -bool true`)
+    that lets the system network stack fall back from quantum-secure TLS. Checked system-wide and per user."""
+    where = []
+    for f in ["/Library/Preferences/com.apple.network.tls.plist"] + [os.path.join(h, PQC_MAC_TLS_PREFS)
+                                                                    for h in homes or []]:
+        v = _pqc_plist(f).get("AllowPQTLSFallback") if os.path.exists(f) else None
+        if v is True or v == 1 or str(v).lower() in ("yes", "true"):
+            where.append(f)
+    return {"on": bool(where), "where": where}
+
+
+def pqc_platform_watch():
+    """macOS inputs for the downgrade watch: SSH homes, OpenSSL configs and the PQ TLS fallback switch."""
+    homes = RemoteAccessCollector._ssh_homes()
+    return {"ssh_homes": homes, "openssl": pqc_openssl_cnf_texts(PQC_MAC_OPENSSL_CNF),
+            "tls_fallback": _pqc_mac_tls_fallback(homes)}
 
 PQC_MACHO_DYLIB_CMDS = {0xC, 0x80000018, 0x8000001F, 0x80000023}     # LOAD / WEAK / REEXPORT / UPWARD dylib
 PQC_APPLE_SYSTEM_PREFIXES = ("/System/", "/usr/libexec/", "/Library/Apple/")
@@ -20662,7 +21234,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 auth=None, filescan=None, persist=None, tcc=None, raccess=None, accounts=None,
                 posture=None, shellhist=None, rules=None, sqldet=None, browser_threats=None, suppressions=None,
                 responder=None, esf=None, incident_store=None, history=None, decoys=None,
-                provenance=None, webshell=None, ialog=None, aisurf=None, ai_audit=None, dns=None):
+                provenance=None, webshell=None, ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None):
     t0 = time.time()
     procs = collect_processes()
     net = collect_network()
@@ -21008,6 +21580,11 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         for item in aisurf.snapshot():
             add_node(item)
 
+    # --- post-quantum downgrades (the only PQC alert; PQC findings are posture, not nodes) ---
+    if pqc:
+        for item in pqc.snapshot():
+            add_node(item)
+
     # --- suspicious DNS lookups (DGA/entropy + TXT/NULL tunnelling shapes from the host DNS source) ---
     if dns:
         for item in dns.snapshot():
@@ -21235,6 +21812,8 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         "webshell": webshell.summary() if webshell else {"enabled": False},
         "ialog": ialog.summary() if ialog else {"enabled": False},
         "ai_surface": aisurf.summary() if aisurf else {"enabled": False},
+        # Quantum readiness: finding counts + exposure headline (feeds the Vulnerabilities link).
+        "pqc": pqc.summary() if pqc else {"enabled": False},
         # Phase 5: COUNTS ONLY reach the Mesh (opt-in, local-only); excerpts stay on the host.
         "ai_audit": ai_audit.summary() if ai_audit else {"enabled": False},
         # P3a: DNS status (source name or 'none', query/anomaly counts) — honesty surface for the fleet.
@@ -21266,7 +21845,7 @@ class SnapshotCache:
                  posture=None, shellhist=None, rules=None, sqldet=None, vr=None, responder=None,
                  lifecycle=None, ai=None, suppressions=None, ntfy=None, esf=None, incidents=None,
                  exporter=None, attack=None, decoys=None, provenance=None, webshell=None,
-                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None):
+                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None, pqc=None):
         self.interval = interval
         self.no_sig = no_sig
         self.sig = SignatureChecker(enabled=not no_sig)
@@ -21301,6 +21880,7 @@ class SnapshotCache:
         self.aisurf = aisurf
         self.ai_audit = ai_audit
         self.dns = dns
+        self.pqc = pqc
         self.accepted = accepted             # analyst-accepted "known noise" dets (fidelity view)
         self.lock = threading.Lock()
         self.data = None
@@ -21346,7 +21926,7 @@ class SnapshotCache:
                                esf=self.esf, incident_store=self.incidents,
                                history=self.history, decoys=self.decoys,
                                provenance=self.provenance, webshell=self.webshell, ialog=self.ialog,
-                               aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns)
+                               aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns, pqc=self.pqc)
             if self.history:
                 data["meta"]["history"] = self.history.stats()
             if self.decoys:
@@ -28056,8 +28636,8 @@ def make_handler(cache):
                 ais = getattr(cache, "ai_surface", None)
                 self._send_json(ais.access_summary() if ais else {"enabled": False})
             elif path == "/api/pqc":
-                # Quantum readiness (1.18): probe cache + capability catalog + collector status.
-                # Whitelisted read-only for the Mesh (endpoint names and verdicts only, no traffic).
+                # Quantum readiness (1.18): probes, inventory, exposure map, findings, downgrades, catalog.
+                # Whitelisted read-only for the Mesh (verdicts, versions and destinations; never key material).
                 pqcc = getattr(cache, "pqc", None)
                 self._send_json(pqcc.detail() if pqcc else {"enabled": False})
             elif path == "/api/dns":
@@ -28736,6 +29316,27 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "vulnerability scanning disabled"}, status=400)
                 else:
                     self._send_json(vs.set_remediation(sig, status, note=note, by=by))
+            elif u.path == "/api/pqc":
+                # PQC Coverage tab actions. Not in the Mesh write whitelist, so only the local console can
+                # trigger outbound probes. A re-probe is limited to destinations already in the exposure map.
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_c = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+                try:
+                    payload = json.loads(raw_c) if raw_c else {}
+                except ValueError:
+                    payload = {}
+                pqcc = getattr(cache, "pqc", None)
+                act = (payload.get("action") or "") if isinstance(payload, dict) else ""
+                if not pqcc:
+                    res = {"ok": False, "error": "quantum readiness unavailable"}
+                elif act == "rescan":
+                    res = pqcc.rescan()
+                elif act == "reprobe":
+                    res = pqcc.reprobe(str(payload.get("ip") or ""), payload.get("port"),
+                                       str(payload.get("kind") or ""), payload.get("name"))
+                else:
+                    res = {"ok": False, "error": "unknown action"}
+                self._send_json(res, status=200 if res.get("ok") else 400)
             elif u.path == "/api/chat-notify":
                 length = int(self.headers.get("Content-Length") or 0)
                 raw_c = self.rfile.read(length).decode("utf-8", "replace") if length else ""
@@ -32042,6 +32643,10 @@ def main():
                              enabled=not args.no_clickfix, kill=not args.clickfix_no_kill)
     esf.clickfix_cb = clickfix.on_suspect
 
+    # Quantum readiness (1.18): probes, inventory, exposure map, findings, downgrade watch. Default on.
+    pqc = PQCCollector(history=history, enabled=not args.no_pqc, probe_enabled=not args.no_pqc_probe,
+                       catalog_file=os.path.join(HERE, "pqc-catalog.json"),
+                       is_isolated=lambda: bool((getattr(responder, "isolation", None) or {}).get("active")))
     cache = SnapshotCache(interval=args.interval, no_sig=args.no_sig, enrich=enrich,
                           triage=triage, history=history, downloads=downloads, auth=auth,
                           filescan=filescan, persist=persist, tcc=tcc, raccess=raccess,
@@ -32050,11 +32655,7 @@ def main():
                           lifecycle=lifecycle, ai=ai, suppressions=suppressions, ntfy=ntfy, esf=esf,
                           incidents=incidents, exporter=exporter, attack=attack, decoys=decoys,
                           provenance=provenance, webshell=webshell, ialog=ialog,
-                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, accepted=accepted)
-    # Quantum readiness (1.18): post-quantum handshake probes + capability catalog. Default on.
-    pqc = PQCCollector(history=history, enabled=not args.no_pqc, probe_enabled=not args.no_pqc_probe,
-                       catalog_file=os.path.join(HERE, "pqc-catalog.json"),
-                       is_isolated=lambda: bool((getattr(responder, "isolation", None) or {}).get("active")))
+                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, accepted=accepted, pqc=pqc)
     pqc.start()
     cache.pqc = pqc
     cache.ai_surface = aisurf          # full AI-surface inventory, served by /api/ai-surface

@@ -72,6 +72,39 @@ agents, versioned independently.
     left as unknown.
   - The headline, the top three harvestable connections and the ranked rows are served in `/api/pqc`
     and kept across restarts.
+- **Quantum readiness, part 4: PQC Coverage tab, findings and downgrade alert.** Both agents.
+  - **PQC Coverage tab** (under Exposure Management). It shows four sections:
+    - A summary strip: Destinations protected, harvestable today, own listeners, the SSH client's
+      verdict and the next deadline.
+    - "What to do": Prioritized findings.
+    - The ranked traffic map: Outcome filters and a Re-probe button per destination.
+    - The host crypto inventory.
+    A Rescan button rebuilds everything on demand. Re-probe only works for destinations already in
+    the map, and it still respects `--no-pqc-probe` and host isolation. Both actions are local-console
+    only; the Mesh can read the view but can't trigger probes.
+  - **Findings** are posture, not alerts. Each names its fix and the deadline it helps meet:
+    - Medium: An own SSH or TLS listener reachable off-host with classical-only key exchange.
+    - Medium: Outbound SSH that negotiates classical key exchange.
+    - Medium: A WireGuard tunnel without a PresharedKey, or an IPsec or other VPN tunnel without ML-KEM.
+    - Medium: Apple's `AllowPQTLSFallback` switch turned on.
+    - Low: A program whose crypto stack can't do ML-KEM talking to external servers.
+    - Low: Pre-standard Kyber anywhere.
+    - Low: A certificate valid past 2030.
+    - Low: A listener or internal server that only speaks TLS 1.2 (the OMB M-26-15 TLS 1.3 date).
+    - Low: The SSH client preferring classical key exchange. This is macOS 26's stock setting:
+      `/etc/ssh/crypto.conf` puts `ecdh-sha2-nistp256` first. It rises to medium when real SSH
+      sessions are affected.
+    - Info: One finding covering classical libraries that are installed but unused.
+  - **Downgrade alert** (low, built-in rule `b-pqc-downgrade`, T1600). Raised when a post-quantum
+    algorithm is removed from the SSH client, sshd or a user's SSH config, when an SSH client stops
+    preferring post-quantum key exchange, when an `openssl.cnf` (or RHEL crypto-policies) `Groups`
+    setting drops its post-quantum groups, or when `AllowPQTLSFallback` is turned on. The first check
+    only learns the baseline. The alert stays live until the change is undone, and it is never
+    auto-closed as low-signal noise.
+  - **Vulnerabilities:** A "Crypto readiness" link shows the finding count and any downgrade, and
+    opens PQC Coverage. These findings stay out of the CVE totals.
+  - The tab's badge counts medium findings plus active downgrades, and rolls up to Exposure
+    Management.
 
 ### Changed
 

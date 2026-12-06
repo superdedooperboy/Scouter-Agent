@@ -609,18 +609,18 @@ class CollectorInventory(unittest.TestCase):
         def inv_fn(col):
             seen.append(col)
             return {"collected_at": 123, "libraries": [agent.pqc_lib_row("l", "openssl", "3.5.1")]}
-        c = agent.PQCCollector(history=h, inventory_fn=inv_fn)
+        c = agent.PQCCollector(history=h, watch_fn=lambda col: None, inventory_fn=inv_fn)
         c.run_once()
         self.assertIs(seen[0], c)
         d1 = c.detail()
         self.assertGreaterEqual(d1["status"]["phase"], 2)
         self.assertEqual(d1["status"]["inventory_at"], 123)
         self.assertEqual(d1["summary"]["libraries"], {"pq-default": 1})
-        c2 = agent.PQCCollector(history=h, inventory_fn=inv_fn)       # restart: last inventory is served at once
+        c2 = agent.PQCCollector(history=h, watch_fn=lambda col: None, inventory_fn=inv_fn)       # restart: last inventory is served at once
         self.assertEqual(c2.detail()["inventory"]["collected_at"], 123)
 
     def test_disabled_collects_nothing(self):
-        c = agent.PQCCollector(history=None, enabled=False, inventory_fn=lambda col: self.fail("ran"))
+        c = agent.PQCCollector(history=None, enabled=False, watch_fn=lambda col: None, inventory_fn=lambda col: self.fail("ran"))
         c.run_once()
         self.assertIsNone(c.detail()["inventory"])
 
@@ -761,7 +761,7 @@ class RealListener(unittest.TestCase):
                 break
             except OSError:
                 time.sleep(0.1)
-        col = agent.PQCCollector(history=None, probe_enabled=False, inventory_fn=lambda c: None)
+        col = agent.PQCCollector(history=None, probe_enabled=False, watch_fn=lambda col: None, inventory_fn=lambda c: None)
         net = {1: [{"proto": "TCP", "laddr": "127.0.0.1", "lport": str(port), "state": "LISTEN"}]}
         rows, other = agent.pqc_listener_inventory(net, {1: {"exe": "/usr/bin/openssl"}}, col.probe)
         self.assertEqual(len(rows), 1, (rows, other))

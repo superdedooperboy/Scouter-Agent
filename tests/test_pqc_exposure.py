@@ -302,7 +302,7 @@ class CollectorExposure(unittest.TestCase):
                     "probed_at": int(time.time())}
         inv = {"collected_at": int(time.time()), "runtimes": [
             {"name": "curl 8.7.1", "kind": "curl", "path": "/usr/bin/curl", "status": "classical", "stack": "libressl"}]}
-        c = agent.PQCCollector(history=h, probe_tls=tls, inventory_fn=lambda col: inv,
+        c = agent.PQCCollector(history=h, probe_tls=tls, watch_fn=lambda col: None, inventory_fn=lambda col: inv,
                                fetch_cert=lambda ip, port: (SAN_CERT, "TLSv1.3"))
         with mock.patch.object(agent, "pqc_name_map", return_value={}):
             c.run_once()
@@ -310,13 +310,13 @@ class CollectorExposure(unittest.TestCase):
         self.assertEqual(probes, [("203.0.113.5", None), ("203.0.113.5", "svc.example")])
         r = exp["rows"][0]
         self.assertEqual((r["outcome"], r["dest"], r["client"]["status"]), ("harvestable", "svc.example", "classical"))
-        self.assertEqual(c.status()["phase"], 3)
-        c2 = agent.PQCCollector(history=h, inventory_fn=lambda col: None)
+        self.assertEqual(c.status()["phase"], 4)
+        c2 = agent.PQCCollector(history=h, watch_fn=lambda col: None, inventory_fn=lambda col: None)
         self.assertEqual(c2.detail()["exposure"]["rows"][0]["dest"], "svc.example")
 
     def test_inventory_cadence(self):
         runs = []
-        c = agent.PQCCollector(history=None, inventory_fn=lambda col: runs.append(1) or {"collected_at": time.time()},
+        c = agent.PQCCollector(history=None, watch_fn=lambda col: None, inventory_fn=lambda col: runs.append(1) or {"collected_at": time.time()},
                                exposure_fn=lambda col: {"generated": 1})
         c.run_once()
         c.run_once()
@@ -333,22 +333,22 @@ class CollectorExposure(unittest.TestCase):
         def fetch(ip, port):
             fetched.append(ip)
             return SAN_CERT, "TLSv1.3"
-        c = agent.PQCCollector(history=None, fetch_cert=fetch, inventory_fn=lambda col: None)
+        c = agent.PQCCollector(history=None, fetch_cert=fetch, watch_fn=lambda col: None, inventory_fn=lambda col: None)
         self.assertEqual(c.learn_name("203.0.113.5", 443), "svc.example")
         self.assertEqual(c.learn_name("203.0.113.5", 443), "svc.example")
         self.assertEqual(fetched, ["203.0.113.5"])
         self.assertEqual(c.budget, agent.PQC_PROBE_BUDGET - 1)
         c.budget = 0
         self.assertIsNone(c.learn_name("203.0.113.6", 443))
-        off = agent.PQCCollector(history=None, probe_enabled=False, fetch_cert=fetch, inventory_fn=lambda col: None)
-        iso = agent.PQCCollector(history=None, is_isolated=lambda: True, fetch_cert=fetch, inventory_fn=lambda col: None)
+        off = agent.PQCCollector(history=None, probe_enabled=False, fetch_cert=fetch, watch_fn=lambda col: None, inventory_fn=lambda col: None)
+        iso = agent.PQCCollector(history=None, is_isolated=lambda: True, fetch_cert=fetch, watch_fn=lambda col: None, inventory_fn=lambda col: None)
         self.assertIsNone(off.learn_name("203.0.113.7", 443))
         self.assertIsNone(iso.learn_name("203.0.113.7", 443))
         self.assertEqual(fetched, ["203.0.113.5"])
 
         def broken(ip, port):
             raise OSError("reset")
-        c3 = agent.PQCCollector(history=None, fetch_cert=broken, inventory_fn=lambda col: None)
+        c3 = agent.PQCCollector(history=None, fetch_cert=broken, watch_fn=lambda col: None, inventory_fn=lambda col: None)
         self.assertIsNone(c3.learn_name("203.0.113.8", 443))
 
 

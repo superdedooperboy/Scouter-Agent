@@ -204,9 +204,18 @@ class Outcome(unittest.TestCase):
     def test_ssh_negotiation_is_exact(self):
         server = _srv("pq", "mlkem768x25519-sha256", sni=None,
                       kex=["mlkem768x25519-sha256", "curve25519-sha256", "ecdh-sha2-nistp256"])
-        mac = {"status": "classical-preferred", "kex": ["ecdh-sha2-nistp256", "mlkem768x25519-sha256"]}
+        mac = {"status": "classical-preferred", "kex": ["ecdh-sha2-nistp256", "mlkem768x25519-sha256"],
+               "confidence": "high"}
         r = self.o("ssh", server, mac)
         self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]), ("harvestable", "ecdh-sha2-nistp256", "verified"))
+        # a client side that isn't pinned to this connection's effective config is only "expected"
+        guess = dict(mac, confidence="medium", doubt="a Host or Match block sets a different key exchange")
+        r = self.o("ssh", server, guess)
+        self.assertEqual(r["confidence"], "expected")
+        self.assertIn("Host or Match", r["note"])
+        # nothing in common: not "harvestable, verified" (auditor finding, 1.18)
+        r = self.o("ssh", server, {"status": "classical", "kex": ["diffie-hellman-group14-sha1"], "confidence": "high"})
+        self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]), ("unknown", None, "low"))
         fixed = {"status": "pq-default", "kex": ["mlkem768x25519-sha256", "curve25519-sha256"]}
         self.assertEqual(self.o("ssh", server, fixed)["outcome"], "protected")
         # a server without ecdh-sha2-nistp256 still ends up post-quantum with the Mac client

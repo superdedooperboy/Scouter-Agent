@@ -162,12 +162,12 @@ class MergeOnReseen(unittest.TestCase):
                    "edges": []}, 300)
         self.assertEqual(_stored(h, "x")[1]["policy"], "approved")   # a new peak overrides
 
-    def test_without_json1_it_falls_back_to_the_peak_snapshot(self):
+    def test_merging_needs_no_sqlite_json1(self):
+        """The merge runs in Python now, so it works the same on a SQLite built without JSON1."""
         h = _db()
-        h._json_merge = False
         h._record({"nodes": [_node("x", "ai-access", {"agent": "a"})], "edges": []}, 100)
         h._record({"nodes": [_node("x", "ai-access", {"dest": "d"})], "edges": []}, 200)
-        self.assertEqual(_stored(h, "x")[1], {"dest": "d"})
+        self.assertEqual(_stored(h, "x")[1], {"agent": "a", "dest": "d"})
 
 
 class Bounds(unittest.TestCase):
@@ -180,19 +180,31 @@ class Bounds(unittest.TestCase):
         json.dumps(ev)                                            # still JSON-safe
         self.assertIn("deep", ev)
 
-    def test_identity_keys_are_stored_verbatim(self):
-        """Triage signatures hash exe + cmdline; a clamped copy would stop matching the live node."""
-        cmd = "python3 -c " + "A" * 20000
+    def test_identity_keys_are_stored_verbatim_up_to_their_cap(self):
+        """Triage signatures hash exe + cmdline, so identity keys are kept whole up to the identity cap."""
+        cmd = "python3 -c " + "A" * 12000
         ev = agent.alert_evidence({"detail": {"exe": "/usr/bin/python3", "cmdline": cmd}})
         self.assertEqual(ev["cmdline"], cmd)
+        self.assertNotIn("cmdline_full_sha256", ev)
         live = agent.stable_triage_key("process", {"exe": "/usr/bin/python3", "cmdline": cmd})
         self.assertEqual(agent.stable_triage_key("process", ev), live)
+
+    def test_a_huge_cmdline_is_clamped_but_still_signs_like_the_live_node(self):
+        cmd = "python3 -c " + "A" * 200000
+        det = {"exe": "/usr/bin/python3", "cmdline": cmd}
+        ev = agent.alert_evidence({"detail": det})
+        self.assertLessEqual(len(ev["cmdline"]), agent.ALERT_IDENTITY_STR_CAP + 1)
+        self.assertEqual(ev["cmdline_full_sha256"],
+                         agent.hashlib.sha256(cmd.encode()).hexdigest())
+        self.assertLessEqual(len(json.dumps(ev)), agent.ALERT_EVIDENCE_MAX_BYTES)
+        live = agent.stable_triage_key("process", det, ["T1059"])
+        self.assertEqual(agent.stable_triage_key("process", ev, ["T1059"]), live)
 
     def test_an_oversized_record_drops_its_largest_optional_fields_and_says_so(self):
         det = {"cmdline": "curl x", "finding": "f",
                **{"big%d" % i: "y" * 7000 for i in range(20)}}
         ev = agent.alert_evidence({"detail": det})
-        self.assertLessEqual(len(json.dumps(ev)), agent.ALERT_EVIDENCE_MAX_BYTES + 2000)
+        self.assertLessEqual(len(json.dumps(ev)), agent.ALERT_EVIDENCE_MAX_BYTES)
         self.assertTrue(ev["evidence_truncated"])
         self.assertEqual(ev["cmdline"], "curl x")
         self.assertEqual(ev["finding"], "f")
@@ -201,6 +213,97 @@ class Bounds(unittest.TestCase):
         ev = agent.alert_evidence({"detail": {"rule_hits": [], "markers": [], "note": "", "x": None,
                                               "zero": 0, "no": False}})
         self.assertEqual(ev, {"zero": 0, "no": False})
+
+
+def _bytes(det):
+    return len(json.dumps(det, default=str))
+
+
+class MergedEvidenceStaysUnderTheCap(unittest.TestCase):
+    """Auditor finding (1.18): each snapshot was capped, but the SQLite merge of re-seen alerts was
+    not, so two compliant snapshots with different keys stored 120,240 bytes. The cap now applies to
+    the MERGED object."""
+
+    def test_two_compliant_snapshots_merge_under_the_cap(self):
+        h = _db()
+        a = {"cmdline": "curl x", **{"a%d" % i: "y" * 7000 for i in range(8)}}
+        b = {"cmdline": "curl x", **{"b%d" % i: "z" * 7000 for i in range(8)}}
+        for det in (a, b):
+            self.assertLessEqual(_bytes(agent.alert_evidence({"detail": det})),
+                                 agent.ALERT_EVIDENCE_MAX_BYTES)
+        h._record({"nodes": [_node("x", "process", a)], "edges": []}, 100)
+        h._record({"nodes": [_node("x", "process", b)], "edges": []}, 200)
+        _t, det = _stored(h, "x")
+        self.assertLessEqual(_bytes(det), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertEqual(det["cmdline"], "curl x")
+        # the latest sighting's evidence is kept; the stale keys are what gave way, and say so
+        self.assertTrue(all("b%d" % i in det for i in range(8)))
+        self.assertTrue(det["evidence_truncated"])
+        self.assertTrue(all(k.startswith("a") for k in det["evidence_truncated"]))
+
+    def test_many_sightings_with_changing_keys_never_grow_past_the_cap(self):
+        h = _db()
+        for t in range(60):
+            det = {"exe": "/bin/sh", "cmdline": "sh -c x",
+                   "env": {"K%d_%d" % (t, i): "v" * 300 for i in range(40)},
+                   "k%d" % t: "w" * 6000}
+            h._record({"nodes": [_node("x", "process", det, score=40 + (t % 3))], "edges": []}, 100 + t)
+            _t, stored = _stored(h, "x")
+            self.assertLessEqual(_bytes(stored), agent.ALERT_EVIDENCE_MAX_BYTES, t)
+        self.assertEqual(stored["cmdline"], "sh -c x")
+        self.assertLessEqual(len(stored["evidence_truncated"]), agent.ALERT_TRUNCATED_NAMES_CAP)
+        self.assertLessEqual(len(stored.get("env") or {}), agent.ALERT_EVIDENCE_LIST_CAP)
+
+    def test_oversized_identity_fields_are_clamped_and_the_whole_still_fits(self):
+        det = {"exe": "/bin/sh", "cmdline": "sh -c " + "q" * 60000, "message": "m" * 60000,
+               "path": "/p" * 30000, "proc_lineage": [{"cmd": "c" * 5000}] * 50}
+        ev = agent.alert_evidence({"detail": det})
+        self.assertLessEqual(_bytes(ev), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertEqual(ev["exe"], "/bin/sh")
+        self.assertTrue(ev["cmdline"].startswith("sh -c q"))
+        self.assertIn("cmdline_full_sha256", ev)
+        live = agent.stable_triage_key("process", det)
+        self.assertEqual(agent.stable_triage_key("process", ev), live)
+
+    def test_non_ascii_pathology_still_fits(self):
+        det = {"exe": "/bin/\u2603" * 2000, "cmdline": "\u2603" * 200000}
+        ev = agent.fit_alert_evidence(dict(det))
+        self.assertLessEqual(_bytes(ev), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertTrue(ev.get("exe"))
+
+    def test_a_digest_never_outlives_its_value(self):
+        long_cmd = "sh -c " + "x" * 30000
+        old = agent.alert_evidence({"detail": {"exe": "/bin/sh", "cmdline": long_cmd}})
+        self.assertIn("cmdline_full_sha256", old)
+        merged = agent.merge_alert_evidence(old, {"exe": "/bin/sh", "cmdline": "sh -c short"})
+        self.assertEqual(merged["cmdline"], "sh -c short")
+        self.assertNotIn("cmdline_full_sha256", merged)
+        # …but a lower-score sighting does not displace the peak's value or its digest
+        kept = agent.merge_alert_evidence(old, {"cmdline": "sh -c short"}, new_wins=False)
+        self.assertEqual(kept["cmdline_full_sha256"], old["cmdline_full_sha256"])
+
+    def test_peak_wins_is_unchanged(self):
+        m = agent.merge_alert_evidence({"policy": "denied", "nested": {"a": 1}},
+                                       {"policy": "unknown", "nested": {"b": 2}}, new_wins=False)
+        self.assertEqual(m, {"policy": "denied", "nested": {"a": 1, "b": 2}})
+
+    def test_an_oversized_legacy_row_is_repaired_on_open(self):
+        h = _db()
+        big = {"cmdline": "curl x", **{"k%d" % i: "y" * 7000 for i in range(30)}}
+        h.conn.execute("INSERT INTO alerts(node_id,type,label,severity,score,reasons,detail,triage_status,"
+                       "first_seen,last_seen,times_seen) VALUES('x','process','x','medium',45,'[]',?,"
+                       "'open',1,1,1)", (json.dumps(big),))
+        h.conn.commit()
+        self.assertEqual(h._rebudget_alert_details(), 1)
+        _t, det = _stored(h, "x")
+        self.assertLessEqual(_bytes(det), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertEqual(det["cmdline"], "curl x")
+        self.assertEqual(h._rebudget_alert_details(), 0)       # idempotent
+
+    def test_fitting_is_idempotent(self):
+        det = {"cmdline": "c" * 40000, **{"k%d" % i: "y" * 9000 for i in range(12)}}
+        once = agent.fit_alert_evidence(det)
+        self.assertEqual(agent.fit_alert_evidence(once), once)
 
 
 class LineageForEveryType(unittest.TestCase):

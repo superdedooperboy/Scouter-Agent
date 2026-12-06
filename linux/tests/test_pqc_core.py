@@ -175,9 +175,15 @@ class ParseAndVerdict(unittest.TestCase):
     def test_kyber_draft_is_pre_standard(self):
         self.assertEqual(self.v(_server_hello(0x6399, hrr=True))["verdict"], "pre-standard")
 
-    def test_handshake_failure_is_classical(self):
-        v = self.v(_alert(40))
-        self.assertEqual((v["verdict"], v["confidence"]), ("classical", "high"))
+    def test_handshake_failure_alone_is_provisional(self):
+        """Auditor finding (1.18): alert 40/71 on the first probe is not proof — it must be confirmed."""
+        for code in (40, 71):
+            v = self.v(_alert(code))
+            self.assertEqual((v["verdict"], v["confidence"], v["ambiguous"]), ("classical", "low", True))
+
+    def test_handshake_failure_on_the_fallback_concludes_nothing(self):
+        v = self.v(_alert(40), fallback=True)
+        self.assertEqual(v["verdict"], "unknown")
 
     def test_protocol_version_alert_means_no_tls13(self):
         self.assertEqual(self.v(_alert(70))["verdict"], "no-tls13")
@@ -227,6 +233,29 @@ class TLSProbe(unittest.TestCase):
         c = _connector([_alert(50)], [_server_hello(0x001D)])
         r = agent.pqc_probe_tls("h", 443, connect=c)
         self.assertEqual((r["verdict"], r["fallback"]), ("classical", True))
+
+    def test_group_alert_confirmed_by_a_classical_fallback_is_high(self):
+        c = _connector([_alert(40)], [_server_hello(0x001D)])
+        r = agent.pqc_probe_tls("h", 443, connect=c)
+        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "high", True))
+        self.assertEqual(len(c.made), 2)
+        self.assertIn("x25519", r["note"])
+
+    def test_group_alert_then_pq_on_fallback_is_pq(self):
+        c = _connector([_alert(71)], [_server_hello(0x11EC, hrr=True)])
+        r = agent.pqc_probe_tls("h", 443, connect=c)
+        self.assertEqual((r["verdict"], r["fallback"]), ("pq", True))
+
+    def test_group_alert_refused_again_is_unknown(self):
+        c = _connector([_alert(40)], [_alert(40)])
+        r = agent.pqc_probe_tls("h", 443, connect=c)
+        self.assertEqual((r["verdict"], r["confidence"]), ("unknown", "low"))
+        self.assertIn("cipher suites", r["note"])
+
+    def test_group_alert_with_no_fallback_answer_is_unknown(self):
+        c = _connector([_alert(40)], [b""])
+        r = agent.pqc_probe_tls("h", 443, connect=c)
+        self.assertEqual(r["verdict"], "unknown")
 
     def test_connection_refused_is_unknown(self):
         def refuse(addr, timeout):
@@ -503,7 +532,7 @@ class RealOpenSSLServer(unittest.TestCase):
         port = s.getsockname()[1]
         s.close()
         p = subprocess.Popen([self.exe, "s_server", "-accept", "127.0.0.1:%d" % port, "-key", self.key,
-                              "-cert", self.crt, "-groups", groups, "-naccept", "2", "-quiet", *extra],
+                              "-cert", self.crt, "-groups", groups, "-naccept", "3", "-quiet", *extra],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.kill(), p.wait(5)))
         deadline = time.time() + 10
@@ -523,7 +552,8 @@ class RealOpenSSLServer(unittest.TestCase):
     def test_classical_server(self):
         port = self._serve("X25519:P-256")
         r = agent.pqc_probe_tls("127.0.0.1", port, sni="localhost")
-        self.assertEqual(r["verdict"], "classical", r)
+        # refuses the PQ-only offer, then picks x25519 on the otherwise identical fallback: confirmed
+        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "high", True), r)
 
     def test_tls12_only_server(self):
         port = self._serve("X25519", "-tls1_2")

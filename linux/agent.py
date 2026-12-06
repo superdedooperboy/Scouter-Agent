@@ -15176,6 +15176,82 @@ def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
     return rows
 
 
+# --- the agent's own TLS stack, and the interpreter the background service should run on ---
+PQC_PY_PROBE = ("import ssl,sys;print(ssl.OPENSSL_VERSION);print('%d.%d.%d' % sys.version_info[:3]);"
+                "print(sys.base_prefix)")
+PQC_PY_NAME_RE = re.compile(r"python3(?:\.\d+)?$")
+PQC_PY_READY = ("pq-default", "pq-capable")
+
+
+def pqc_self_tls(catalog=None):
+    """The TLS library this agent process negotiates with (feeds, VirusTotal, update checks), classified
+    against the catalog. Sensor Health shows it; the installer uses the same test to pick a Python."""
+    lib = getattr(ssl, "OPENSSL_VERSION", "") or ""
+    stack, ver = pqc_parse_lib_version(lib)
+    c = pqc_classify_stack(stack, ver, catalog) if stack else {"status": "unknown", "note": ""}
+    st = c.get("status", "unknown")
+    return {"library": lib, "stack": stack, "version": ver, "python": platform.python_version(),
+            "status": st, "pq": st in PQC_PY_READY, "note": c.get("note", "")}
+
+
+def pqc_probe_python(exe, run_cmd=None, catalog=None):
+    """{path, library, stack, version, python, base_prefix, status} for an interpreter, or None when it
+    doesn't run. -I keeps the probe from importing anything out of the current directory."""
+    run_cmd = run_cmd or run
+    try:
+        rc, out, _ = run_cmd([exe, "-I", "-c", PQC_PY_PROBE], timeout=8)
+    except (OSError, ValueError):
+        return None
+    lines = (out or "").strip().splitlines() if rc == 0 else []
+    if len(lines) < 3:
+        return None
+    stack, ver = pqc_parse_lib_version(lines[0])
+    c = pqc_classify_stack(stack, ver, catalog) if stack else {"status": "unknown"}
+    return {"path": exe, "library": lines[0].strip(), "stack": stack, "version": ver,
+            "python": lines[1].strip(), "base_prefix": lines[2].strip(), "status": c.get("status", "unknown")}
+
+
+def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet=None, min_python=(3, 9)):
+    """(chosen, considered) for the background service. The current interpreter stays unless its TLS
+    library is not post-quantum ready and a candidate is: one that runs, is at least `min_python`, and
+    passes `vet(path)` (a list of problems, checked before the candidate is ever run). Among
+    those, pq-default beats pq-capable, then the newest Python wins. `chosen` is the probe dict of the
+    pick (the current interpreter's when nothing better is found, or None if even that didn't run);
+    `considered` lists every probed candidate with a `skip` reason where it was passed over."""
+    rank = {"pq-default": 2, "pq-capable": 1}
+    cur = pqc_probe_python(current, run_cmd, catalog)
+    considered, best, seen = [], None, {os.path.realpath(current)}
+    if cur and cur["status"] in PQC_PY_READY:
+        return cur, considered
+    for exe in candidates:
+        if not PQC_PY_NAME_RE.search(os.path.basename(exe)):
+            continue
+        real = os.path.realpath(exe)
+        if real in seen or not os.path.isfile(real) or not os.access(real, os.X_OK):
+            continue
+        seen.add(real)
+        # vet BEFORE running it: the installer is root, so probing a user-writable interpreter would
+        # already be the privilege escalation the vet exists to stop
+        problems = list(vet(real) or []) if vet else []
+        if problems:
+            considered.append({"path": real, "status": "unknown", "skip": problems[0]})
+            continue
+        p = pqc_probe_python(real, run_cmd, catalog)
+        if not p:
+            continue
+        considered.append(p)
+        if p["status"] not in PQC_PY_READY:
+            p["skip"] = "TLS library is %s" % p["status"]
+            continue
+        if pqc_version_key(p["python"]) < pqc_version_key(".".join(str(x) for x in min_python)):
+            p["skip"] = "Python %s is older than %s" % (p["python"], ".".join(str(x) for x in min_python))
+            continue
+        key = (rank[p["status"]], pqc_version_key(p["python"]))
+        if best is None or key > best[0]:
+            best = (key, p)
+    return (best[1] if best else cur), considered
+
+
 def pqc_dedup_runtimes(rows):
     """Collapse rows for the same build reached through several paths (a framework's bin/python3 and
     its Python.app binary, say) into one row that lists the other paths under `also`."""
@@ -16359,6 +16435,383 @@ def pqc_openssl_cnf_texts(candidates):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Phase 5: the crypto bill of materials (CBOM). The host's crypto inventory as a CycloneDX 1.6 document:
+# software that does cryptography (libraries, runtimes, OpenSSH) and the cryptographic assets it provides
+# or uses (key-exchange and signature algorithms, protocols, certificates, public-key types). Built only
+# from what the inventory and exposure map already hold: no new collection, no key material, and the
+# destinations this host talked to are left out unless asked for. Where an algorithm is inferred from a
+# library's version (not observed on the wire), the component says so (scouter:pqc:confidence=expected).
+# ---------------------------------------------------------------------------
+PQC_CBOM_SPEC = "1.6"
+PQC_CBOM_MEDIA_TYPE = "application/vnd.cyclonedx+json; version=1.6"
+PQC_CBOM_TLS_DEFAULTS = {               # catalog status -> TLS 1.3 key-exchange groups the stack offers
+    "pq-default": ["X25519MLKEM768", "X25519"],
+    "pq-capable": ["X25519MLKEM768", "X25519"],
+    "pre-standard": ["X25519Kyber768Draft00", "X25519"],
+    "classical": ["X25519"],
+}
+PQC_CBOM_STACKS = {"go": "Go crypto/tls", "java": "Java JSSE", "node": "Node.js", "chrome": "Chrome (BoringSSL)",
+                   "firefox": "Firefox (NSS)", "apple-network": "Apple Network.framework"}
+PQC_CBOM_KEX_PSEUDO = re.compile(r"^(ext-info-[cs]|kex-strict-[cs]-v00@openssh\.com)$")   # protocol flags, not algorithms
+PQC_CBOM_OIDS = {"ML-KEM-512": "2.16.840.1.101.3.4.4.1", "ML-KEM-768": "2.16.840.1.101.3.4.4.2",
+                 "ML-KEM-1024": "2.16.840.1.101.3.4.4.3", "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
+                 "ML-DSA-65": "2.16.840.1.101.3.4.3.18", "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
+                 "X25519": "1.3.101.110", "X448": "1.3.101.111", "Ed25519": "1.3.101.112", "Ed448": "1.3.101.113"}
+PQC_CBOM_CURVES = {"p256": ("secp256r1", 128), "p-256": ("secp256r1", 128), "secp256r1": ("secp256r1", 128),
+                   "ecp256": ("secp256r1", 128), "p384": ("secp384r1", 192), "p-384": ("secp384r1", 192),
+                   "secp384r1": ("secp384r1", 192), "ecp384": ("secp384r1", 192), "p521": ("secp521r1", 256),
+                   "p-521": ("secp521r1", 256), "secp521r1": ("secp521r1", 256), "ecp521": ("secp521r1", 256),
+                   "secp256k1": ("secp256k1", 128)}
+PQC_CBOM_MLKEM_LEVEL = {"512": 1, "768": 3, "1024": 5}
+PQC_CBOM_MLDSA_LEVEL = {"44": 2, "65": 3, "87": 5}
+PQC_CBOM_RSA_LEVEL = ((15360, 256), (7680, 192), (3072, 128), (2048, 112), (1024, 80))   # NIST SP 800-57
+
+
+def pqc_cbom_algorithm(name, use=None):
+    """CycloneDX algorithmProperties (+ oid) for a key-exchange, signature or public-key algorithm name as
+    it appears in TLS groups, SSH kex lists, certificates and SSH key types. Unknown names get
+    primitive 'other' and no security levels: never guess a level."""
+    n = str(name or "")
+    low = n.lower().replace("_", "-")
+    props, oid = {}, PQC_CBOM_OIDS.get(n)
+    m = re.search(r"ml-?kem-?(512|768|1024)", low)
+    if m:
+        props = {"primitive": "kem", "parameterSetIdentifier": m.group(1),
+                 "nistQuantumSecurityLevel": PQC_CBOM_MLKEM_LEVEL[m.group(1)],
+                 "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"]}
+    elif "kyber" in low or "sntrup" in low:      # pre-standard Kyber, NTRU Prime: post-quantum, no NIST level
+        props = {"primitive": "kem", "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"]}
+    elif re.search(r"ml-?dsa-?(44|65|87)", low):
+        lvl = re.search(r"ml-?dsa-?(44|65|87)", low).group(1)
+        props = {"primitive": "signature", "parameterSetIdentifier": lvl,
+                 "nistQuantumSecurityLevel": PQC_CBOM_MLDSA_LEVEL[lvl], "cryptoFunctions": ["sign", "verify"]}
+    elif low.startswith("slh-dsa"):
+        props = {"primitive": "signature", "cryptoFunctions": ["sign", "verify"]}
+    elif "ed25519" in low or "ed448" in low:
+        props = {"primitive": "signature", "curve": "Ed25519" if "25519" in low else "Ed448",
+                 "nistQuantumSecurityLevel": 0, "classicalSecurityLevel": 128 if "25519" in low else 224,
+                 "cryptoFunctions": ["sign", "verify"]}
+    elif "25519" in low or "x448" in low or "curve448" in low:
+        props = {"primitive": "key-agree", "curve": "Curve25519" if "25519" in low else "Curve448",
+                 "nistQuantumSecurityLevel": 0, "classicalSecurityLevel": 128 if "25519" in low else 224,
+                 "cryptoFunctions": ["keygen", "keyderive"]}
+    elif "rsa" in low:
+        bits = re.search(r"rsa(?:-pss)?-(\d{3,5})", low)
+        props = {"primitive": "signature" if use != "kex" else "pke", "nistQuantumSecurityLevel": 0}
+        if bits:
+            props["parameterSetIdentifier"] = bits.group(1)
+            lvl = next((s for b, s in PQC_CBOM_RSA_LEVEL if int(bits.group(1)) >= b), None)
+            if lvl:
+                props["classicalSecurityLevel"] = lvl
+        props["cryptoFunctions"] = ["sign", "verify"] if use != "kex" else ["encrypt", "decrypt"]
+    elif "dsa" in low or "dss" in low:
+        props = {"primitive": "signature", "nistQuantumSecurityLevel": 0, "cryptoFunctions": ["sign", "verify"]}
+    else:
+        curve = next((PQC_CBOM_CURVES[k] for k in sorted(PQC_CBOM_CURVES, key=len, reverse=True) if k in low), None)
+        if curve and ("ecdsa" in low or use == "sig"):
+            props = {"primitive": "signature", "curve": curve[0], "nistQuantumSecurityLevel": 0,
+                     "classicalSecurityLevel": curve[1], "cryptoFunctions": ["sign", "verify"]}
+        elif curve:
+            props = {"primitive": "key-agree", "curve": curve[0], "nistQuantumSecurityLevel": 0,
+                     "classicalSecurityLevel": curve[1], "cryptoFunctions": ["keygen", "keyderive"]}
+        elif "ecdsa" in low or low.startswith("ec "):
+            props = {"primitive": "signature", "nistQuantumSecurityLevel": 0, "cryptoFunctions": ["sign", "verify"]}
+        elif "diffie-hellman" in low or low.startswith("ffdhe") or low.startswith("modp"):
+            props = {"primitive": "key-agree", "nistQuantumSecurityLevel": 0, "cryptoFunctions": ["keyderive"]}
+        else:
+            props = {"primitive": "other"}
+    out = {"assetType": "algorithm", "algorithmProperties": props}
+    if oid:
+        out["oid"] = oid
+    return out
+
+
+def _pqc_cbom_slug(*parts):
+    raw = "|".join(str(p) for p in parts)
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _pqc_cbom_iso(v):
+    """ISO 8601 UTC from an epoch number or a 'YYYY-MM-DD' date; None when unusable."""
+    try:
+        if isinstance(v, (int, float)) and v > 0:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(v))
+        if isinstance(v, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", v):
+            return v + "T00:00:00Z"
+    except (OverflowError, ValueError, OSError):
+        pass
+    return None
+
+
+def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_version=None, home=None,
+             include_destinations=False, now=None, serial=None):
+    """The CycloneDX 1.6 CBOM for one host. `inv` is the Phase 2 inventory, `exposure` the Phase 3 map.
+    `home` is replaced by '~' in paths. Destinations (names and IPs this host connected to) are only
+    included when `include_destinations` is set; otherwise the BOM carries their counts alone."""
+    inv = inv or {}
+    catalog = catalog or PQC_CATALOG
+    now = now if now is not None else time.time()
+    comps, deps, algs = [], {}, {}
+
+    def clean(p):
+        p = str(p or "")
+        if home and (p == home or p.startswith(home.rstrip("/") + "/")):
+            p = "~" + p[len(home.rstrip("/")):]
+        return p
+
+    def props(**kv):
+        out = []
+        for k, v in kv.items():
+            if v is None or v == "" or v == [] or v == {}:
+                continue
+            if isinstance(v, (list, dict)):
+                v = json.dumps(v, sort_keys=True)
+            out.append({"name": "scouter:" + k.replace("__", ":").replace("_", "-"), "value": str(v)[:2000]})
+        return out
+
+    def dep(ref, depends=(), provides=()):
+        d = deps.setdefault(ref, {"ref": ref, "dependsOn": [], "provides": []})
+        for r in depends:
+            if r and r not in d["dependsOn"]:
+                d["dependsOn"].append(r)
+        for r in provides:
+            if r and r not in d["provides"]:
+                d["provides"].append(r)
+
+    def alg(name, use=None):
+        name = str(name or "").strip()
+        if not name:
+            return None
+        ref = "crypto/algorithm/" + re.sub(r"[^A-Za-z0-9.@_-]+", "-", name)
+        if ref not in algs:
+            algs[ref] = {"type": "cryptographic-asset", "bom-ref": ref, "name": name,
+                         "cryptoProperties": pqc_cbom_algorithm(name, use)}
+        return ref
+
+    def add(c):
+        c["properties"] = [p for p in c.get("properties") or []]
+        if not c["properties"]:
+            c.pop("properties")
+        comps.append(c)
+        return c["bom-ref"]
+
+    host_ref = "host"
+    software = []
+
+    def tls_impl(stack, version, status, label, path=None, source=None, note=None, confidence=None, bundled=None):
+        ref = "software/" + (stack or "unknown") + "/" + _pqc_cbom_slug(stack, version, path, bundled)
+        if any(c["bom-ref"] == ref for c in comps):
+            return ref
+        add({"type": "library", "bom-ref": ref, "name": PQC_CBOM_STACKS.get(stack) or _pqc_stack_label(stack),
+             "version": str(version or "unknown"),
+             "description": label,
+             "properties": props(path=clean(path), source=source, bundled_with=bundled, pqc__status=status,
+                                 pqc__note=note, pqc__confidence=confidence or "expected",
+                                 pqc__basis="key-exchange groups inferred from the version (catalog %s)"
+                                 % catalog.get("version"))})
+        provides = [alg(g, "kex") for g in PQC_CBOM_TLS_DEFAULTS.get(status or "", [])]
+        dep(ref, provides=provides)
+        return ref
+
+    for r in inv.get("libraries") or []:
+        ref = tls_impl(r.get("stack"), r.get("version"), r.get("status"), r.get("name"), r.get("path"),
+                       r.get("source"), r.get("note"), r.get("confidence"))
+        software.append(ref)
+    for r in inv.get("runtimes") or []:
+        rv = r.get("runtime_version") or r.get("version")
+        app = "software/runtime/" + _pqc_cbom_slug(r.get("kind"), r.get("name"), r.get("path"))
+        add({"type": "application", "bom-ref": app, "name": str(r.get("name") or r.get("kind") or "runtime"),
+             "version": str(rv or "unknown"),
+             "properties": props(path=clean(r.get("path")), kind=r.get("kind"), tls_library=r.get("lib"),
+                                 pqc__status=r.get("status"), pqc__note=r.get("note"),
+                                 pqc__confidence=r.get("confidence"))})
+        if r.get("stack"):
+            lib = tls_impl(r.get("stack"), r.get("version"), r.get("status"),
+                           "TLS implementation used by %s" % (r.get("name") or r.get("kind")),
+                           None, "bundled", r.get("note"), r.get("confidence"), bundled=r.get("name"))
+            dep(app, depends=[lib])
+        software.append(app)
+
+    ssh = inv.get("ssh") or {}
+    ver = ssh.get("version") or {}
+    if ver.get("openssh"):
+        app = "software/openssh/" + _pqc_cbom_slug(ver.get("openssh"))
+        add({"type": "application", "bom-ref": app, "name": "OpenSSH", "version": str(ver["openssh"]),
+             "properties": props(pqc__status=ssh.get("status"), supported_pq=ssh.get("supported_pq"))})
+        software.append(app)
+        if ver.get("lib_stack"):
+            dep(app, depends=[tls_impl(ver.get("lib_stack"), ver.get("lib_version"), None,
+                                       "%s (linked by OpenSSH)" % _pqc_stack_label(ver.get("lib_stack")),
+                                       bundled="OpenSSH %s" % ver["openssh"])])
+        for side in ("client", "server"):
+            s = ssh.get(side)
+            if not s or not s.get("kex"):
+                continue
+            pref = "crypto/protocol/ssh-" + side
+            refs = [alg(k, "kex") for k in s.get("kex")[:40] if not PQC_CBOM_KEX_PSEUDO.match(str(k))]
+            add({"type": "cryptographic-asset", "bom-ref": pref, "name": "SSH %s key exchange" % side,
+                 "cryptoProperties": {"assetType": "protocol",
+                                      "protocolProperties": {"type": "ssh", "version": "2.0",
+                                                             "cryptoRefArray": [r for r in refs if r]}},
+                 "properties": props(pqc__verdict=s.get("verdict"), preferred=s.get("group"), source=clean(s.get("source")),
+                                     configured=s.get("configured"), pqc__confidence=s.get("confidence"),
+                                     pqc__note=s.get("note"))})
+            dep(app, provides=[pref])
+        for bucket, kinds in sorted((ssh.get("keys") or {}).items()):
+            for ktype, count in sorted((kinds or {}).items()):
+                kref = "crypto/key/ssh-%s/%s" % (bucket, re.sub(r"[^A-Za-z0-9.@_-]+", "-", ktype))
+                add({"type": "cryptographic-asset", "bom-ref": kref, "name": "%s public keys (%s)" % (ktype, bucket.replace("_", " ")),
+                     "cryptoProperties": {"assetType": "related-crypto-material",
+                                          "relatedCryptoMaterialProperties": {"type": "public-key",
+                                                                              "algorithmRef": alg(ktype, "sig")}},
+                     "properties": props(count=count, location=bucket)})
+                dep(app, depends=[kref])
+
+    certs = list(inv.get("certificates") or [])
+    for c in certs:
+        sha = str(c.get("sha256") or "")
+        cref = "crypto/certificate/" + (sha[:16] or _pqc_cbom_slug(c.get("subject"), c.get("not_after")))
+        if any(x["bom-ref"] == cref for x in comps):
+            continue
+        key_name = c.get("key_alg") or "unknown"
+        if key_name in ("RSA", "RSA-PSS") and c.get("key_bits"):
+            key_name = "%s-%d" % (key_name, c["key_bits"])
+        elif key_name == "EC":
+            key_name = "EC %s" % (c.get("curve") or "unknown curve")
+        kref = cref + "/public-key"
+        add({"type": "cryptographic-asset", "bom-ref": kref, "name": "Public key of %s" % (c.get("subject") or sha[:16]),
+             "cryptoProperties": {"assetType": "related-crypto-material",
+                                  "relatedCryptoMaterialProperties": dict(
+                                      {"type": "public-key", "algorithmRef": alg(key_name, "sig")},
+                                      **({"size": int(c["key_bits"])} if c.get("key_bits") else {}))}})
+        cp = {"subjectName": str(c.get("subject") or ""), "issuerName": str(c.get("issuer") or ""),
+              "certificateFormat": "X.509", "subjectPublicKeyRef": kref}
+        if c.get("sig_alg"):
+            cp["signatureAlgorithmRef"] = alg(c["sig_alg"], "sig")
+        for k, src in (("notValidBefore", "not_before"), ("notValidAfter", "not_after")):
+            iso = _pqc_cbom_iso(c.get(src))
+            if iso:
+                cp[k] = iso
+        comp = {"type": "cryptographic-asset", "bom-ref": cref, "name": str(c.get("subject") or "certificate " + sha[:16]),
+                "cryptoProperties": {"assetType": "certificate", "certificateProperties": cp},
+                "properties": props(source=c.get("source"), label=c.get("label"), pqc__quantum=c.get("quantum"),
+                                    pqc__valid_past_2030=c.get("past_deprecation") or None, weak=c.get("weak") or None,
+                                    self_signed=c.get("self_signed") or None, exposed=c.get("exposed"),
+                                    dns_names=(c.get("dns_names") or [])[:20])}
+        if re.match(r"^[0-9a-fA-F]{64}$", sha):
+            comp["hashes"] = [{"alg": "SHA-256", "content": sha.lower()}]
+        add(comp)
+        dep(host_ref, depends=[cref])
+
+    for r in inv.get("listeners") or []:
+        svc = r.get("service") or "tls"
+        lref = "crypto/protocol/listener-%s-%s" % (svc, r.get("port"))
+        refs = [alg(r.get("group"), "kex")] if r.get("group") else []
+        pp = {"type": "ssh" if svc == "ssh" else "tls"}
+        if svc == "ssh":
+            pp["version"] = "2.0"
+        elif r.get("tls13"):
+            pp["version"] = "1.3"
+        if refs:
+            pp["cryptoRefArray"] = refs
+        add({"type": "cryptographic-asset", "bom-ref": lref,
+             "name": "%s server on port %s" % ("SSH" if svc == "ssh" else "TLS", r.get("port")),
+             "cryptoProperties": {"assetType": "protocol", "protocolProperties": pp},
+             "properties": props(port=r.get("port"), processes=r.get("processes"), exposed=r.get("exposed"),
+                                 pqc__verdict=r.get("verdict"), pqc__confidence=r.get("confidence"),
+                                 pqc__note=r.get("note"))})
+        cert = r.get("cert") or {}
+        if cert.get("sha256"):
+            dep(lref, depends=["crypto/certificate/" + str(cert["sha256"])[:16]])
+        dep(host_ref, depends=[lref])
+
+    for v in inv.get("vpn") or []:
+        vref = "crypto/protocol/vpn-%s-%s" % (v.get("kind") or "vpn", _pqc_cbom_slug(v.get("name"), v.get("path")))
+        refs = []
+        if v.get("kind") == "wireguard":
+            refs = [alg("X25519", "kex")]
+        for p in v.get("proposals") or []:
+            for tok in re.split(r"[-,+_ ]", str(p).lower()):
+                m = re.match(r"^(mlkem(?:512|768|1024)|x25519|x448|curve25519|ecp(?:256|384|521)|modp\d{4})$", tok)
+                if m:
+                    name = {"x25519": "X25519", "curve25519": "X25519", "x448": "X448"}.get(tok) or (
+                        tok.replace("mlkem", "ML-KEM-") if tok.startswith("mlkem") else tok)
+                    r = alg(name, "kex")
+                    if r not in refs:
+                        refs.append(r)
+        pp = {"type": "ike" if v.get("kind") == "ipsec" else "other"}
+        if refs:
+            pp["cryptoRefArray"] = refs
+        add({"type": "cryptographic-asset", "bom-ref": vref,
+             "name": "%s %s" % ("WireGuard" if v.get("kind") == "wireguard" else "IPsec/IKE", v.get("name") or ""),
+             "cryptoProperties": {"assetType": "protocol", "protocolProperties": pp},
+             "properties": props(path=clean(v.get("path")), pqc__status=v.get("status"), pqc__note=v.get("note"),
+                                 peers=v.get("peers"), peers_with_psk=v.get("peers_with_psk"),
+                                 pqc__confidence=v.get("confidence"))})
+        dep(host_ref, depends=[vref])
+
+    for s in inv.get("safe") or []:
+        sref = "crypto/algorithm/at-rest-" + _pqc_cbom_slug(s.get("name"), s.get("detail"))
+        detail = str(s.get("detail") or "")
+        ap = {"primitive": "block-cipher" if "aes" in detail.lower() else "unknown"}
+        add({"type": "cryptographic-asset", "bom-ref": sref, "name": "%s (%s)" % (s.get("name"), detail) if detail else str(s.get("name")),
+             "cryptoProperties": {"assetType": "algorithm", "algorithmProperties": ap},
+             "properties": props(pqc__status=s.get("status"), pqc__note=s.get("note"), context="data at rest")})
+        dep(host_ref, depends=[sref])
+
+    exp = exposure or {}
+    services = []
+    if include_destinations:
+        for r in (exp.get("rows") or [])[:PQC_EXPOSURE_ROWS]:
+            srv, cli = r.get("server") or {}, r.get("client") or {}
+            sref = "service/" + _pqc_cbom_slug(r.get("proto"), r.get("ip"), r.get("port"), r.get("dest"))
+            if any(x["bom-ref"] == sref for x in services):
+                continue
+            services.append({"bom-ref": sref, "name": "%s:%s" % (r.get("dest") or r.get("ip"), r.get("port")),
+                             "properties": props(destination=r.get("dest"), ip=r.get("ip"), port=r.get("port"),
+                                                 protocol=r.get("kind"), internal=r.get("internal"),
+                                                 process=r.get("process"), pqc__outcome=r.get("outcome"),
+                                                 pqc__server_verdict=srv.get("verdict"), pqc__server_group=srv.get("group"),
+                                                 pqc__client=cli.get("name"), pqc__client_status=cli.get("status"),
+                                                 connections=r.get("volume"), last_seen=_pqc_cbom_iso(r.get("last_seen")))})
+            if srv.get("group"):
+                alg(srv["group"], "kex")
+
+    comps.extend(sorted(algs.values(), key=lambda c: c["bom-ref"]))
+    dep(host_ref, depends=software)
+    meta_props = props(pqc__catalog_version=catalog.get("version"),
+                       pqc__inventory_collected=_pqc_cbom_iso(inv.get("collected_at")),
+                       pqc__exposure_generated=_pqc_cbom_iso(exp.get("generated")),
+                       pqc__exposure_headline=exp.get("headline"), pqc__exposure_counts=exp.get("counts"),
+                       pqc__exposure_destinations=exp.get("destinations"),
+                       pqc__destinations_included="true" if include_destinations else "false",
+                       pqc__inventory_errors=len(inv.get("errors") or []) or None)
+    host_comp = {"type": "device", "bom-ref": host_ref, "name": str(host or "host")}
+    if os_name:
+        host_comp["properties"] = props(os=os_name)
+    bom = {"bomFormat": "CycloneDX", "specVersion": PQC_CBOM_SPEC,
+           "serialNumber": serial or "urn:uuid:%s" % uuid.uuid4(), "version": 1,
+           "metadata": {"timestamp": _pqc_cbom_iso(now),
+                        "tools": {"components": [{"type": "application", "name": "Scouter",
+                                                  "version": str(agent_version or "unknown"),
+                                                  "description": "Scouter quantum-readiness CBOM export"}]},
+                        "component": host_comp, "properties": meta_props},
+           "components": comps,
+           "dependencies": []}
+    if services:
+        bom["services"] = services
+    for d in deps.values():
+        out = {"ref": d["ref"]}
+        if d["dependsOn"]:
+            out["dependsOn"] = d["dependsOn"]
+        if d["provides"]:
+            out["provides"] = d["provides"]
+        bom["dependencies"].append(out)
+    return bom
+
+
+
 class PQCCollector:
     """Quantum-readiness collector: the probe cache (Phase 1), the host crypto inventory (Phase 2, every
     6 hours), the quantum-exposed traffic map (Phase 3, every cycle), and findings plus the downgrade
@@ -16680,6 +17133,17 @@ class PQCCollector:
                 "downgrades_active": sum(1 for d in self.downgrades if d.get("active")),
                 "inventory_at": (self.inventory or {}).get("collected_at"), "exposure_at": exp.get("generated"),
                 "last_run": self.last_run}
+
+    def cbom(self, include_destinations=False):
+        """The CycloneDX 1.6 CBOM (Phase 5) from the latest inventory and exposure map. None when the
+        feature is off or the first inventory hasn't finished."""
+        if not self.enabled or not self.inventory:
+            return None
+        mac = platform.mac_ver()[0]
+        return pqc_cbom(self.inventory, self.exposure, self.catalog, host=socket.gethostname(),
+                        os_name=("macOS " + mac) if mac else "%s %s" % (platform.system(), platform.release()),
+                        agent_version=__version__, home=os.path.expanduser("~"),
+                        include_destinations=include_destinations)
 # <<< PQC core
 
 
@@ -21236,6 +21700,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         "euid": euid,
         "privilege": "full" if euid == 0 else "user",
         "sig_enabled": not no_sig,
+        "agent_tls": pqc_self_tls(),
         "hash_enabled": bool(enrich and enrich.hash.enabled),
         "vt": ({"enabled": True, "scan_baseline": enrich.scan_baseline, **enrich.vt.stats()}
                if (enrich and enrich.vt.enabled) else {"enabled": False}),
@@ -25184,6 +25649,31 @@ def make_handler(cache):
                 # Whitelisted read-only for the Mesh (verdicts, versions and destinations; never key material).
                 pqcc = getattr(cache, "pqc", None)
                 self._send_json(pqcc.detail() if pqcc else {"enabled": False})
+            elif path == "/api/cbom":
+                # Quantum readiness, Phase 5: the host's crypto bill of materials as CycloneDX 1.6 JSON.
+                # Whitelisted read-only for the Mesh like /api/pqc (same data; never key material).
+                # ?destinations=1 adds the destinations this host connected to; ?download=1 names a file.
+                pqcc = getattr(cache, "pqc", None)
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if not pqcc or not pqcc.enabled:
+                    self._send_json({"ok": False, "error": "quantum readiness is turned off (--no-pqc)"}, status=404)
+                else:
+                    bom = pqcc.cbom(include_destinations=(q.get("destinations") or ["0"])[0] == "1")
+                    if bom is None:
+                        self._send_json({"ok": False, "error": "the first quantum-readiness scan hasn't finished yet"},
+                                        status=503)
+                    else:
+                        body = json.dumps(bom, indent=1).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", PQC_CBOM_MEDIA_TYPE)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        if (q.get("download") or ["0"])[0] == "1":
+                            fn = "scouter-cbom-%s-%s.cdx.json" % (re.sub(r"[^A-Za-z0-9.-]+", "-", socket.gethostname())[:60],
+                                                                  time.strftime("%Y%m%d"))
+                            self.send_header("Content-Disposition", 'attachment; filename="%s"' % fn)
+                        self.end_headers()
+                        self.wfile.write(body)
             elif path == "/api/dns":
                 # P3a: DNS-query collection status + recent dedup'd queries (and the tunnelling/DGA
                 # anomalies). Whitelisted read-only; status names the source (or 'none' — never silent).
@@ -27743,7 +28233,7 @@ class MeshReporter:
                       "/api/alert-history", "/api/ai-analysis", "/api/health", "/api/sensors",
                       "/api/export", "/api/ioc-feeds", "/api/geoip", "/api/respond", "/api/ai",
                       "/api/auth-map", "/api/vulns",
-                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc",
+                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc", "/api/cbom",
                       "/api/agent-access-summary"}   # + AI surface, AI-audit COUNTS (never /api/ai-audit excerpts), AI SESSION forensics (full, operator monitoring), DNS status/recent & Agent-Access counts
     VIEW_MAX_BYTES = 6 * 1024 * 1024          # cap a relayed view body (stays under the mesh ingest cap)
     # POST endpoints the mesh may drive on demand for REMOTE MANAGEMENT — only when the operator opted
@@ -30572,7 +31062,7 @@ def staged_update_health_watch(d, expected_sha, health_ok, reexec_cb=None,
 
 SERVICE_CONTROL_FLAGS = {"--install-service", "--uninstall-service", "--service-status",
                          "--restart-service", "--purge", "--force", "--yes", "--no-migrate",
-                         "--allow-unsafe-python", "--daemon", "--no-open"}
+                         "--allow-unsafe-python", "--keep-python", "--daemon", "--no-open"}
 SERVICE_CONTROL_VALUE_FLAGS = {"--service-root"}
 # A unit file is world-readable (and `systemctl cat` shows it to anyone), so secrets never go in it.
 SERVICE_SECRET_FLAGS = {"--mesh-token": "mesh-token"}
@@ -30974,6 +31464,34 @@ def _svc_ledger_label(entry):
     return ("%s %s" % (entry.get("label") or entry.get("action") or "action", ("(" + what + ")") if what else "")).strip()
 
 
+# Where the installer looks for a Python whose TLS library is post-quantum ready (PQC Phase 6)
+SERVICE_PY_GLOBS = ("/usr/bin/python3*", "/usr/local/bin/python3*", "/opt/python*/bin/python3*")
+
+
+def svc_python_candidates():
+    out = []
+    for g in SERVICE_PY_GLOBS:
+        out.extend(sorted(glob.glob(g)))                # the picker ranks them; order only breaks ties
+    return out
+
+
+def svc_choose_python(current, inst, keep=False, candidates=None, run_cmd=None):
+    """(python, message) for the service. Keeps `current` when asked to, when its own TLS library is
+    post-quantum ready, or when no root-owned Python that is turns up."""
+    if keep:
+        return current, None
+    pick, considered = pqc_pick_service_python(
+        current, svc_python_candidates() if candidates is None else candidates, run_cmd=run_cmd,
+        vet=lambda p: inst.check_interpreter(p)[0])
+    if not pick or os.path.realpath(pick["path"]) == os.path.realpath(current):
+        if pick and pick["status"] not in PQC_PY_READY:
+            return current, ("%s (%s) has no post-quantum key exchange and no root-owned Python with "
+                             "OpenSSL 3.5+ was found; the service keeps it" % (current, pick.get("library") or "?"))
+        return current, None
+    return (pick["path"], "using %s (Python %s, %s) — its TLS library is post-quantum ready; pass "
+                          "--keep-python to keep %s" % (pick["path"], pick["python"], pick["library"], current))
+
+
 def service_install(args, argv):
     inst = ServiceInstaller(root=args.service_root, yes=args.yes, port=args.port)
     say = inst.say
@@ -30987,7 +31505,9 @@ def service_install(args, argv):
             say("    Run the agent under your init system of choice instead:  python3 agent.py --daemon")
             return 1
     say("%s — background service" % PRODUCT)
-    python = os.path.realpath(sys.executable)
+    python, why = svc_choose_python(os.path.realpath(sys.executable), inst, keep=args.keep_python)
+    if why:
+        say("  • python:   " + why)
     problems, cautions = inst.check_interpreter(python)
     if problems and not args.allow_unsafe_python:
         say("  ✗ refusing to run %s as root:" % python)
@@ -31183,6 +31703,9 @@ def main():
                           "this folder's state and stored secrets")
     svc.add_argument("--allow-unsafe-python", action="store_true",
                      help="install even if the Python interpreter is modifiable by a non-root user")
+    svc.add_argument("--keep-python", action="store_true",
+                     help="with --install-service: run the service on this Python even when a root-owned "
+                          "one with a post-quantum-ready TLS library (OpenSSL 3.5+) is installed")
     svc.add_argument("--service-root", default="", metavar="DIR", help=argparse.SUPPRESS)
     svc.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--interval", type=int, default=3, help="min seconds between snapshots")

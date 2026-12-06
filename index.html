@@ -1473,6 +1473,31 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
         <div id="vtqBody"></div>
       </div>
     </div>
+    <div id="cbomDlg" class="modal" style="display:none" onclick="if(event.target===this)pqcCbomClose()">
+      <div class="modalpanel">
+        <div class="modalhd"><b>Export Crypto Bill of Materials</b>
+          <span style="flex:1"></span>
+          <button class="btn" onclick="pqcCbomClose()">✕</button></div>
+        <div style="padding:12px 14px 14px;font-size:13px;line-height:1.5">
+          <p style="margin:0 0 8px">A <b>CycloneDX 1.6</b> file listing this host’s cryptography: TLS libraries and runtimes,
+            OpenSSH and its key exchange, the host’s own TLS and SSH listeners, certificates, VPN configs, public-key
+            types, and the key-exchange and signature algorithms behind them, each with its quantum-readiness status.
+            Give it to an auditor or load it into any tool that reads CycloneDX.</p>
+          <p class="hint" style="margin:0 0 10px">Never included: private keys or any key material. Paths in your home folder
+            are shortened to <code>~</code>. Algorithms a library offers are inferred from its version and marked
+            <code>expected</code>.</p>
+          <label style="display:flex;gap:8px;align-items:flex-start;margin:0 0 12px;cursor:pointer">
+            <input type="checkbox" id="cbomDest" style="margin-top:3px">
+            <span>Include the destinations this host connected to in the last 7 days (names, IP addresses, ports,
+              programs and each connection’s post-quantum outcome). Leave this off if you’ll share the file outside
+              your organization.</span></label>
+          <div style="display:flex;gap:10px;align-items:center;justify-content:flex-end">
+            <span class="hint" id="cbomMsg"></span>
+            <button class="btn" onclick="pqcCbomClose()">Cancel</button>
+            <button class="btn pri" id="cbomGo" onclick="pqcCbomDownload()">Download</button></div>
+        </div>
+      </div>
+    </div>
     <div id="vrLog" class="modal" style="display:none" onclick="if(event.target===this)vrLogClose()">
       <div class="modalpanel">
         <div class="modalhd"><b>🦖 Velociraptor — Output</b><span id="vrLogSub" class="hint"></span>
@@ -3949,6 +3974,21 @@ function pqcRescan(){
     else if(d&&!d.managed) alert((d&&d.error)||'Rescan failed');
   }).catch(()=>{});
 }
+function pqcCbomOpen(){ const m=document.getElementById('cbomDlg'); if(!m) return; document.getElementById('cbomMsg').textContent=''; m.style.display='flex'; }
+function pqcCbomClose(){ const m=document.getElementById('cbomDlg'); if(m) m.style.display='none'; }
+function pqcCbomDownload(){
+  const dest=document.getElementById('cbomDest').checked, msg=document.getElementById('cbomMsg'), go=document.getElementById('cbomGo');
+  msg.textContent='Building…'; go.disabled=true;
+  fetch('/api/cbom?download=1&destinations='+(dest?'1':'0')).then(r=>{
+    if(!r.ok) return r.json().then(d=>{ throw new Error((d&&d.error)||('HTTP '+r.status)); });
+    const cd=r.headers.get('Content-Disposition')||'', m=cd.match(/filename="([^"]+)"/);
+    return r.blob().then(b=>[b, m?m[1]:'scouter-cbom.cdx.json']);
+  }).then(([b,name])=>{
+    const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download=name;
+    document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    go.disabled=false; pqcCbomClose();
+  }).catch(e=>{ msg.textContent=e.message||String(e); go.disabled=false; });
+}
 function pqcReprobe(i){
   const r=PQC_VIEW[i]; if(!r) return;
   const k=r.ip+'|'+r.port+'|'+r.kind; PQC_REPROBING[k]=Date.now(); pqcDraw();
@@ -3987,6 +4027,7 @@ function pqcDraw(){
      '<div class="hint" style="margin-top:2px;max-width:720px">Which connections from this host can agree a post-quantum (ML-KEM) key exchange today. Traffic recorded now under classical key exchange can be decrypted later by a quantum computer (“harvest now, decrypt later”). These are posture findings; only a downgrade raises an alert.</div></div>';
   h+='<div style="display:flex;gap:10px;align-items:center"><span class="hint" style="text-align:right;white-space:nowrap">Inventory '+esc(vAgo(st.inventory_at))+
      ' · traffic map '+esc(vAgo(st.exposure_at))+'<br>Catalog '+esc(st.catalog_version||'—')+(st.probe_enabled===false?' · outbound probes off':'')+'</span>'+
+     '<button class="btn" onclick="pqcCbomOpen()"'+(st.inventory_at?' title="Download a CycloneDX 1.6 crypto bill of materials"':' disabled title="Available after the first inventory"')+'>Export CBOM</button>'+
      '<button class="btn" onclick="pqcRescan()"'+(st.busy?' disabled':'')+'>'+(st.busy?'Scanning…':'Rescan')+'</button></div></div>';
   if(!st.inventory_at && !st.exposure_at){ h+='<div class="empty-big">The first scan runs shortly after launch: it inventories this host’s crypto libraries, SSH and listeners, then maps the last 7 days of outbound traffic.</div>'; box.innerHTML=h; return; }
   // active downgrades
@@ -4842,7 +4883,7 @@ function authRenderTable(){
 // States: ok (healthy) · warn (degraded/partial) · blind (should be on but can't — privilege gap) · off (disabled by flag)
 function sensorCards(m){
   const root = m.privilege==='full', cards=[];
-  const push=(group,name,state,stat,note)=>cards.push({group,name,state,stat,note});
+  const push=(group,name,state,stat,note,advisory)=>cards.push({group,name,state,stat,note,advisory:!!advisory});
 
   // Real-time telemetry
   const c=m.counts||{}, cs=m.collect_seconds||0;
@@ -4933,6 +4974,17 @@ function sensorCards(m){
   if(g.enabled) push('Enrichment','IP geolocation / ASN','ok','active','Annotating outbound IPs with country & ASN.');
   else push('Enrichment','IP geolocation / ASN','off','—','Disabled with --no-geo.');
 
+  // The agent's own TLS stack (feeds, VirusTotal, update checks): advisory, so it never lights the badge
+  const at=m.agent_tls;
+  if(at&&at.library){
+    const lib=String(at.library).split(/\s+/).slice(0,2).join(' '), py=at.python?'Python '+at.python:'Python';
+    const SL={'pq-default':'post-quantum by default','pq-capable':'post-quantum capable','pre-standard':'pre-standard Kyber only','classical':'classical only'};
+    const note=at.status==='pq-default'?`${py}'s own connections (threat feeds, VirusTotal, update checks) use hybrid post-quantum key exchange.`
+      :at.status==='pq-capable'?`${lib} supports post-quantum key exchange but doesn't offer it first, so most of ${py}'s connections stay classical.`
+      :`${py} is built against ${lib}, which has no standard post-quantum key exchange, so the agent's own connections are classical. Run it on Python 3.14 from python.org or Homebrew (OpenSSL 3.5+). --install-service moves the background service to a root-owned one (python.org) automatically.`;
+    push('Enrichment','Agent TLS library', at.pq?'ok':'warn', `${lib} · ${SL[at.status]||'not in the catalog'}`, note, true);
+  }
+
   // Detection & storage
   const r=m.rules||{};
   if(r.enabled){
@@ -4958,7 +5010,7 @@ function sensorTally(cards){ const t={ok:0,warn:0,blind:0,off:0}; cards.forEach(
 function updateSensorBadge(){
   const b=document.getElementById('senBadge'); if(!b) return;
   const m=raw&&raw.meta; if(!m){ b.style.display='none'; return; }
-  const t=sensorTally(sensorCards(m)), n=t.blind+t.warn;
+  const t=sensorTally(sensorCards(m).filter(c=>!c.advisory)), n=t.blind+t.warn;
   if(n){ b.textContent=n; b.style.display=''; b.classList.toggle('crit', t.blind>0); }
   else b.style.display='none';
 }

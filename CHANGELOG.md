@@ -105,6 +105,31 @@ agents, versioned independently.
     opens PQC Coverage. These findings stay out of the CVE totals.
   - The tab's badge counts medium findings plus active downgrades, and rolls up to Exposure
     Management.
+- **Quantum readiness, part 5: Crypto bill of materials (CBOM).** Both agents. An "Export CBOM" button
+  on the PQC Coverage tab downloads the host's crypto inventory as a CycloneDX 1.6 CBOM
+  (`scouter-cbom-<host>-<date>.cdx.json`), the format OMB M-26-15 asks agencies to inventory in.
+  - **Components:** Crypto libraries and the algorithms they provide; runtimes, each linked to the TLS
+    library it uses; OpenSSH client and server as SSH protocol assets; SSH key types by count;
+    certificates with their public keys, signature algorithms and validity; the host's own TLS and SSH
+    listeners, each linked to its certificate; VPN tunnels and their proposals; and FileVault or LUKS
+    as safe at-rest encryption.
+  - Each algorithm carries its CycloneDX primitive, crypto functions and NIST quantum security level
+    (0 for RSA, ECDSA and X25519; 1, 3 or 5 for ML-KEM and ML-DSA), so other CBOM tools can rank it.
+  - Destinations are left out by default. A checkbox adds the outbound traffic map as services; it
+    lists the servers this host talks to, so think before sharing that file.
+  - Home folder paths are shortened to `~`. No key material is ever included.
+  - New endpoint: `GET /api/cbom` (`?download=1` for the file, `?destinations=1` to include
+    destinations). The Mesh can read it.
+- **Quantum readiness, part 6: The agent's own TLS stack.** Both agents.
+  - **Sensor Health:** A new "Agent TLS library" card shows the library the agent itself uses for
+    threat feeds, VirusTotal and update checks, and whether it does post-quantum key exchange. It is
+    advisory, so a classical library doesn't light the Sensor Health badge.
+  - **`--install-service` prefers a post-quantum-ready Python.** When the Python running the installer
+    has a classical TLS library, the installer looks for a root-owned Python built against OpenSSL 3.5
+    or later (python.org or `/usr/local` on macOS; the system Python and `/usr/local` or `/opt` on
+    Linux) and runs the service on it. Each candidate passes the existing root-ownership check before
+    it is ever run, so a user-writable Python is never executed as root. The installer says which
+    Python it chose and why. `--keep-python` keeps the current one.
 
 ### Changed
 

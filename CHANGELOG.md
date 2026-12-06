@@ -73,6 +73,24 @@ agents, versioned independently.
   - The headline, the top three harvestable connections and the ranked rows are served in `/api/pqc`
     and kept across restarts.
 
+### Changed
+
+- **Grouped console tabs.** Both agents. The tab bar had grown to 15 tabs, so they now sit in groups.
+  Pick a group in the top row and its tabs open in a row underneath.
+  - **Detection & Response:** Alerts, Investigations, Event Timeline, Process Tree, Authentications,
+    Node Graph.
+  - **DE&TH (Detection Engineering & Threat Hunting):** Hunt, Detections, Response Actions, ATT&CK
+    Coverage.
+  - **Exposure Management:** Vulnerabilities, AI Surface.
+  - **Threat Intelligence:** Threat Group Graph.
+  - **Sensor Health** and **Metrics** stay as single tabs.
+  - Each group remembers the tab you last used in it.
+  - A group shows the total of its tabs' badges, so open investigations and AI Surface exposures stay
+    visible while another group is open.
+  - Renamed tabs: Response is now Response Actions, ATT&CK is now ATT&CK Coverage, Sensors is now
+    Sensor Health and Threat Groups is now Threat Group Graph. Search (⌘K) "Go to" uses the new names
+    and still finds the old ones.
+
 ### Fixed
 
 - **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps

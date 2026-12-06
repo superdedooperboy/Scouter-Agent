@@ -445,6 +445,20 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .tabs button{flex:0 0 auto;background:var(--chip);color:var(--muted);border:1px solid var(--line);
     padding:6px 12px;border-radius:7px;cursor:pointer;font-size:12.5px;font-weight:600;white-space:nowrap}
   .tabs button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+  /* Tab groups: the parent row (.tabs) holds the groups plus the standalone tabs; the selected group's
+     constituent tabs show on their own row (.subtabs) underneath, right-aligned under the parents. */
+  .tabs button .tgcaret{display:inline-block;margin-left:6px;font-size:10px;opacity:.7;transition:transform .15s}
+  .tabs button.tgroup.on .tgcaret{transform:rotate(180deg)}
+  .subtabs{order:2;flex-basis:100%;display:flex;justify-content:flex-end;min-width:0}
+  .subtabs:empty,.subtabs.none{display:none}
+  .tsub{display:flex;gap:2px;flex-wrap:wrap;justify-content:flex-end;padding:2px;border-radius:8px;
+    background:var(--lift-sm);border:1px solid var(--line)}
+  .tsub button{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid transparent;
+    padding:4px 11px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap}
+  .tsub button:hover{color:var(--txt);background:var(--lift)}
+  .tsub button.on{color:var(--txt);background:var(--chip);border-color:var(--accent)}
+  .tabs button:focus-visible,.tsub button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  @media (prefers-reduced-motion:reduce){.tabs button .tgcaret{transition:none}}
   .btn{background:var(--chip);color:var(--txt);border:1px solid var(--line);border-radius:7px;
     padding:6px 11px;cursor:pointer;font-size:12px;font-weight:600}
   .btn:hover{border-color:var(--accent)}
@@ -959,22 +973,37 @@ header{box-shadow:var(--hdr-shadow);color:var(--txt)}
       <span class="pill" id="verPill" title="Version" onclick="onVerClick()" style="cursor:pointer">v…</span>
     </div>
     <div class="grow"></div>
-    <div class="tabs">
-      <button id="tabAlerts" class="on" onclick="showTab('alerts')">Alerts</button>
-      <button id="tabIncidents" onclick="showTab('incidents')">Investigations<span id="incBadge" class="tabbadge" style="display:none"></span></button>
-      <button id="tabHunt" onclick="showTab('hunt')">Hunt</button>
-      <button id="tabTree" onclick="showTab('tree')">Process Tree</button>
-      <button id="tabAuth" onclick="showTab('auth')">Authentications</button>
-      <button id="tabTimeline" onclick="showTab('timeline')">Event Timeline</button>
-      <button id="tabDetections" onclick="showTab('detections')">Detections</button>
-      <button id="tabResponse" onclick="showTab('response')">Response</button>
-      <button id="tabSensors" onclick="showTab('sensors')">Sensors<span id="senBadge" class="tabbadge" style="display:none"></span></button>
+    <div class="tabs" role="tablist" aria-label="Views">
+      <button id="tgDR" class="tgroup on" onclick="showGroup('dr')" aria-controls="tsubDR">Detection &amp; Response<span id="tgBadgeDR" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgDETH" class="tgroup" onclick="showGroup('deth')" aria-controls="tsubDETH" title="Detection Engineering &amp; Threat Hunting">DE&amp;TH<span id="tgBadgeDETH" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgEXP" class="tgroup" onclick="showGroup('exp')" aria-controls="tsubEXP">Exposure Management<span id="tgBadgeEXP" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgTI" class="tgroup" onclick="showGroup('ti')" aria-controls="tsubTI">Threat Intelligence<span id="tgBadgeTI" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tabSensors" onclick="showTab('sensors')">Sensor Health<span id="senBadge" class="tabbadge" style="display:none"></span></button>
       <button id="tabMetrics" onclick="showTab('metrics')">Metrics</button>
-      <button id="tabVulns" onclick="showTab('vulns')">Vulnerabilities</button>
-      <button id="tabAiSurface" onclick="showTab('aisurface')">AI Surface<span id="aiSurfBadge" class="tabbadge" style="display:none"></span></button>
-      <button id="tabGraph" onclick="showTab('graph')">Node Graph</button>
-      <button id="tabAttack" onclick="showTab('attack')">ATT&amp;CK</button>
-      <button id="tabGroups" onclick="showTab('groups')">Threat Groups</button>
+    </div>
+    <!-- Constituent tabs of the selected group; standalone tabs (Sensor Health, Metrics) have none. -->
+    <div class="subtabs" id="subtabs">
+      <div class="tsub" id="tsubDR" data-g="dr">
+        <button id="tabAlerts" class="on" onclick="showTab('alerts')">Alerts</button>
+        <button id="tabIncidents" onclick="showTab('incidents')">Investigations<span id="incBadge" class="tabbadge" style="display:none"></span></button>
+        <button id="tabTimeline" onclick="showTab('timeline')">Event Timeline</button>
+        <button id="tabTree" onclick="showTab('tree')">Process Tree</button>
+        <button id="tabAuth" onclick="showTab('auth')">Authentications</button>
+        <button id="tabGraph" onclick="showTab('graph')">Node Graph</button>
+      </div>
+      <div class="tsub" id="tsubDETH" data-g="deth" style="display:none">
+        <button id="tabHunt" onclick="showTab('hunt')">Hunt</button>
+        <button id="tabDetections" onclick="showTab('detections')">Detections</button>
+        <button id="tabResponse" onclick="showTab('response')">Response Actions</button>
+        <button id="tabAttack" onclick="showTab('attack')">ATT&amp;CK Coverage</button>
+      </div>
+      <div class="tsub" id="tsubEXP" data-g="exp" style="display:none">
+        <button id="tabVulns" onclick="showTab('vulns')">Vulnerabilities</button>
+        <button id="tabAiSurface" onclick="showTab('aisurface')">AI Surface<span id="aiSurfBadge" class="tabbadge" style="display:none"></span></button>
+      </div>
+      <div class="tsub" id="tsubTI" data-g="ti" style="display:none">
+        <button id="tabGroups" onclick="showTab('groups')">Threat Group Graph</button>
+      </div>
     </div>
     <button class="btn mobtab" onclick="toggleAside('left')">☰</button>
     <button class="btn mobtab" onclick="toggleAside('right')">ℹ</button>
@@ -3108,8 +3137,40 @@ function restorePanes(){
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', restorePanes); else restorePanes();
 
 // ---- tabs / meta ----
+// Tab groups: each parent expands to its constituent tabs; Sensor Health and Metrics stand alone.
+const TAB_GROUPS={dr:['alerts','incidents','timeline','tree','auth','graph'],deth:['hunt','detections','response','attack'],
+  exp:['vulns','aisurface'],ti:['groups']};
+const TG_IDS={dr:'DR',deth:'DETH',exp:'EXP',ti:'TI'};
+const tgLast={};   // last-used child per group, so re-opening a group returns to where you were
+function tabGroupOf(t){ for(const g in TAB_GROUPS) if(TAB_GROUPS[g].includes(t)) return g; return null; }
+function showGroup(g){ const kids=TAB_GROUPS[g]; if(!kids) return; showTab(tgLast[g]&&kids.includes(tgLast[g])?tgLast[g]:kids[0]); }
+function syncTabGroups(t){
+  const cur=tabGroupOf(t); if(cur) tgLast[cur]=t;
+  for(const g in TG_IDS){
+    const on=g===cur, b=document.getElementById('tg'+TG_IDS[g]), row=document.getElementById('tsub'+TG_IDS[g]);
+    if(b){ b.classList.toggle('on',on); b.setAttribute('aria-expanded',on?'true':'false'); }
+    if(row) row.style.display=on?'':'none';
+  }
+  const st=document.getElementById('subtabs'); if(st) st.classList.toggle('none',!cur);
+  if(typeof syncHeaderH==='function') syncHeaderH();   // header height changes when the sub-row shows/hides
+}
+// A parent shows the total of its children's badges (critical if any child is), so a count on
+// Investigations or AI Surface is still visible while another group is open.
+function syncGroupBadges(){
+  for(const g in TG_IDS){
+    const pb=document.getElementById('tgBadge'+TG_IDS[g]), row=document.getElementById('tsub'+TG_IDS[g]); if(!pb||!row) continue;
+    let n=0, crit=false;
+    row.querySelectorAll('.tabbadge').forEach(b=>{ if(b.style.display==='none') return; const v=parseInt(b.textContent,10); if(v>0){ n+=v; crit=crit||b.classList.contains('crit'); } });
+    pb.textContent=n; pb.style.display=n?'inline-block':'none'; pb.classList.toggle('crit',crit);
+  }
+}
+(function(){
+  const obs=new MutationObserver(syncGroupBadges);
+  document.querySelectorAll('.subtabs .tabbadge').forEach(b=>obs.observe(b,{attributes:true,attributeFilter:['style','class'],childList:true,characterData:true,subtree:true}));
+})();
 function showTab(t){
   currentTab=t;
+  syncTabGroups(t);
   document.getElementById('app').classList.toggle('nodetail', t==='metrics'||t==='auth'||t==='vulns'||t==='aisurface');  // reclaim the unused right rail
   for(const [tab,btn] of [['graph','tabGraph'],['tree','tabTree'],['hunt','tabHunt'],['timeline','tabTimeline'],['alerts','tabAlerts'],['incidents','tabIncidents'],['detections','tabDetections'],['response','tabResponse'],['sensors','tabSensors'],['metrics','tabMetrics'],['vulns','tabVulns'],['aisurface','tabAiSurface'],['auth','tabAuth'],['attack','tabAttack'],['groups','tabGroups']])
     document.getElementById(btn).classList.toggle('on',t===tab);
@@ -4591,9 +4652,10 @@ function tlDetail(i){
 const OB_GROUPS=['Live host','Alerts','ATT&CK techniques','Threat groups','History (database)','Go to'];
 const OB_TAB_COLORS={ 'Live host':'var(--accent)','Alerts':'var(--sev-high)','ATT&CK techniques':'var(--accent2)',
   'Threat groups':'#b48be8','History (database)':'#2bb7a3','Go to':'var(--muted)' };
-const OB_NAV=[['alerts','Alerts'],['incidents','Incidents'],['hunt','Hunt'],['tree','Tree'],
-  ['timeline','Timeline'],['detections','Detections'],['response','Response'],['sensors','Sensors'],
-  ['metrics','Metrics'],['graph','Graph'],['attack','ATT&CK'],['groups','Threat Groups']];
+const OB_NAV=[['alerts','Alerts'],['incidents','Investigations','incidents'],['timeline','Event Timeline'],
+  ['tree','Process Tree'],['auth','Authentications','logins'],['graph','Node Graph'],['hunt','Hunt'],['detections','Detections'],
+  ['response','Response Actions','playbooks'],['attack','ATT&CK Coverage','attack'],['vulns','Vulnerabilities','cve'],
+  ['aisurface','AI Surface'],['groups','Threat Group Graph','threat groups'],['sensors','Sensor Health','sensors'],['metrics','Metrics']];
 let obResults=[], obSel=0, obDbTimer=null, obDbSeq=0, obAttackTried=false;
 function obToggle(){ (document.getElementById('obModal').style.display==='flex') ? obClose() : obOpen(); }
 function obOpen(){
@@ -4649,7 +4711,7 @@ function obOnInput(){
         act:()=>{ obClose(); showTab('groups'); obAfter(()=>grpNodes&&grpNodes.some(n=>n.id===g.id), ()=>grpSelect(g.id)); }}));
     }
     // 6) Navigation
-    OB_NAV.filter(([,l])=>l.toLowerCase().includes(q)).slice(0,4).forEach(([t,l])=>items.push({group:'Go to',
+    OB_NAV.filter(([,l,a])=>(l+' '+(a||'')).toLowerCase().includes(q)).slice(0,4).forEach(([t,l])=>items.push({group:'Go to',
       tag:'tab', title:l+' tab', sub:'switch view', act:()=>{ obClose(); showTab(t); }}));
   }
   obResults=items; obSel=0; obRender(q);
@@ -5364,7 +5426,7 @@ function detRespOverrideHTML(detId){
     h+='<div class="hint" style="margin-bottom:4px">Custom override — runs instead of the ATT&CK tactic workflow whenever this detection fires (mode-gated; reversible steps auto-run when armed + live):</div><div class="pbrow" style="margin-bottom:6px">';
     h+=ov.map(aid=>{ const a=pbAction(aid); return a?`<span class="pbchip" style="border-color:${pbActColor(a)}">${a.icon} ${esc(a.label)}</span>`:''; }).join('');
     h+='</div><div class="chips">'+
-       `<span class="c" onclick="pbOpenForDetection('${esc(detId)}')">✎ Edit in Response tab</span>`+
+       `<span class="c" onclick="pbOpenForDetection('${esc(detId)}')">✎ Edit in Response Actions</span>`+
        `<span class="c" onclick="detClearRespOverride('${esc(detId)}')">✕ Remove override</span></div>`;
   } else {
     h+='<div class="hint" style="margin-bottom:5px">This detection uses its ATT&CK tactic workflow. Set a custom deterministic workflow that runs whenever it fires:</div>'+
@@ -7808,7 +7870,7 @@ function respShowResult(title,res){
   m.style.display='flex';
 }
 function respResultClose(){ const m=document.getElementById('respResult'); if(m) m.style.display='none'; }
-// ===== Response tab: ATT&CK tactic workflows + per-detection overrides =====
+// ===== Response Actions tab: ATT&CK tactic workflows + per-detection overrides =====
 let pbData=null;
 function openResponsePlaybook(){
   fetch('/api/playbook').then(r=>r.json()).then(d=>{ pbData=d; renderPlaybook(); })

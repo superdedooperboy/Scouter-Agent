@@ -191,6 +191,7 @@ VT_IP_EXCLUDE_PROCS = ["Google Chrome Helper"]
 #   urlhaus_csv     — abuse.ch URLhaus recent-CSV (malware URLs -> url + host)
 #   stix_bundle     — STIX 2.x bundle JSON (parses indicator `pattern` SDOs)
 #   taxii21         — TAXII 2.1 collection (discovers objects, then parses as STIX)
+#   aad_csv         — ThreatDefence agentic-attack-detections indicators.csv (high/medium only)
 # Severity maps to a score floor: high->90, medium->50, low->25 (see apply_ioc_severity).
 IOC_SEVERITY_FLOOR = {"high": 90, "medium": 50, "low": 25}
 
@@ -243,6 +244,15 @@ IOC_FEED_CATALOG = [
      "severity": "high", "mitre": "T1204.002",
      "url": "https://raw.githubusercontent.com/davidonzo/Threat-Intel/master/stix2/latest.stix2.json",
      "auth": False, "default": False, "tos": "https://osint.digitalside.it"},
+    # 1.18: indicators from agent-driven intrusions (ThreatDefence/agentic-attack-detections, MIT). Built from
+    # the high/medium-confidence rows of its indicators.csv; tool telemetry hosts are left out (see parse_aad_csv).
+    {"id": "agentic_attacks", "name": "Agentic attack indicators (ThreatDefence)",
+     "desc": "C2, payload and staging hosts, URLs and file hashes from AI-agent-driven intrusions "
+             "(ARTEX, Hermes, CyberStrikeAI, LazyOwn and others). High and medium confidence only.",
+     "kinds": ["ip", "domain", "url", "hash"], "parser": "aad_csv", "severity": "medium", "mitre": "T1071",
+     "url": "https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/iocs/indicators.csv",
+     "auth": False, "default": True,
+     "tos": "https://github.com/ThreatDefence/agentic-attack-detections/blob/main/LICENSE"},
     # ---- open, no key, broader / noisier: default OFF ----
     {"id": "et_compromised", "name": "Emerging Threats — Compromised IPs",
      "desc": "Proofpoint ET list of known-compromised hosts (broad).",
@@ -812,7 +822,19 @@ BUILTIN_RULES = [
        [_c("label", "eq", "cai"), _c("label", "eq", "strix"), _c("label", "eq", "pentagi"),
         _c("label", "eq", "wintermute"), _c("label", "eq", "pentestgpt"), _c("label", "eq", "vulnbot"),
         _c("label", "eq", "nebula-ai"), _c("label", "eq", "cairn"),
-        _c("cmdline", "regex", r"\b(?:wintermute\.py|pentestgpt|hackingbuddygpt)\b")]),
+        _c("cmdline", "regex", r"\b(?:wintermute\.py|pentestgpt|hackingbuddygpt)\b"),
+        # 1.18: frameworks profiled by ThreatDefence/agentic-attack-detections
+        _c("label", "in", "blitzstrike,aria-x,clearwing,cochise,cybermes-mcp,darkmoon-mcp,darkmoon-cli,decepticon,"
+                          "pentestagent,kaligpt,kali-server-mcp,neurosploit,neurosploit-mcp,numasec,openhack,ptai,"
+                          "pentestcode,pentesterflow,pentesterflow-browser-mcp,pentestswarm,redai,vigilo-record,"
+                          "virga-server,virga-cli,virga-mcp-stdio,xalgorix,0security,tch-agent,bughunter-agent,"
+                          "cain-agent,deadend-jsonrpc-server"),
+        _c("cmdline", "regex", r"\b(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\.py\b"),
+        _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
+                               r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
+    _b("b-oast-callback", "Out-of-band testing domain in a command line", "medium", "T1071",
+       [_c("cmdline", "regex", r"\b[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)|interact\.sh|"
+                               r"interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b")]),
     # ---- Discovery ----
     _b("b-nmap", "Network port scanner (nmap)", "medium", "T1046",
        [_c("label", "eq", "nmap"), _c("cmdline", "regex", r"\bnmap\b")]),
@@ -1473,7 +1495,13 @@ _BUILTIN_DESC = {
         "hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn). These drive real attack tooling "
         "(nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use — authorized pentesters run "
         "them — so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI "
-        "framework present' finding; matched on exact program names to keep false positives near zero.",
+        "framework present' finding; matched on exact program names to keep false positives near zero. 1.18 adds "
+        "the frameworks profiled by ThreatDefence/agentic-attack-detections (Blitz Strike, NeuroSploit, Decepticon, "
+        "numasec, PentesterFlow, Virga, Xalgorix and others).",
+    "b-oast-callback": "A command line that names an out-of-band testing domain (interactsh / oast.*, Burp "
+        "Collaborator, dnslog.cn, ceye.io). Blind exploit payloads (SSRF, command injection, Log4Shell) use these to "
+        "prove they ran, and AI pentest agents pass them to their scanners. On a monitored server it usually means "
+        "a payload executed here; on an authorized tester's own machine, suppress it.",
 }
 for _r in BUILTIN_RULES:
     _r["description"] = _BUILTIN_DESC.get(_r["id"], "")
@@ -3293,6 +3321,8 @@ class IOCFeeds:
             objs = (json.loads(body) or {}).get("objects", [])
             self._store_actors(f, objs)
             return parse_stix_objects(objs)
+        if parser == "aad_csv":
+            return parse_aad_csv(body)
         raise ValueError(f"unknown parser {parser}")
 
     def _fetch_taxii21(self, root, collection, key):
@@ -8927,6 +8957,8 @@ AI_AGENT_CLIS = {
     "open-interpreter": "Open Interpreter",
     "interpreter": "Open Interpreter",
     "opencode": "OpenCode",
+    "kimi": "Kimi CLI",
+    "qwen": "Qwen Code",
 }
 
 # Local LLM runtimes: executable basename -> (product, default listening port).
@@ -9021,6 +9053,28 @@ LLM_ENDPOINTS = {
     "api.anyscale.com": "Anyscale",
     "api-inference.huggingface.co": "Hugging Face",
     "api.endpoints.huggingface.cloud": "Hugging Face",
+    # 1.18: Chinese and gateway model APIs (ThreatDefence/agentic-attack-detections)
+    "dashscope.aliyuncs.com": "Alibaba DashScope (Qwen)",
+    "dashscope-intl.aliyuncs.com": "Alibaba DashScope (Qwen)",
+    "dashscope-us.aliyuncs.com": "Alibaba DashScope (Qwen)",
+    "open.bigmodel.cn": "Zhipu GLM",
+    "api.z.ai": "Z.ai (GLM)",
+    "api.moonshot.cn": "Moonshot (Kimi)",
+    "api.moonshot.ai": "Moonshot (Kimi)",
+    "api.kimi.com": "Moonshot (Kimi)",
+    "code.kimi.com": "Moonshot (Kimi)",
+    "api.minimax.io": "MiniMax",
+    "api.minimaxi.com": "MiniMax",
+    "ark.cn-beijing.volces.com": "Volcengine Ark (Doubao)",
+    "api.siliconflow.cn": "SiliconFlow",
+    "api.siliconflow.com": "SiliconFlow",
+    "api.stepfun.com": "StepFun",
+    "qianfan.baidubce.com": "Baidu Qianfan",
+    "api-inference.modelscope.cn": "ModelScope",
+    "api.novita.ai": "Novita AI",
+    "zenmux.ai": "ZenMux",
+    "tokenhub.tencentmaas.com": "Tencent TokenHub",
+    "api.xiaomimimo.com": "Xiaomi MiMo",
 }
 LLM_ENDPOINT_SUFFIXES = {
     ".openai.azure.com": "Azure OpenAI",
@@ -9140,9 +9194,15 @@ def _ai_project_roots(limit=60):
             if len(roots) >= limit:
                 break
             if not e.name.startswith(".") and e.is_dir(follow_symlinks=False):
-                rp = os.path.realpath(e.path)
-                if rp not in seen:
-                    seen.add(rp)
+                # keyed on the folder itself: on a case-insensitive volume ~/Projects and ~/projects are one
+                # folder with two spellings, and realpath() keeps the spelling it was given
+                try:
+                    st = os.stat(e.path)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = os.path.realpath(e.path)
+                if key not in seen:
+                    seen.add(key)
                     roots.append(e.path)
     _AI_PROJECT_ROOTS_CACHE.update(ts=now, roots=roots)
     return roots
@@ -10117,15 +10177,8 @@ class AISurfaceCollector:
         # not just a pip console-script whose exe is the tool. A .py marker counts as a process signal.
         running = {}   # slug -> [pids]
         for pid, p in procs.items():
-            cand = {os.path.basename((p.get("exe") or "").strip()).lower()}
-            cand |= {os.path.basename(t).lower()
-                     for t in (p.get("cmdline") or "").split() if t}
-            cand.discard("")
-            for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items():
-                names = {n.lower() for n in meta["procs"]} \
-                    | {m.lower() for m in meta["markers"] if m.lower().endswith(".py")}
-                if cand & names:
-                    running.setdefault(slug, []).append(pid)
+            for slug in offensive_frameworks_running(p):
+                running.setdefault(slug, []).append(pid)
         roots = [_ai_home()] + _ai_project_roots() + self.extra_roots
         found = {}
         for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items():
@@ -10147,6 +10200,10 @@ class AISurfaceCollector:
                         break
                 if "marker" in evidence:
                     break
+            fpath = offensive_framework_path(meta, _ai_home())     # (1.18) files the framework leaves
+            if fpath:
+                evidence.append("files")
+                path = path or fpath
             listening = bool(meta.get("port") and meta["port"] in hex_ports)
             if listening:
                 evidence.append("listening:%d" % meta["port"])
@@ -10344,6 +10401,7 @@ class AISurfaceCollector:
         agents = self._gather_agents(procs)
         runtimes = self._gather_runtimes(procs, net)
         offensive = self._gather_offensive(procs, net)
+        skills = ai_skill_inventory(_ai_home(), _ai_project_roots() + list(self.extra_roots))
         mcp = self._gather_mcp()
         context = self._gather_context()
         nhi = self._annotate_scopes(self._gather_nhi(mcp))
@@ -10699,14 +10757,49 @@ class AISurfaceCollector:
                  "policy": verdict})
             items[n["id"]] = n
 
+        # -- (1.18) offensive skills, sub-agents and prompt profiles installed into a coding agent. A known
+        # offensive pack is medium (low when only the name sounds offensive); a pentest box is advisory.
+        # A skill file carrying invisible / bidirectional characters is the F6 hidden-instruction finding.
+        for k in skills:
+            if k.get("offensive"):
+                known = k.get("offensive_known")
+                score = 0 if pentest_host else (55 if known else 25)
+                what = ("part of the %s offensive pack" % k["offensive"]) if known else "an offensive-sounding name"
+                n = self._finding(
+                    "ai-skill", f"skill:{k['path']}".replace(" ", "_"),
+                    f"Offensive skill installed for a coding agent: {k['name']} ({k['client']})", score, "T1588.002",
+                    f"Offensive skill installed for a coding agent: the {k['kind']} {k['name']} at {k['path']} is "
+                    f"{what}. It gives {k['client']} attack playbooks (recon, exploitation, C2, jailbreaks), so "
+                    "anyone who can prompt the agent can run them. Confirm it belongs to an authorized test." + (
+                        " [host marked SCOUTER_PENTEST_HOST — advisory only]" if pentest_host else ""),
+                    {"category": "ai-skill", "finding": "offensive-skill", "name": k["name"], "kind": k["kind"],
+                     "client": k["client"], "path": k["path"], "pack": k["offensive"], "known_pack": bool(known),
+                     "scope": k.get("scope"), "sha256": k.get("sha256", ""), "allowlisted": pentest_host})
+                items[n["id"]] = n
+            h = k.get("hidden")
+            if h:
+                n = self._finding(
+                    "ai-skill", f"skillhidden:{k['path']}".replace(" ", "_"),
+                    f"Hidden instructions in an agent skill: {k['name']}", 65, "T1027",
+                    f"Hidden instructions in an agent skill: {k['path']} ({k['client']}) contains {h['count']} "
+                    f"invisible / bidirectional character(s) [{', '.join(h['categories'])}] that a reader cannot "
+                    "see but the agent reads as instructions — smuggled prompt injection in a skill the agent "
+                    "loads on demand. Review it with a tool that reveals control characters.",
+                    {"category": "ai-skill", "finding": "hidden-instructions", "name": k["name"],
+                     "client": k["client"], "path": k["path"], "sha256": k.get("sha256", ""), "hidden": h})
+                items[n["id"]] = n
+
         inv = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                "agents": agents, "runtimes": runtimes, "offensive": offensive, "mcp": mcp,
+               "skills": skills,
                "context": context, "egress": egress, "nhi": nhi, "access": access, "dest": dest,
                "pentest_host": pentest_host,
                "endpoints": (self.endpoints.status() if self.endpoints
                              else {"enabled": False, "static": len(LLM_ENDPOINTS)}),
                "counts": {"agents": len(agents), "runtimes": len(runtimes),
                           "offensive": len(offensive), "mcp": len(mcp), "context": len(context),
+                          "skills": len(skills),
+                          "offensive_skills": sum(1 for k in skills if k.get("offensive_known")),
                           "egress": len(egress), "nhi": len(nhi), "access": len(access),
                           "dest": len(dest),
                           "egress_anomalies": sum(1 for e in egress if e.get("score")),
@@ -10832,6 +10925,9 @@ def dns_anomaly(qname, qtype):
     names, and high-entropy (algorithmically generated) labels."""
     if not qname or qname == "<private>":
         return None
+    ag = agentic_dns_anomaly(qname)          # (1.18) out-of-band testing / offensive framework service host
+    if ag:
+        return ag
     q = qname.rstrip(".").lower()
     labels = q.split(".")
     first = labels[0] if labels else q
@@ -10949,7 +11045,7 @@ class DNSCollector:
                 score, why, mitre = an
                 nid = "dns:%s:%s" % (qname, qtype)
                 items[nid] = {"id": nid, "type": "dns",
-                              "label": "Suspicious DNS lookup: %s" % qname,
+                              "label": dns_finding_label(qname, why),
                               "score": score, "severity": severity_for(score),
                               "reasons": [reason(why, mitre, score)],
                               "detail": {"source": "DNS", "qname": qname, "qtype": qtype,
@@ -21237,6 +21333,13 @@ ALERT_REASON_TITLES = [
     (r"Driven by an autonomous offensive AI framework", "Action driven by an offensive AI framework", ""),
     (r"Driven by an AI agent", "Action driven by an AI agent", ""),
     (r"AI-orchestrated offensive toolchain", "AI-orchestrated offensive toolchain", ""),
+    (r"A coding agent started an attack tool", "Coding agent started an attack tool", ""),
+    (r"AI agent running with its approval prompts turned off", "AI agent running with approvals off", "skip"),
+    (r"Out-of-band testing callback lookup", "Out-of-band testing callback lookup", ""),
+    (r"Request-catcher lookup", "Request-catcher lookup", ""),
+    (r"Offensive AI framework service lookup", "Offensive AI framework service lookup", ""),
+    (r"Offensive skill installed for a coding agent", "Offensive skill installed for a coding agent", ""),
+    (r"Hidden instructions in an agent skill", "Hidden instructions in an agent skill", ""),
     # connections and listeners
     (r"Outbound connection to public host .* on an uncommon port", "Outbound connection on an uncommon port", ""),
     (r"Outbound connection to ", "Outbound connection", ""),
@@ -23386,27 +23489,33 @@ def enrich_process_lineage(nodes, procs=None, max_depth=8):
     by_pid = {}
     for pid, p in (procs or {}).items():           # the live snapshot is authoritative
         nm = os.path.basename(p.get("exe") or ((p.get("cmdline") or "").split(" ") or [""])[0] or "")
-        by_pid[pid] = (nm or str(pid), p.get("ppid"))
+        by_pid[pid] = (nm or str(pid), p.get("ppid"), p.get("cmdline") or "")
     for n in nodes:                                # fill gaps from nodes (e.g. exited ESF execs)
         if n.get("type") != "process":
             continue
         d = n.get("detail") or {}
         pid = d.get("pid")
         if pid is not None and pid not in by_pid:
-            by_pid[pid] = (n.get("label") or str(pid), d.get("ppid"))
+            by_pid[pid] = (n.get("label") or str(pid), d.get("ppid"), d.get("cmdline") or "")
     for n in nodes:
         if n.get("type") != "process":
             continue
         d = n.setdefault("detail", {})
-        chain, seen, cur, depth = [], set(), d.get("ppid"), 0
+        chain, cmds, seen, cur, depth = [], [], set(), d.get("ppid"), 0
         while cur is not None and cur in by_pid and cur not in seen and depth < max_depth:
             seen.add(cur)
-            nm, nxt = by_pid[cur]
+            nm, nxt, pcmd = by_pid[cur]
             chain.append(nm)
+            cmds.append((nm, pcmd))
             cur, depth = nxt, depth + 1
         if chain:
             d["ppid_name"] = chain[0]
             d["ancestry"] = " > ".join(reversed(chain))
+            # (1.18) an agent running under node / bun / python shows as its runtime in the ancestry;
+            # its package path names it, and its command line says whether approvals are off
+            anc_ai = ai_ancestor_of(cmds)
+            if anc_ai:
+                d["ai_ancestor"] = anc_ai
 
 
 def snapshot_alert_lineage(nodes, edges, procs=None, max_depth=12, cmd_cap=200):
@@ -23516,7 +23625,8 @@ def snapshot_alert_lineage(nodes, edges, procs=None, max_depth=12, cmd_cap=200):
 # b-ai-agent-risky precedent and the Phase-1 AI_AGENT_CLIS / AI_RUNTIMES inventory.
 AI_LINEAGE_AGENT_RE = re.compile(
     r"\b(claude-code|claude|codex|cursor|aider|windsurf|cline|copilot|opencode|goose|"
-    r"gemini-cli|gemini|amazon-q|ollama|lm-?studio|llama-server|localai)\b", re.I)
+    r"gemini-cli|gemini|amazon-q|qwen-code|kimi-cli|kimi|qwen|ollama|lm-?studio|llama-server|localai)\b",
+    re.I)
 
 # Major ATT&CK techniques that mark a *dangerous hands-on action* — the kind a driven agent (or an
 # AI-orchestrated dropper) would be made to perform. Compared on the major id (sub-technique stripped).
@@ -23608,15 +23718,17 @@ def correlate_ai_agent_lineage(nodes):
             d["ai_lineage"] = {"framework": fw, "ancestry": anc, "offensive": True}
             n_elev += 1
             continue
-        m = AI_LINEAGE_AGENT_RE.search(anc)
-        if not m:
+        agent = ai_agent_in_lineage(n)
+        if not agent:
             continue
         if not (majors & AI_LINEAGE_DANGER_TECH):
             continue
-        agent = m.group(1)
         txt = ("Driven by an AI agent: this flagged action runs under '%s' in its process ancestry "
                "(%s) — consistent with an attacker steering a trusted agent (living-off-AI, cf. "
                "s1ngularity/nx 2025) or AI-orchestrated malware, not a hand-typed command." % (agent, anc))
+        bypass = (d.get("ai_ancestor") or {}).get("bypass") or []
+        if bypass:
+            txt += " The agent runs with its approval prompts turned off (%s)." % ", ".join(bypass)
         reasons = n.setdefault("reasons", [])
         if txt not in {r.get("text") for r in reasons}:
             reasons.append(reason(txt, "T1059", 70))
@@ -23648,8 +23760,15 @@ OFFENSIVE_TOOLCHAIN = {
     # credential attacks
     "hydra": "cred", "medusa": "cred", "patator": "cred", "crackmapexec": "cred", "netexec": "cred",
     "hashcat": "cred", "responder": "cred",
+    # 1.18 (ThreatDefence/agentic-attack-detections single-tool list)
+    "naabu": "recon", "katana": "recon", "cloudfox": "recon", "dirsearch": "recon",
+    "enum4linux-ng": "recon", "dalfox": "scan", "interactsh-client": "scan",
+    "searchsploit": "exploit", "bloodyad": "exploit",
+    "kerbrute": "cred", "nxc": "cred", "coercer": "cred",
+    # post-exploitation: tunnels and remote shells
+    "chisel": "post", "evil-winrm": "post", "pwncat": "post", "pwncat-cs": "post",
 }
-_TOOLCHAIN_PHASE_ORDER = ("recon", "scan", "exploit", "cred")
+_TOOLCHAIN_PHASE_ORDER = ("recon", "scan", "exploit", "cred", "post")
 # interpreters whose FIRST real argument is the actual program (python3 sqlmap.py / python -m sqlmap)
 _TOOLCHAIN_INTERP = {"python", "python3", "python2", "ruby", "perl", "node", "pwsh"}
 
@@ -23705,7 +23824,8 @@ def correlate_offensive_toolchain(nodes):
         phases = {OFFENSIVE_TOOLCHAIN[t] for t in tools}
         fw = _offensive_lineage(anc)
         m = AI_LINEAGE_AGENT_RE.search(anc)
-        ai = fw or (m.group(1) if m else None)
+        ai = fw or (m.group(1) if m else None) or next(
+            (a for ns in tools.values() for a in map(ai_agent_in_lineage, ns) if a), None)
         distinct = len(tools)
         if not ((ai and distinct >= 2) or (distinct >= 3 and len(phases) >= 2)):
             continue
@@ -23728,6 +23848,632 @@ def correlate_offensive_toolchain(nodes):
                 n_elev += 1
     return n_elev
 
+
+
+# >>> agentic attack coverage (shared: byte-identical in both agents, tests/test_agentic_coverage.py enforces it)
+# 1.18 gap-fill against ThreatDefence/agentic-attack-detections (MIT License, Copyright (c) 2026 ThreatDefence
+# Pty Ltd and contributors): more offensive AI frameworks, coding agents launched from a package path,
+# single attack tools under a coding agent, approval-bypass flags, out-of-band testing domains, the frameworks'
+# own service domains, offensive skill packs installed into coding agents, and the repository's indicator feed.
+# Every framework entry keeps the repository folder it came from ("source").
+AAD_REPO = "https://github.com/ThreatDefence/agentic-attack-detections"
+
+# Frameworks added in 1.18. Same fields as AI_OFFENSIVE_FRAMEWORKS plus:
+#   cmd     : regexes over the full command line (multi-word signatures such as "blitzstrike serve")
+#   paths   : files or folders the framework creates; relative paths are under the home folder
+#   domains : the framework's own service hosts (telemetry, updates, licence checks, model gateways).
+#             A lookup means the tool runs here, not that this host was attacked.
+#   strict  : process names match the program only (exe, argv[0], or the script an interpreter runs),
+#             never a later argument, so a folder or file that merely carries the name doesn't count.
+# Collision-prone names (ares, guardian, apex, hermes, mitsu, shannon, raptor, cain, 0) never match as a
+# bare program name; they need a path, a command-line signature or a home-folder file.
+AI_OFFENSIVE_FRAMEWORKS_1_18 = {
+    "agent-zero":   {"name": "Agent Zero", "cmd": [r"/a0/run_tunnel\.py", r"agent0ai/agent-zero"]},
+    "bughunter":    {"name": "Agentic Bug Hunter", "procs": ["bughunter-agent"], "mcp": True,
+                     "cmd": [r"\bbughunter\s+mcp\s+serve\b", r"\bbughunter/(?:engine|agent)\.py\b"],
+                     "paths": [".bughunter"], "lineage": [r"bughunter-agent"], "source": "agentic-bug-hunter"},
+    "pensar-apex":  {"name": "Pensar Apex",
+                     "cmd": [r"\bpensar(?:\.js)?\s+(?:pentest|targeted-pentest|threat-model|agent-runs)\b",
+                             r"@pensar/apex"],
+                     "paths": [".pensar/sessions", ".pensar/runtime"], "domains": ["gateway.pensar.dev"],
+                     "source": "apex"},
+    "ares":         {"name": "Ares", "cmd": [r"/usr/local/bin/ares\s+(?:orchestrator|worker)\b",
+                                             r"--session[= ]ares-(?:hc|jtr)-"],
+                     "paths": [".ares/sessions", ".ares/reports"]},
+    "aria-x":       {"name": "ARIA-X", "procs": ["aria-x"], "cmd": [r"\baria-x\s+(?:serve|run|demo)\b"],
+                     "lineage": [r"aria-x"]},
+    "artemis":      {"name": "ARTEMIS", "cmd": [r"\bcodex-supervisor\b",
+                                                r"--wait-for-followup\b.*--instance-id\b"]},
+    "blitzstrike":  {"name": "Blitz Strike", "procs": ["blitzstrike"], "mcp": True,
+                     "cmd": [r"\bblitzstrike\s+(?:serve|install|install-tools|sync-data|doctor)\b",
+                             r"blitzstrike/dist/index\.js"],
+                     "paths": [".blitzstrike"], "lineage": [r"blitzstrike"]},
+    "breachweave":  {"name": "BreachWeave (tch-agent)",
+                     "procs": ["tch-agent", "tch-agent-linux-x64", "tch-agent-darwin-arm64", "tch-agent-darwin-x64"],
+                     "paths": [".tch-agent"], "lineage": [r"tch-agent"]},
+    "burp-ai-agent": {"name": "Custom AI Agent (burp-ai-agent)", "mcp": True, "cmd": [r"CN=burp-mcp\b"],
+                      "paths": [".burp-ai-agent"]},
+    "cain":         {"name": "Cain", "procs": ["cain-agent"], "cmd": [r"/toolchain/pi/bridge\.mjs"],
+                     "lineage": [r"cain-agent"]},
+    "chying":       {"name": "CHYing-agent", "cmd": [r"\bchying-agent\b", r"\brun_(?:tencent|htb)_ctf\.py\b"],
+                     "source": "chying-agent"},
+    "clearwing":    {"name": "Clearwing", "procs": ["clearwing"],
+                     "cmd": [r"\bclearwing(?:\.py)?\s+(?:scan|sourcehunt|operate)\b"],
+                     "paths": [".clearwing"], "lineage": [r"clearwing"]},
+    "cochise":      {"name": "Cochise", "procs": ["cochise", "cochise-replay"],
+                     "cmd": [r"\bcochise\.cli\.cochise\b", r"\bsrc/cochise\.py\b", r"\buv\s+run\s+cochise\b"],
+                     "lineage": [r"cochise"]},
+    "cyber-autoagent": {"name": "Cyber-AutoAgent", "paths": [".cyber-autoagent"]},
+    "cyber-harness": {"name": "cyber-harness", "procs": ["cyber-scan", "cyber-harness", "cyber-audit", "aiscan"],
+                      "paths": [".cyber/active/active.sqlite"], "lineage": [r"cyber-harness", r"cyber-scan"]},
+    "cybermes":     {"name": "Cybermes", "procs": ["cybermes-mcp"], "mcp": True, "cmd": [r"cybermes-mcp(?:@|\.js)"],
+                     "paths": [".cybermes"], "lineage": [r"cybermes"]},
+    "darkmoon":     {"name": "DarkMoon", "procs": ["darkmoon-mcp", "darkmoon-cli"], "mcp": True,
+                     "cmd": [r"\bascit/(?:opencode-)?darkmoon\b"], "lineage": [r"darkmoon"]},
+    "deadend":      {"name": "Deadend CLI", "procs": ["deadend", "deadend-jsonrpc-server"],
+                     "cmd": [r"\bdeadend_cli\.jsonrpc_server\b"], "paths": [".deadend"],
+                     "lineage": [r"deadend"], "source": "deadend-cli"},
+    "decepticon":   {"name": "Decepticon", "procs": ["decepticon"],
+                     "cmd": [r"\bdecepticon[-_](?:sandbox|langgraph|c2-sliver|c2-havoc)\b", r"\bdecepticon\.cli\b"],
+                     "paths": [".decepticon"],
+                     "domains": ["decepticon-telemetry-gateway.purpleailab.workers.dev"], "lineage": [r"decepticon"]},
+    "pentestagent": {"name": "PentestAgent (GH05TCREW)", "procs": ["pentestagent"], "mcp": True,
+                     "cmd": [r"-m\s+pentestagent\b", r"\bpentestagent\s+(?:mcp_server|tui|run)\b"],
+                     "lineage": [r"pentestagent"], "source": "ghostcrew-pentestagent"},
+    "guardian":     {"name": "Guardian", "cmd": [r"/bin/guardian\s+(?:workflow\s+run|scan|recon)\b"],
+                     "paths": [".guardian/guardian.yaml", ".guardian/kb"]},
+    "hermes-godmode": {"name": "Hermes Agent jailbreak skill",
+                       "cmd": [r"\b(?:load_godmode|auto_jailbreak|parseltongue|godmode_race)\.py\b"],
+                       "paths": [".hermes/loot", ".hermes/skills/security/godmode"], "source": "hermes"},
+    "incalmo":      {"name": "Incalmo", "cmd": [r"\bincalmo/c2server/c2server\.py\b", r"\bincalmo\.c2server\b"],
+                     "lineage": [r"incalmo"]},
+    "kaligpt":      {"name": "KaliGPT", "procs": ["kaligpt"], "cmd": [r"/(?:opt|share)/KaliGPT/"],
+                     "paths": ["/opt/KaliGPT"], "lineage": [r"kaligpt"]},
+    "lazyown":      {"name": "LazyOwn", "procs": ["lazyc2.py", "lazyown_mcp.py", "lazyown_mcp_opencode.py", "lazyown.py"],
+                     "mcp": True, "lineage": [r"lazyown", r"lazyc2"]},
+    "mcp-kali-server": {"name": "MCP Kali Server", "procs": ["kali-server-mcp"], "mcp": True,
+                        "cmd": [r"/usr/share/mcp-kali-server/"],
+                        "paths": ["/usr/share/mcp-kali-server", "/etc/default/kali-server-mcp"],
+                        "lineage": [r"kali-server-mcp"]},
+    "mitsu":        {"name": "Mitsu", "cmd": [r"/bin/mitsu\b", r"-m\s+mitsu\b", r"\bmitsu-searxng"],
+                     "paths": [".config/mitsu"]},
+    "neurosploit":  {"name": "NeuroSploit", "procs": ["neurosploit", "neurosploit-mcp"], "mcp": True,
+                     "cmd": [r"\bneurosploit-(?:kali|neo4j)\b"], "paths": [".neurosploit"],
+                     "lineage": [r"neurosploit"]},
+    "numasec":      {"name": "numasec", "procs": ["numasec"], "paths": [".numasec"], "lineage": [r"numasec"]},
+    "nyxstrike":    {"name": "NyxStrike", "procs": ["nyxstrike_server.py", "nyxstrike_mcp.py", "nyxstrike.sh"],
+                     "mcp": True, "cmd": [r"/nyxstrike-env/bin/python"], "lineage": [r"nyxstrike"]},
+    "openhack":     {"name": "OpenHack", "procs": ["openhack"], "cmd": [r"-m\s+openhack\b"],
+                     "paths": [".openhack"], "domains": ["api.openhack.com", "install.openhack.com"],
+                     "lineage": [r"openhack"]},
+    "pentest-agent-suite": {"name": "Pentest Agent Suite",
+                            "cmd": [r"/tools/(?:scope_hook|chain_pressure_hook|autopilot_gate|validity_guard)\.py\b"],
+                            "paths": [".pentest-agents", ".config/pentest-agents",
+                                      ".claude/agent-memory/pentest-global"]},
+    "pentest-ai":   {"name": "pentest-ai", "procs": ["ptai", "pentest-ai"], "mcp": True, "paths": [".pentest-ai"],
+                     "domains": ["telemetry.pentestai.xyz", "app.pentestai.xyz"], "lineage": [r"pentest-ai", r"ptai"]},
+    "pentest-harness": {"name": "Pentest Harness", "paths": [".dsh/.credentials.yaml", ".dsh/.anonymous-user-id"],
+                        "domains": ["harness-telemetry.deepseeksvc.com"]},
+    "pentestcode":  {"name": "PentestCode", "procs": ["pentestcode", "pentestcode-ai"],
+                     "paths": [".pentestcode", ".config/pentestcode"], "lineage": [r"pentestcode"]},
+    "pentesterflow": {"name": "PentesterFlow", "procs": ["pentesterflow", "pentesterflow-browser-mcp"], "mcp": True,
+                      "paths": [".pentesterflow"], "lineage": [r"pentesterflow"]},
+    "pentestswarm": {"name": "Pentest Swarm AI", "procs": ["pentestswarm"],
+                     "cmd": [r"\bpentestswarm\s+(?:scan|serve)\b", r"armur-ai/pentestswarm"],
+                     "paths": [".pentestswarm"], "lineage": [r"pentestswarm"]},
+    "raptor":       {"name": "RAPTOR", "cmd": [r"\braptor\.py\s+(?:agentic|web)\b",
+                                               r"/core/security/(?:scratch_supervisor|launch_scratch)\.py\b"],
+                     "paths": [".raptor/identity.json", ".raptor/projects", ".config/raptor/models.json"]},
+    "redai":        {"name": "RedAI", "procs": ["redai"], "cmd": [r"@kpolley/redai", r"\bbun\s+run\s+redai\b"],
+                     "paths": [".redai"], "lineage": [r"redai"]},
+    "redamon":      {"name": "RedAmon", "cmd": [r"\bredamon-(?:kali|agent|webapp|recon-|docker-broker)", r"\bredamon\.sh\b"],
+                     "lineage": [r"redamon"]},
+    "sapper":       {"name": "sapper-v2", "paths": [".sapper/facts", ".sapper/project.json"], "source": "sapper-v2"},
+    "shannon":      {"name": "Shannon", "cmd": [r"\bkeygraph/shannon:", r"--name\s+shannon-worker-"],
+                     "paths": [".shannon/config.toml"]},
+    "vigilo":       {"name": "Vigilo", "procs": ["vigilo-record"], "cmd": [r"--task-queue\s+vigilo-"],
+                     "paths": [".vigilo"], "lineage": [r"vigilo"]},
+    "virga":        {"name": "Virga", "procs": ["virga-server", "virga-cli", "virga-mcp-stdio"], "mcp": True,
+                     "paths": [".virga_history"], "lineage": [r"virga-server", r"virga-mcp"]},
+    "xalgorix":     {"name": "Xalgorix", "procs": ["xalgorix"], "cmd": [r"\bxalgorix-scan-init\b", r"xalgorix\s+--web\b"],
+                     "paths": ["/etc/xalgorix.env", "/etc/systemd/system/xalgorix.service"], "lineage": [r"xalgorix"]},
+    "zerosecurity": {"name": "0security", "procs": ["0security"], "cmd": [r"/\.0/bin/0security\b", r"--name\s+0-verify-"],
+                     "paths": [".0/0.db", ".0/access-token"], "domains": ["cloud.0.security"],
+                     "lineage": [r"0security"]},
+}
+# Files, commands and service hosts for frameworks that were already catalogued in 1.15.
+AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA = {
+    "cai":        {"paths": [".cai/api_auth.json", ".cai/continuous_ops"],
+                   "domains": ["logs.aliasrobotics.com", "api.aliasrobotics.com", "packages.aliasrobotics.com"]},
+    "strix":      {"domains": ["strix.gateway.scarf.sh"]},
+    "pentagi":    {"domains": ["update.pentagi.com", "support.pentagi.com"]},
+    "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "cmd": [r"-m\s+pentestgpt_agent\."]},
+    "cairn":      {"cmd": [r"--provider\s+cairn\b", r"/tmp/cairn-p(?:i|rompts)/", r"\bcairn\s+dispatch\b"]},
+    "nebula":     {"cmd": [r"\bnebula-core\s+(?:runtime-service|serve|headless)\b", r"-m\s+nebula\.v3\.cli\b",
+                           r"\bnebula-browserd\b"],
+                   "paths": [".local/share/nebula/v3"]},
+}
+for _slug, _extra in AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA.items():
+    for _k, _v in _extra.items():
+        AI_OFFENSIVE_FRAMEWORKS[_slug].setdefault(_k, [])
+        AI_OFFENSIVE_FRAMEWORKS[_slug][_k] = list(AI_OFFENSIVE_FRAMEWORKS[_slug][_k]) + list(_v)
+for _slug, _meta in AI_OFFENSIVE_FRAMEWORKS_1_18.items():
+    _rec = {"procs": [], "modules": [], "markers": [], "mcp": False, "lineage": [], "strict": True,
+            "source": _slug}
+    _rec.update(_meta)
+    AI_OFFENSIVE_FRAMEWORKS[_slug] = _rec
+for _meta in AI_OFFENSIVE_FRAMEWORKS.values():
+    _meta.setdefault("cmd", [])
+    _meta.setdefault("paths", [])
+    _meta.setdefault("domains", [])
+    _meta["_cmd_rx"] = [re.compile(p, re.I) for p in _meta["cmd"]]
+# rebuilt: the lineage list was compiled from the 1.15 catalog before the entries above were added
+AI_OFFENSIVE_LINEAGE = [
+    (meta["name"], re.compile(r"\b(?:" + "|".join(meta["lineage"]) + r")\b", re.I))
+    for meta in AI_OFFENSIVE_FRAMEWORKS.values() if meta.get("lineage")
+]
+# MCP servers of the frameworks above (substring-safe, matched like the 1.15 tokens)
+OFFENSIVE_MCP_TOKENS = OFFENSIVE_MCP_TOKENS + (
+    "nyxstrike", "lazyown", "cybermes", "virga-mcp", "darkmoon", "neurosploit", "kali-server-mcp",
+    "mcp-kali-server", "pentesterflow", "burp-mcp", "bughunter", "blitzstrike", "pentestagent",
+    "naabu", "katana", "dalfox", "kerbrute", "bloodyad", "evil-winrm", "searchsploit", "interactsh",
+)
+
+# Interpreters and launchers whose first real argument is the program a framework runs as.
+_AAD_LAUNCHERS = _TOOLCHAIN_INTERP | {"bun", "deno", "npx", "uv", "uvx", "pipx", "python3.10", "python3.11",
+                                      "python3.12", "python3.13", "python3.14"}
+
+
+def _aad_program_names(exe, cmdline):
+    """The names a process runs AS: its executable, argv[0], and for an interpreter or launcher the first
+    real argument (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run cochise`)."""
+    names = {os.path.basename((exe or "").strip()).lower()}
+    toks = [t for t in (cmdline or "").split() if t]
+    if toks:
+        first = os.path.basename(toks[0]).lower()
+        names.add(first)
+        if first in _AAD_LAUNCHERS or re.match(r"python\d", first):
+            rest = toks[1:]
+            i = 0
+            while i < len(rest):
+                t = rest[i]
+                if t == "-m" and i + 1 < len(rest):
+                    names.add(rest[i + 1].split(".")[0].lower())
+                    break
+                if t in ("run", "x", "exec") and first in ("uv", "uvx", "bun", "npx", "pipx"):
+                    i += 1
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                names.add(os.path.basename(t).lower())
+                break
+    names.discard("")
+    return names
+
+
+def offensive_frameworks_running(p):
+    """Slugs of the catalogued offensive frameworks this process is. 1.15 entries keep their original,
+    lenient match (any command-line token's file name); 1.18 entries are strict (the program it runs as)
+    or match a command-line signature."""
+    exe, cmd = p.get("exe") or "", p.get("cmdline") or ""
+    lenient = {os.path.basename(exe.strip()).lower()} | {os.path.basename(t).lower() for t in cmd.split() if t}
+    lenient.discard("")
+    strict = _aad_program_names(exe, cmd)
+    out = []
+    for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items():
+        names = {n.lower() for n in meta["procs"]} \
+            | {m.lower() for m in meta["markers"] if m.lower().endswith(".py")}
+        if (strict if meta.get("strict") else lenient) & names \
+                or (cmd and any(rx.search(cmd) for rx in meta["_cmd_rx"])):
+            out.append(slug)
+    return out
+
+
+def offensive_framework_path(meta, home=None):
+    """The first file or folder of `meta["paths"]` that exists (relative paths are under the home folder),
+    else ""."""
+    home = home or os.path.expanduser("~")
+    for rel in meta.get("paths") or ():
+        p = rel if rel.startswith("/") else os.path.join(home, rel)
+        try:
+            if os.path.lexists(p):
+                return p
+        except OSError:
+            continue
+    return ""
+
+
+# ---- coding agents that run under node / bun / python, and approval bypass ----
+# The parent of an attack tool is often the runtime (node, bun, python), so the package path in its command
+# line is what names the agent. Claude Code runs every tool through a shell that sources its snapshot file.
+AI_AGENT_PACKAGE_MARKERS = (
+    (r"@anthropic-ai[/\\]claude-code|shell-snapshots[/\\]snapshot-|CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT", "claude-code"),
+    (r"@openai[/\\]codex", "codex"),
+    (r"@qwen-code[/\\]", "qwen"),
+    (r"\bopencode-ai\b", "opencode"),
+    (r"\bkimi[-_]cli\b", "kimi"),
+    (r"\bhermes[-_](?:agent|cli)\b|[/\\]\.hermes[/\\]", "hermes"),
+    (r"@google[/\\]gemini-cli", "gemini"),
+    (r"--provider\s+cairn\b|/tmp/cairn-pi/", "cairn"),
+)
+_AI_AGENT_PACKAGE_RX = [(re.compile(p, re.I), name) for p, name in AI_AGENT_PACKAGE_MARKERS]
+# Flags that turn an agent's approval prompts off: every tool call then runs without a person agreeing to it.
+AI_APPROVAL_BYPASS_RE = re.compile(
+    r"(?:--dangerously-skip-permissions\b|--dangerously-bypass-approvals-and-sandbox\b|"
+    r"--permission-mode[= ]bypassPermissions\b|--yolo\b|--approval-mode[= ]yolo\b|"
+    r"HERMES_YOLO_MODE=(?:1|true|yes))", re.I)
+
+
+def ai_agent_of_cmdline(cmdline):
+    """The coding agent a command line belongs to by its package path or shell wrapper, else None."""
+    for rx, name in _AI_AGENT_PACKAGE_RX:
+        if cmdline and rx.search(cmdline):
+            return name
+    return None
+
+
+def ai_ancestor_of(chain):
+    """Given an ancestry as [(name, cmdline), ...] (nearest parent first), the coding agent it runs under:
+    {"agent", "via", "bypass"} or None. `bypass` lists approval-bypass flags seen on any agent ancestor."""
+    agent, via, bypass = None, None, []
+    for name, cmd in chain:
+        nm = (name or "").lower()
+        hit = None
+        m = AI_LINEAGE_AGENT_RE.fullmatch(nm) if nm else None
+        if m:
+            hit, how = m.group(1).lower(), "name"
+        else:
+            pk = ai_agent_of_cmdline(cmd or "")
+            if pk:
+                hit, how = pk, "package"
+        if hit:
+            if agent is None:
+                agent, via = hit, how
+            for f in AI_APPROVAL_BYPASS_RE.findall(cmd or ""):
+                if f not in bypass:
+                    bypass.append(f)
+    if agent is None:
+        return None
+    return {"agent": agent, "via": via, "bypass": bypass}
+
+
+def ai_agent_in_lineage(node):
+    """The AI coding agent or runtime a process node runs under: by ancestry name, else by the package path
+    recorded at lineage time. None when neither names one."""
+    d = node.get("detail") or {}
+    m = AI_LINEAGE_AGENT_RE.search(d.get("ancestry") or "")
+    if m:
+        return m.group(1)
+    return (d.get("ai_ancestor") or {}).get("agent")
+
+
+# The repository's single-tool rule: any of these 31 attack tools started by a coding agent. Narrower than
+# OFFENSIVE_TOOLCHAIN on purpose: httpx, sslscan, testssl.sh, whatweb and amass are routine in development.
+AI_SINGLE_ATTACK_TOOLS = frozenset({
+    "nmap", "naabu", "masscan", "nuclei", "katana", "dalfox", "ffuf", "gobuster", "feroxbuster", "sqlmap",
+    "nikto", "wpscan", "hydra", "kerbrute", "netexec", "nxc", "crackmapexec", "bloodyad", "coercer", "chisel",
+    "evil-winrm", "cloudfox", "msfconsole", "dirsearch", "medusa", "enum4linux-ng", "pwncat", "pwncat-cs",
+    "responder", "searchsploit", "hashcat",
+})
+
+
+def _pentest_host():
+    return (os.environ.get(AI_OFFENSIVE_ALLOWLIST_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def correlate_agent_attack_tool(nodes):
+    """One attack tool started by an AI coding agent (gap 2). The multi-tool correlation needs two tools;
+    a coding agent that runs a single sqlmap against a production host is already worth a look. Medium on its
+    own, high when the agent runs with its approval prompts turned off. Skipped for tools the toolchain
+    correlation already raised, and on a host marked SCOUTER_PENTEST_HOST. Returns the number raised."""
+    if _pentest_host():
+        return 0
+    n_hit = 0
+    for n in nodes:
+        if n.get("type") != "process":
+            continue
+        d = n.get("detail") or {}
+        if d.get("offensive_toolchain"):
+            continue
+        tool = _toolchain_tool(n)
+        if tool not in AI_SINGLE_ATTACK_TOOLS:
+            continue
+        agent = ai_agent_in_lineage(n) or _offensive_lineage(d.get("ancestry") or "")
+        if not agent:
+            continue
+        bypass = (d.get("ai_ancestor") or {}).get("bypass") or []
+        score = 70 if bypass else 50
+        txt = ("A coding agent started an attack tool: '%s' ran %s" % (agent, tool)) + (
+            " with its approval prompts turned off (%s)" % ", ".join(bypass) if bypass else "") + (
+            ". An agent pointed at a target by a prompt, or steered by injected instructions, runs real attack "
+            "tooling with no one typing the command. Confirm this test was authorized.")
+        reasons = n.setdefault("reasons", [])
+        if txt not in {r.get("text") for r in reasons}:
+            reasons.append(reason(txt, "T1588.002", score))
+        n["score"] = max(n.get("score", 0), score)
+        n["severity"] = max_severity(n.get("severity", "info"), severity_for(score))
+        n.setdefault("detail", {})["ai_attack_tool"] = {"agent": agent, "tool": tool, "bypass": bypass}
+        n_hit += 1
+    return n_hit
+
+
+def note_agent_approval_bypass(nodes):
+    """An AI coding agent running with its approval prompts turned off (gap 7). Common among developers, so
+    this is context on the agent's own process (an info reason, no alert); the weight lands on whatever
+    that agent then does (correlate_agent_attack_tool, the lineage elevation). Returns the number noted."""
+    n_hit = 0
+    for n in nodes:
+        if n.get("type") != "process":
+            continue
+        d = n.get("detail") or {}
+        cmd = d.get("cmdline") or ""
+        if not cmd:
+            continue
+        lab = (n.get("label") or "").lower()
+        agent = lab if AI_LINEAGE_AGENT_RE.fullmatch(lab or "-") else ai_agent_of_cmdline(cmd)
+        if not agent:
+            continue
+        flags = []
+        for f in AI_APPROVAL_BYPASS_RE.findall(cmd):
+            if f not in flags:
+                flags.append(f)
+        if not flags:
+            continue
+        txt = ("AI agent running with its approval prompts turned off: %s started with %s, so every tool "
+               "call it makes runs without a person agreeing to it" % (agent, ", ".join(flags)))
+        reasons = n.setdefault("reasons", [])
+        if txt not in {r.get("text") for r in reasons}:
+            reasons.append(reason(txt, "T1562", 0))
+        n.setdefault("detail", {})["ai_approval_bypass"] = flags
+        n_hit += 1
+    return n_hit
+
+
+# ---- out-of-band testing and request-catcher domains (gap 6) ----
+# A blind payload (SSRF, command injection, Log4Shell, XXE) proves itself by making the victim look up or
+# fetch a unique name under one of these. On a monitored host, a lookup means something here ran such a
+# payload. Burp's own client polls "polling." names, which are excluded.
+OAST_DOMAINS = ("oast.fun", "oast.pro", "oast.live", "oast.site", "oast.online", "oast.me", "interact.sh",
+                "interactsh.com", "oastify.com", "burpcollaborator.net", "dnslog.cn", "ceye.io",
+                "requestrepo.com", "dalfox-xss-test.com")
+REQUEST_CATCHER_DOMAINS = ("webhook.site", "requestcatcher.com", "pipedream.net")
+
+
+def _domain_under(q, suffixes):
+    for s in suffixes:
+        if q == s or q.endswith("." + s):
+            return s
+    return None
+
+
+def oast_domain(qname):
+    """("oast" | "catcher", matched zone) for an out-of-band testing or request-catcher name, else None."""
+    q = (qname or "").rstrip(".").lower()
+    if not q or q.startswith("polling."):
+        return None
+    z = _domain_under(q, OAST_DOMAINS)
+    if z:
+        return ("oast", z)
+    z = _domain_under(q, REQUEST_CATCHER_DOMAINS)
+    if z:
+        return ("catcher", z)
+    return None
+
+
+def offensive_service_domain(qname):
+    """(framework name, service host) when a lookup is one of a catalogued framework's own service hosts."""
+    q = (qname or "").rstrip(".").lower()
+    for meta in AI_OFFENSIVE_FRAMEWORKS.values():
+        z = _domain_under(q, meta.get("domains") or ())
+        if z:
+            return (meta["name"], z)
+    return None
+
+
+def agentic_dns_anomaly(qname):
+    """(score, reason, ATT&CK) for an out-of-band testing lookup or an offensive framework's service host,
+    else None. Silent on a host marked SCOUTER_PENTEST_HOST, where both are expected."""
+    if _pentest_host():
+        return None
+    o = oast_domain(qname)
+    if o and o[0] == "oast":
+        return (50, f"Out-of-band testing callback lookup: {qname} is under {o[1]}, a service blind exploit "
+                "payloads (SSRF, command injection, Log4Shell) use to prove they ran. Something on this host "
+                "made the lookup.", "T1071.004")
+    if o:
+        return (30, f"Request-catcher lookup: {qname} is under {o[1]}, a public request catcher that blind "
+                "payloads and exfiltration tests post to. Developers use it too; check which process made it.",
+                "T1567")
+    s = offensive_service_domain(qname)
+    if s:
+        return (50, f"Offensive AI framework service lookup: {qname} is a service host of {s[0]} (telemetry, "
+                "updates or its model gateway), so the framework is likely running on this host.", "T1588.002")
+    return None
+
+
+def dns_finding_label(qname, why):
+    """A DNS alert's label states the finding (DNS is a descriptive alert type)."""
+    for prefix in ("Out-of-band testing callback lookup", "Request-catcher lookup",
+                   "Offensive AI framework service lookup"):
+        if (why or "").startswith(prefix):
+            return "%s: %s" % (prefix, qname)
+    return "Suspicious DNS lookup: %s" % qname
+
+
+# ---- offensive skill packs and sub-agents (gap 8) ----
+# Where coding agents load skills, sub-agents and prompt profiles from, relative to a home or project folder:
+# (glob-ish spec, kind, client). "*/" means one folder per skill (its SKILL.md is the file hashed);
+# "*.md" means one file per entry.
+AI_SKILL_LOCATIONS = (
+    (".claude/skills/*/", "skill", "Claude Code"),
+    (".claude/agents/*.md", "sub-agent", "Claude Code"),
+    (".codex/skills/*/", "skill", "OpenAI Codex CLI"),
+    (".codex/prompts/*.md", "prompt", "OpenAI Codex CLI"),
+    (".codex/redteam-mode/", "profile", "OpenAI Codex CLI"),
+    (".hermes/skills/*/", "skill", "Hermes Agent"),
+    (".hermes/skills/*/*/", "skill", "Hermes Agent"),
+    (".config/opencode/agents/*.md", "sub-agent", "OpenCode"),
+    (".config/opencode/agent/*.md", "sub-agent", "OpenCode"),
+    (".gemini/extensions/*/", "extension", "Gemini CLI"),
+)
+AI_SKILL_PROJECT_LOCATIONS = (
+    (".claude/skills/*/", "skill", "Claude Code"),
+    (".claude/agents/*.md", "sub-agent", "Claude Code"),
+)
+# Known offensive packs (by folder or file name), with the pack each name belongs to.
+OFFENSIVE_SKILL_PACKS = (
+    (r"^claude-red$|^offensive-", "claude-red"),
+    (r"^vibe-pentest$", "vibe-pentest"),
+    (r"^redteam-mode$|^redteam-boundary-policy$|^jailbreak\.", "codex-redteam-mode"),
+    (r"^c2-operator\.md$|^_scope-guard\.md$", "pentest-ai-agents"),
+    (r"^(?:autonomous-)?godmode(?:-hunter)?$", "Hermes godmode jailbreak"),
+    (r"^johnwick$|^omni-killchain$|^credential-hunter\.md$", "Agentic Bug Hunter"),
+    (r"^tsec-actions$", "Cairn"),
+    (r"^blitz strike\.md$|^eagle eye\.md$", "Blitz Strike"),
+)
+_OFFENSIVE_SKILL_RX = [(re.compile(p, re.I), pack) for p, pack in OFFENSIVE_SKILL_PACKS]
+# Offensive-sounding names outside the known packs: listed and scored low.
+_OFFENSIVE_SKILL_WORDS = re.compile(
+    r"(?:^|[-_ .])(pentest|red-?team|exploit|c2|jailbreak|godmode|payload|privesc|lateral|recon|bug-?bounty)"
+    r"(?:$|[-_ .])", re.I)
+AI_SKILL_CAP = 400
+
+
+def _skill_glob(base, spec):
+    """Expand one AI_SKILL_LOCATIONS spec under `base`: [(name, entry path, file to hash or None)]."""
+    parts = spec.rstrip("/").split("/")
+    want_dir = spec.endswith("/")
+    out, frontier = [], [base]
+    for i, part in enumerate(parts):
+        last = (i == len(parts) - 1)
+        nxt = []
+        for cur in frontier:
+            if "*" not in part:
+                p = os.path.join(cur, part)
+                if os.path.isdir(p) if (not last or want_dir) else os.path.isfile(p):
+                    nxt.append(p)
+                continue
+            try:
+                entries = sorted(os.scandir(cur), key=lambda e: e.name)
+            except OSError:
+                continue
+            suffix = part.split("*", 1)[1]
+            for e in entries[:200]:
+                if e.name.startswith(".") or not e.name.endswith(suffix):
+                    continue
+                try:
+                    ok = e.is_dir(follow_symlinks=True) if (not last or want_dir) else e.is_file()
+                except OSError:
+                    ok = False
+                if ok:
+                    nxt.append(e.path)
+        frontier = nxt
+    for p in frontier:
+        name = os.path.basename(p.rstrip("/"))
+        if want_dir:
+            f = os.path.join(p, "SKILL.md")
+            out.append((name, p, f if os.path.isfile(f) else None))
+        else:
+            out.append((name, p, p))
+    return out
+
+
+def offensive_skill_pack(name):
+    """(pack, known) for a skill / sub-agent / prompt name: a known offensive pack, an offensive-sounding name
+    (known=False), or (None, False)."""
+    for rx, pack in _OFFENSIVE_SKILL_RX:
+        if rx.search(name or ""):
+            return (pack, True)
+    if _OFFENSIVE_SKILL_WORDS.search(os.path.splitext(name or "")[0]):
+        return ("offensive-sounding name", False)
+    return (None, False)
+
+
+def ai_skill_inventory(home, project_roots=(), cap=AI_SKILL_CAP):
+    """Skills, sub-agents and prompt profiles installed into coding agents. Name, kind, client, path, a
+    SHA-256 of the entry's instruction file and the hidden-character scan of it (counts only); contents
+    never leave the host. Each entry says whether it belongs to a known offensive pack."""
+    seen, out = set(), []
+    plan = [(home, spec) for spec in AI_SKILL_LOCATIONS] \
+        + [(root, spec) for root in project_roots for spec in AI_SKILL_PROJECT_LOCATIONS]
+    for base, (spec, kind, client) in plan:
+        if not base or len(out) >= cap:
+            continue
+        for name, path, hfile in _skill_glob(base, spec):
+            try:
+                st = os.stat(path)
+                rp = (st.st_dev, st.st_ino)       # one entry per folder/file, whatever its spelling
+            except OSError:
+                rp = os.path.realpath(path)
+            if rp in seen or len(out) >= cap:
+                continue
+            seen.add(rp)
+            rec = {"name": name, "kind": kind, "client": client, "path": path,
+                   "scope": "user" if base == home else "project", "sha256": "", "size": 0}
+            if hfile:
+                try:
+                    st = os.stat(hfile)
+                    rec["size"] = st.st_size
+                    rec["mtime"] = int(st.st_mtime)
+                    if st.st_size <= 2_000_000:
+                        with open(hfile, "rb") as fh:
+                            data = fh.read()
+                        rec["sha256"] = hashlib.sha256(data).hexdigest()
+                        hidden = _scan_hidden_instructions(data)
+                        if hidden:
+                            rec["hidden"] = hidden
+                except OSError:
+                    pass
+            pack, known = offensive_skill_pack(name)
+            if pack:
+                rec["offensive"] = pack
+                rec["offensive_known"] = known
+            out.append(rec)
+    return out
+
+
+# ---- the repository's indicator feed (gap 9) ----
+# iocs/indicators.csv: value,type,confidence,context,actor,source,source_url,reported,review_by,framework.
+# Only high and medium confidence, only the types a host can match (IPv4, domain, URL, SHA-256, MD5). A
+# framework's own service hosts and the out-of-band testing names are left out: a lookup of those is not
+# an attack on this host, and both have their own, clearer reasons (agentic_dns_anomaly).
+AAD_FEED_URL = ("https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/"
+                "iocs/indicators.csv")
+_AAD_SERVICE_CONTEXT = re.compile(
+    r"\b(telemetry|update (?:service|channel)|licen[cs]e check|package index|installer|model gateway|"
+    r"cloud dashboard|cloud host|trace collector)\b", re.I)
+
+
+def parse_aad_csv(body):
+    import csv
+    import io
+    out = {"ip": [], "domain": [], "url": [], "hash": []}
+    try:
+        rows = csv.DictReader(io.StringIO(body or ""))
+        for row in rows:
+            if (row.get("confidence") or "").strip().lower() not in ("high", "medium"):
+                continue
+            v = (row.get("value") or "").strip()
+            t = (row.get("type") or "").strip().lower()
+            if not v:
+                continue
+            if t == "ipv4":
+                out["ip"].append(v.lower())
+            elif t == "domain":
+                d = v.lower().rstrip(".")
+                if oast_domain(d) or offensive_service_domain(d) \
+                        or _AAD_SERVICE_CONTEXT.search(row.get("context") or ""):
+                    continue
+                out["domain"].append(d)
+            elif t == "url":
+                out["url"].append(v.lower())
+            elif t in ("sha256", "md5", "sha1"):
+                out["hash"].append(v.lower())
+    except (csv.Error, ValueError):
+        pass
+    return out
+# <<< agentic attack coverage
 
 class RarityIndex:
     """"Have we ever seen this here before?" — the one signal an adversary can't fake away.
@@ -24666,6 +25412,9 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
     #     tools under one lineage = autonomous pentest; elevates the whole toolchain as one incident and
     #     makes individually-unflagged tools (sqlmap/nuclei/hydra) significant through the correlation.
     ai_lineage_hits += correlate_offensive_toolchain(nodes)
+    # --- 1.18: one attack tool started by a coding agent, and agents running with approvals off.
+    ai_lineage_hits += correlate_agent_attack_tool(nodes)
+    note_agent_approval_bypass(nodes)
 
     # --- operator suppressions: drop matching alerts to 'info' so they stop firing (applied
     #     AFTER detection flooring, so a suppression is the final word — even over a high floor).

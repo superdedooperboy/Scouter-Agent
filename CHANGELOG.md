@@ -195,6 +195,62 @@ agents, versioned independently.
   - New endpoints: `/api/ti-adversary`, `/api/ti-group`, `/api/ti-sightings`, `/api/ti-lookup`,
     `/api/ti-retrohunt` and `/api/ti-exploited`. The Mesh may read all but the lookup, which stays
     on the host.
+- **Offensive AI coverage from ThreatDefence/agentic-attack-detections.** Both agents and the Mesh.
+  We compared Scouter's 1.15 offensive-AI detections with
+  [ThreatDefence/agentic-attack-detections](https://github.com/ThreatDefence/agentic-attack-detections)
+  (MIT License, Copyright (c) 2026 ThreatDefence Pty Ltd and contributors) and filled the host-side
+  gaps. Name lists, paths and indicators come from that repository; each framework entry records the
+  folder it came from.
+  - **46 more offensive AI frameworks.** The catalog grows from 10 to 56. Among them: Blitz Strike,
+    NeuroSploit, Decepticon, NyxStrike, LazyOwn, Virga, PentesterFlow, numasec, Xalgorix, Pensar
+    Apex, MCP Kali Server, Pentest Swarm AI and 0security. A framework is found by its program,
+    a command-line signature (`blitzstrike serve`, `python -m pentestagent`) or a file it leaves
+    (`~/.pentesterflow`, `~/.cai/api_auth.json`). New entries match only the program a process runs
+    as, never a later argument, so `git clone …/redai` doesn't count. Names that collide with other
+    software (Ares, Guardian, Apex, Hermes, Mitsu, Shannon, RAPTOR, Cain) need a path or signature.
+    Their MCP servers join the offensive-MCP tokens.
+  - **One attack tool started by a coding agent.** A coding agent (Claude Code, Codex, Qwen Code,
+    Kimi, OpenCode, Gemini) that starts one of 31 attack tools (sqlmap, nuclei, netexec,
+    evil-winrm, chisel…) raises "Coding agent started an attack tool" at medium, or high when the
+    agent runs with approvals off. Before, a single tool needed a second one or an existing
+    detection. Silent on a host marked `SCOUTER_PENTEST_HOST`.
+  - **Coding agents under node, bun or python.** The ancestry shows the runtime, so the agent is now
+    also found by its package path (`@anthropic-ai/claude-code`, `@openai/codex`, `@qwen-code/`,
+    `kimi_cli`, `hermes-agent`) or Claude Code's shell snapshot. This feeds the 1.15 lineage
+    elevation and the toolchain correlation too. Kimi CLI and Qwen Code join the Agent CLI list.
+  - **Approvals turned off.** An agent started with `--dangerously-skip-permissions`, `--yolo`,
+    `--dangerously-bypass-approvals-and-sandbox` or `HERMES_YOLO_MODE` gets a note on its process
+    (context, no alert). Anything it then runs that is flagged says so, and a single attack tool
+    under it is high.
+  - **More attack tools in the toolchain correlation:** naabu, katana, dalfox, kerbrute, nxc,
+    bloodyAD, coercer, cloudfox, dirsearch, enum4linux-ng, searchsploit, interactsh-client, and a new
+    post-exploitation phase (chisel, evil-winrm, pwncat).
+  - **Out-of-band testing lookups.** A DNS lookup under interactsh / `oast.*`, Burp Collaborator,
+    dnslog.cn, ceye.io or requestrepo raises "Out-of-band testing callback lookup" (medium): a blind
+    exploit payload ran here. Request catchers (webhook.site, pipedream.net) are low. Burp's own
+    `polling.` names are excluded. A new built-in rule, `b-oast-callback`, catches these names in
+    a command line when there is no DNS source.
+  - **Framework service lookups.** A lookup of a framework's own telemetry, update or gateway host
+    (CAI's aliasrobotics.com, PentAGI updates, Strix telemetry, pentest-ai, OpenHack, Decepticon)
+    raises "Offensive AI framework service lookup" (medium).
+  - **Offensive skills and sub-agents.** AI Surface has a new section, "Agent skills & sub-agents".
+    It lists what is installed into Claude Code, Codex, Hermes, OpenCode and Gemini, in the home
+    folder and in project folders. Each entry is recorded as name, path and SHA-256, and scanned for
+    hidden characters like instruction files. Known offensive packs (claude-red, vibe-pentest,
+    codex-redteam-mode, pentest-ai-agents, the Hermes godmode jailbreak) raise "Offensive skill
+    installed for a coding agent" (medium; low for a name that only sounds offensive). Hidden
+    characters in a skill raise "Hidden instructions in an agent skill". The Mesh host view and the
+    fleet AI Surface view show both.
+  - **21 more model API hosts** for the LLM-egress finding: DashScope (Qwen), Moonshot (Kimi), Zhipu
+    GLM, MiniMax, Volcengine Ark, SiliconFlow, StepFun, Baidu Qianfan and others.
+  - **Indicator feed, on by default.** "Agentic attack indicators (ThreatDefence)" is built from the
+    repository's `indicators.csv`. It keeps only high- and medium-confidence IPs, domains, URLs and
+    hashes (about 240), at medium severity. A framework's own service hosts and the out-of-band
+    testing names are left out, since a lookup of one means the tool is installed, not that this
+    host was attacked. Both have their own findings above.
+  - **Linux: fileless execution and kernel-thread masquerade.** New built-in rules: `b-memfd-exec` (a
+    process running from `/memfd:`; runc's own copy is excluded) and `b-kworker-masq` (a process with
+    an executable on disk whose command line reads `[kworker/…]`).
 
 ### Changed
 
@@ -236,6 +292,10 @@ agents, versioned independently.
 
 ### Fixed
 
+- **Project folders were scanned twice on a Mac with `~/Projects`.** Both agents. Present in earlier
+  releases. The AI Surface looks in `~/Projects` and `~/projects`, which are the same folder on a
+  case-insensitive volume, so a project's CLAUDE.md or `.mcp.json` was listed twice. Folders are now
+  told apart by the folder itself rather than how its name is spelled.
 - **A download from Google Docs, GitHub or another shared host could match URLhaus by host.** Both
   agents. Present in earlier releases. URLhaus lists malicious URLs, and the agent also matched each
   one's host, so one bad file on a shared Google export node flagged every unrelated PDF downloaded

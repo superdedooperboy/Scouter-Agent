@@ -5131,7 +5131,7 @@ function aiRemoteCell(ip,port,geo){
   return '<td class="hint" style="font-variant-numeric:tabular-nums">'+line+'</td>'; }
 // Section id by title, so the count tiles can scroll straight to a sub-section (and so the mapping
 // lives in one place instead of on every call site).
-var AISURF_SECID={'Non-human identities':'aisec-nhi','Agent file-reach':'aisec-access','Agent CLIs':'aisec-agents','Local LLM runtimes':'aisec-runtimes','Offensive AI frameworks':'aisec-offensive','MCP servers':'aisec-mcp','Agent instruction files':'aisec-context','LLM API egress':'aisec-egress'};
+var AISURF_SECID={'Non-human identities':'aisec-nhi','Agent file-reach':'aisec-access','Agent CLIs':'aisec-agents','Local LLM runtimes':'aisec-runtimes','Offensive AI frameworks':'aisec-offensive','Agent skills & sub-agents':'aisec-skills','MCP servers':'aisec-mcp','Agent instruction files':'aisec-context','LLM API egress':'aisec-egress'};
 function aiSurfSection(title,sub,rows,rowFn,heads){
   const _sid=AISURF_SECID[title]||'';
   let h='<div'+(_sid?(' id="'+_sid+'"'):'')+' style="margin-top:14px;scroll-margin-top:8px"><div style="font-weight:700">'+esc(title)+' <span class="hint" style="font-weight:400">· '+rows.length+'</span></div>'+
@@ -5163,7 +5163,7 @@ function aiSurfDraw(){
   // count tiles
   h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">'+
      aiTile(c.agents||0,'Agent CLIs','aisec-agents')+aiTile(c.nhi||0,'Identities','aisec-nhi')+aiTile(c.runtimes||0,'LLM runtimes','aisec-runtimes')+aiTile(c.mcp||0,'MCP servers','aisec-mcp')+
-     aiTile(c.context||0,'Instruction files','aisec-context')+aiTile(c.egress||0,'LLM egress','aisec-egress')+
+     aiTile(c.context||0,'Instruction files','aisec-context')+aiTile(c.skills||0,'Skills & sub-agents','aisec-skills')+aiTile(c.egress||0,'LLM egress','aisec-egress')+
      (c.offensive?('<div onclick="aiSurfScrollTo(\'aisec-offensive\')" title="Jump to Offensive AI frameworks" style="flex:1;min-width:92px;text-align:center;border:1px solid var(--sev-high);border-radius:8px;padding:8px 4px;background:var(--tint-hot-bg);cursor:pointer"><b style="display:block;font-size:20px;font-variant-numeric:tabular-nums;color:var(--sev-high)">'+c.offensive+'</b><span style="color:var(--muted);font-size:11px">Offensive AI</span></div>'):'')+
      '<div onclick="aiSurfScrollTo(\'aisec-exposures\')" title="Jump to Exposures" style="flex:1;min-width:92px;text-align:center;cursor:pointer;border:1px solid '+(finds?'var(--sev-high)':'var(--line)')+';border-radius:8px;padding:8px 4px;background:'+(finds?'var(--tint-hot-bg)':'var(--panel2)')+'">'+
      '<b style="display:block;font-size:20px;font-variant-numeric:tabular-nums;color:'+(finds?'var(--sev-high)':'var(--txt)')+'">'+finds+'</b><span style="color:var(--muted);font-size:11px">Exposures</span></div></div>';
@@ -5218,6 +5218,15 @@ function aiSurfDraw(){
          return '<td>'+esc(o.name)+'</td><td class="hint">'+esc((o.evidence||[]).join(', '))+'</td><td>'+(flags.join(' '))+'</td><td class="hint" style="word-break:break-all">'+esc(o.path||'')+'</td>';
        }, ['Framework','Evidence','State','Path']);
   }
+  // --- Skills, sub-agents and prompt profiles (1.18) ---
+  h+=aiSurfSection('Agent skills & sub-agents','Skills, sub-agents and prompt profiles installed into coding agents (Claude Code, Codex, Hermes, OpenCode, Gemini). Recorded as name, path and SHA-256 only, and scanned for hidden characters like instruction files. Known offensive packs (claude-red, vibe-pentest, codex-redteam-mode, pentest-ai-agents, Hermes godmode) are flagged'+(d.pentest_host?' (host marked SCOUTER_PENTEST_HOST — advisory only)':'')+'.',
+     (d.skills||[]), k=>{
+       let flags=[];
+       if(k.offensive) flags.push(k.offensive_known?aiChip('offensive pack: '+k.offensive,'var(--sev-medium)'):aiChip('offensive-sounding name','var(--sev-low)'));
+       if(k.hidden) flags.push(aiChip('⚠ hidden ×'+(k.hidden.count||'?'),'var(--sev-high)'));
+       if(k.scope==='project') flags.push(aiChip('project','var(--muted)'));
+       return '<td>'+esc(k.name||'')+'</td><td>'+esc(k.kind||'')+'</td><td>'+esc(k.client||'')+'</td><td class="hint" style="word-break:break-all">'+esc(k.path||'')+'</td><td>'+(flags.join(' '))+'</td>';
+     }, ['Name','Kind','Agent','Path','']);
   // --- MCP servers ---
   h+=aiSurfSection('MCP servers','Model Context Protocol servers the agents can call. Env is shown as key names only — never values.',
      (d.mcp||[]), s=>{

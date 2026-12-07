@@ -1,6 +1,6 @@
 {
  "platform": "Linux",
- "count": 106,
+ "count": 109,
  "rules": [
   {
    "id": "b-revshell",
@@ -713,6 +713,51 @@
    "confidence_label": "probable"
   },
   {
+   "id": "b-memfd-exec",
+   "name": "Process running from memory (memfd)",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1620",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "exe",
+     "op": "regex",
+     "value": "^/memfd:(?!runc_cloned)"
+    }
+   ],
+   "description": "A process whose executable is an anonymous memory file (/memfd:...). Loaders write a payload into memfd_create() and exec it so nothing touches disk; agent-driven Linux intrusions use it to run implants. runc's own runc_cloned copy is excluded.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-kworker-masq",
+   "name": "Userland process disguised as a kernel worker thread",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1036",
+   "match": "all",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "^\\[kworker/"
+    },
+    {
+     "field": "exe",
+     "op": "regex",
+     "value": "^/"
+    }
+   ],
+   "description": "A userland process (it has an executable on disk) whose command line reads [kworker/...]. Kernel worker threads have no executable; malware renames itself to blend into ps output, a step seen in agent-driven intrusions.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
    "id": "b-ai-offensive-hexstrike",
    "name": "HexStrike AI offensive framework",
    "enabled": true,
@@ -801,9 +846,44 @@
      "field": "cmdline",
      "op": "regex",
      "value": "\\b(?:wintermute\\.py|pentestgpt|hackingbuddygpt)\\b"
+    },
+    {
+     "field": "label",
+     "op": "in",
+     "value": "blitzstrike,aria-x,clearwing,cochise,cybermes-mcp,darkmoon-mcp,darkmoon-cli,decepticon,pentestagent,kaligpt,kali-server-mcp,neurosploit,neurosploit-mcp,numasec,openhack,ptai,pentestcode,pentesterflow,pentesterflow-browser-mcp,pentestswarm,redai,vigilo-record,virga-server,virga-cli,virga-mcp-stdio,xalgorix,0security,tch-agent,bughunter-agent,cain-agent,deadend-jsonrpc-server"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\b(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\\.py\\b"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\b(?:blitzstrike\\s+serve|aria-x\\s+serve|bughunter\\s+mcp\\s+serve|pensar(?:\\.js)?\\s+(?:targeted-)?pentest)\\b"
     }
    ],
-   "description": "An autonomous, LLM-driven offensive/pentest framework process (CAI, Strix, PentAGI, hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn). These drive real attack tooling (nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use \u2014 authorized pentesters run them \u2014 so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI framework present' finding; matched on exact program names to keep false positives near zero.",
+   "description": "An autonomous, LLM-driven offensive/pentest framework process (CAI, Strix, PentAGI, hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn). These drive real attack tooling (nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use \u2014 authorized pentesters run them \u2014 so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI framework present' finding; matched on exact program names to keep false positives near zero. 1.18 adds the frameworks profiled by ThreatDefence/agentic-attack-detections (Blitz Strike, NeuroSploit, Decepticon, numasec, PentesterFlow, Virga, Xalgorix and others).",
+   "confidence": 2,
+   "confidence_label": "probable"
+  },
+  {
+   "id": "b-oast-callback",
+   "name": "Out-of-band testing domain in a command line",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "medium",
+   "mitre": "T1071",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\b[a-z0-9-]+\\.(?:oast\\.(?:fun|pro|live|site|online|me)|interact\\.sh|interactsh\\.com|oastify\\.com|burpcollaborator\\.net|dnslog\\.cn|ceye\\.io)\\b"
+    }
+   ],
+   "description": "A command line that names an out-of-band testing domain (interactsh / oast.*, Burp Collaborator, dnslog.cn, ceye.io). Blind exploit payloads (SSRF, command injection, Log4Shell) use these to prove they ran, and AI pentest agents pass them to their scanners. On a monitored server it usually means a payload executed here; on an authorized tester's own machine, suppress it.",
    "confidence": 2,
    "confidence_label": "probable"
   },

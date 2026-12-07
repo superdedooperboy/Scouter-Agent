@@ -1982,5 +1982,138 @@ class AlertsSettleWhenTheirTargetComesBack(_WatchFixture):
         self.assertFalse(ev["active"])
 
 
+
+class AWildcardIncludeIsWalkedLiterally(unittest.TestCase):
+    """Round 13, P2: the glob helper escaped a matched directory, then read the escaped brackets as a
+    new wildcard and matched the same directory again until RecursionError. Found while checking: it
+    ordered matches per directory, where ssh sorts the whole list by full path."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+    PQ = "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"
+    CLASSICAL = "KexAlgorithms curve25519-sha256\n"
+
+    def setUp(self):
+        self.etc = tempfile.mkdtemp()
+
+    def _write(self, rel, text):
+        path = os.path.join(self.etc, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def _policy(self):
+        return agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)["client"]
+
+    def test_a_bracketed_directory_name(self):
+        """The auditor's fixture: OpenSSH loads it and selects classical key exchange."""
+        self._write("ssh_config", "Include fragments/*/*.conf\n")
+        self._write("fragments/pool[old]/a.conf", self.CLASSICAL)
+        c = self._policy()
+        self.assertEqual(c["verdict"], "classical")
+        self.assertNotIn("incomplete", c)
+        self.assertTrue(c["source"].endswith("pool[old]/a.conf:1"))
+
+    def test_matches_are_ordered_by_full_path_as_ssh_does(self):
+        """ssh's glob(3) sorts a-b/x.conf before a/x.conf ("-" sorts before "/"), and the first value
+        read wins."""
+        self._write("ssh_config", "Include fragments/*/x.conf\n")
+        self._write("fragments/a/x.conf", self.PQ)
+        self._write("fragments/a-b/x.conf", self.CLASSICAL)
+        c = self._policy()
+        self.assertEqual(c["verdict"], "classical")
+        self.assertTrue(c["source"].endswith("a-b/x.conf:1"))
+
+    def test_nested_wildcards_under_bracketed_names(self):
+        for rel in ("f/p[1]/q*/x.conf", "f/p[1]/q2/x.conf", "f/p2/q[a]/x.conf"):
+            self._write(rel, "")
+        got = agent._pqc_glob_checked(os.path.join(self.etc, "f", "*", "*", "x.conf"), [])
+        self.assertEqual([g[len(self.etc):] for g in got],
+                         ["/f/p2/q[a]/x.conf", "/f/p[1]/q*/x.conf", "/f/p[1]/q2/x.conf"])
+
+
+class OpenSslAliasesAreTheSameFile(unittest.TestCase):
+    """Round 13, P2: discovery kept only the first path to each file. A symlink found before an alerted
+    config hid the original path, which round 12 took for a deletion, so the alert resolved though the
+    file and its downgraded Groups were unchanged."""
+
+    PQ2 = "Groups = X25519MLKEM768:SecP256r1MLKEM768:X25519\n"
+    PQ1 = "Groups = X25519MLKEM768:X25519\n"
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.d, "real"))
+        self.cnf = os.path.join(self.d, "real", "openssl.cnf")
+        self.write(self.cnf, self.PQ2)
+        self.cands = [os.path.join(self.d, "*", "openssl.cnf")]
+
+        def state(col):
+            unl, files = [], {}
+            texts = agent.pqc_openssl_cnf_texts(self.cands, unl, files)
+            return agent.pqc_watch_state(None, texts, None, unl, files)
+        self.c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None, watch_fn=state)
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def alias(self, name="a-alias", to=None):
+        os.makedirs(os.path.join(self.d, name))
+        p = os.path.join(self.d, name, "openssl.cnf")
+        os.symlink(to or self.cnf, p)
+        return p
+
+    def test_adding_an_alias_keeps_the_alert(self):
+        """The auditor's fixture: the alias sorts first."""
+        self.c.check_watch()
+        self.write(self.cnf, self.PQ1)
+        self.c.check_watch()
+        (ev,) = self.c.downgrades
+        self.alias()
+        self.c.check_watch()
+        (ev,) = self.c.downgrades                                            # no new alert for the alias
+        self.assertTrue(ev["active"])
+        self.write(self.cnf, self.PQ2)                                       # undone through the file
+        self.c.check_watch()
+        self.assertFalse(ev["active"])
+
+    def test_one_file_seen_through_two_paths_is_one_alert(self):
+        a = self.alias()
+        self.c.check_watch()
+        self.write(self.cnf, self.PQ1)
+        self.c.check_watch()
+        (ev,) = self.c.downgrades
+        self.assertEqual(sorted(ev["where"]), sorted([a, self.cnf]))
+
+    def test_a_path_left_out_but_still_on_disk_keeps_the_alert(self):
+        self.cands = [self.cnf]
+        self.c.check_watch()
+        self.write(self.cnf, self.PQ1)
+        self.c.check_watch()
+        self.cands = []                                                      # not discovered this pass
+        self.c.check_watch()
+        (ev,) = self.c.downgrades
+        self.assertTrue(ev["active"])
+        os.remove(self.cnf)                                                  # now confirmed absent
+        self.c.check_watch()
+        self.assertFalse(ev["active"])
+
+    def test_a_repointed_symlink_is_compared_with_its_new_file(self):
+        other = os.path.join(self.d, "other.cnf")
+        self.write(other, self.PQ1)
+        link = os.path.join(self.d, "link.cnf")
+        os.symlink(self.cnf, link)
+        self.cands = [link]
+        self.c.check_watch()
+        os.remove(link)
+        os.symlink(other, link)                                              # the location now loads PQ1
+        self.c.check_watch()
+        (ev,) = self.c.downgrades
+        self.assertEqual(ev["removed"], ["SecP256r1MLKEM768"])
+        os.remove(link)
+        os.symlink(self.cnf, link)
+        self.c.check_watch()
+        self.assertFalse(ev["active"])
+
+
 if __name__ == "__main__":
     unittest.main()

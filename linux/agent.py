@@ -17290,13 +17290,14 @@ def _pqc_pq_group(name):
     return "mlkem" in n or "kyber" in n or n == "default"
 
 
-def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None, openssl_unlisted=None):
+def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None, openssl_unlisted=None, openssl_files=None):
     """What the downgrade watch compares: post-quantum algorithms present in each SSH/OpenSSL config and
     the SSH clients' verdicts. `openssl` maps a config path to its text (None when unreadable).
     st["unchecked"] lists the targets this pass couldn't judge: a policy read only in part (its value
     would be a guess, usually OpenSSH's defaults), an invalid one, an unreadable OpenSSL config.
     st["ssh_homes"] lists the homes whose SSH config was read (see pqc_watch_settle). `openssl_unlisted`
-    lists directories an OpenSSL config pattern couldn't search: what was found there before is unchecked."""
+    lists directories an OpenSSL config pattern couldn't search: what was found there before is unchecked.
+    st["openssl_files"] ({path: real file}) lets an alias be compared with the file it points to."""
     unchecked = []
 
     def side(x, target):
@@ -17330,6 +17331,7 @@ def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None, openssl_unlisted=
             continue
         g = pqc_openssl_groups(text)
         st["openssl"][path] = None if g is None else {"groups": g, "pq": [x for x in g if _pqc_pq_group(x)]}
+    st["openssl_files"] = {p: f for p, f in (openssl_files or {}).items() if p in st["openssl"]}
     return st
 
 
@@ -17399,7 +17401,7 @@ def pqc_ssh_read_failed(ssh, why):
     return out
 
 
-def pqc_watch_settle(base, cur, now=None, active=()):
+def pqc_watch_settle(base, cur, now=None, active=(), gone=()):
     """`cur` completed against the previous baseline `base`, as it is compared and then kept:
     - a user who had a policy of their own in `base`, whose home is still read and who now has none,
       uses the system policy (marked `inherits`), so removing a post-quantum setting is a downgrade;
@@ -17411,8 +17413,9 @@ def pqc_watch_settle(base, cur, now=None, active=()):
     - a target this pass couldn't judge keeps its last reliable value, so a downgrade seen once it can
       be read again is measured against what was really there;
     - `active` (the targets of active alerts) brings back a home whose baseline has expired, so it is
-      compared again when it returns, and settles an OpenSSL config confirmed gone (the library default
-      applies again).
+      compared again when it returns;
+    - `gone` (alerted OpenSSL configs check_watch confirmed absent on disk) settles them: the library
+      default applies again. Missing from this pass alone proves nothing (an alias, a moved candidate);
     st["ssh_homes"] and tls_fallback["checked"] are only needed here and aren't kept."""
     now = int(time.time() if now is None else now)
     out = dict(cur, ssh_users=dict(cur.get("ssh_users") or {}), openssl=dict(cur.get("openssl") or {}))
@@ -17447,8 +17450,7 @@ def pqc_watch_settle(base, cur, now=None, active=()):
         if t.startswith("openssl_dir:"):
             d = t[12:].rstrip("/") + "/"
             unchecked += ["openssl:" + p for p in bo if p.startswith(d) and p not in out["openssl"]]
-    for t in active:
-        # an alerted OpenSSL config that is neither here nor unchecked was confirmed gone
+    for t in gone:
         if t.startswith("openssl:") and t[8:] not in out["openssl"] and t not in unchecked:
             out["openssl"][t[8:]] = None
     bfb = base.get("tls_fallback") or {}
@@ -17467,8 +17469,44 @@ def pqc_watch_settle(base, cur, now=None, active=()):
         elif t.startswith("openssl:"):
             if t[8:] in bo:
                 out["openssl"][t[8:]] = bo[t[8:]]
+    # the real file behind each path kept (a carried path keeps the one it had)
+    files = {p: f for p, f in (base.get("openssl_files") or {}).items() if p in out["openssl"]}
+    files.update(cur.get("openssl_files") or {})
+    out["openssl_files"] = files
     out["unchecked"] = unchecked
     out["ssh_absent"] = absent
+    return out
+
+
+def _pqc_openssl_twin(target, base, cur, b):
+    """For a new OpenSSL path, the baseline target of another path to the same file, or None."""
+    if not target.startswith("openssl:"):
+        return None
+    real = (cur.get("openssl_files") or {}).get(target[8:])
+    if not real:
+        return None
+    for q, f in sorted((base.get("openssl_files") or {}).items()):
+        if f == real and "openssl:" + q in b:
+            return "openssl:" + q
+    return None
+
+
+def pqc_watch_collapse(events, files):
+    """One event per OpenSSL file: the same change seen at several paths (aliases) is one downgrade,
+    reported at the first path with every path in "where"."""
+    out, seen = [], {}
+    for ev in events:
+        real = files.get(ev["target"][8:]) if ev["target"].startswith("openssl:") else None
+        if real is None:
+            out.append(ev)
+            continue
+        key = (real, tuple(ev.get("removed") or []))
+        if key in seen:
+            seen[key]["where"].append(ev["target"][8:])
+            continue
+        ev = dict(ev, where=[ev["target"][8:]])
+        seen[key] = ev
+        out.append(ev)
     return out
 
 
@@ -17483,7 +17521,10 @@ def pqc_watch_compare(base, cur):
         if target in unchecked:
             continue                 # not judged this pass (pqc_watch_settle kept the last value)
         if target not in b:
-            if target.startswith("openssl:") and isinstance(now, dict) and not now["pq"]:
+            twin = _pqc_openssl_twin(target, base, cur, b)
+            if twin is not None:
+                before = b[twin]     # a new path to a file already watched: compared with that file
+            elif target.startswith("openssl:") and isinstance(now, dict) and not now["pq"]:
                 before = "absent"   # a new config file that sets classical-only groups
             else:
                 continue
@@ -17514,15 +17555,26 @@ def pqc_downgrade_node(ev):
                                       "builtin": True, "explanation": PQC_DOWNGRADE_EXPLAIN}]}}
 
 
+def _pqc_glob_magic(s):
+    return any(ch in s for ch in "*?[")
+
+
 def _pqc_glob_checked(pat, unlisted):
     """glob.glob(pat) that doesn't drop what it can't look up: a file under a directory the pattern
     matched is returned for the caller to check itself, and a directory that couldn't be listed is
-    appended to `unlisted`."""
+    appended to `unlisted`. Sorted by full path, as ssh's glob(3) sorts an Include's matches (the order
+    decides which KexAlgorithms is read first)."""
     parts = pat.split("/")
-    i = next((k for k, s in enumerate(parts) if any(ch in s for ch in "*?[")), None)
+    i = next((k for k, s in enumerate(parts) if _pqc_glob_magic(s)), None)
     if i is None:
         return [pat]
-    base = "/".join(parts[:i]) or "/"
+    return sorted(_pqc_glob_walk("/".join(parts[:i]) or "/", parts[i:], unlisted))
+
+
+def _pqc_glob_walk(base, parts, unlisted):
+    """Expand the pattern components `parts` under the LITERAL directory `base`. A matched directory is
+    carried on as a literal path and never read back as a pattern, so a name like `pool[old]` can't be
+    taken for a wildcard (round 12 re-parsed it and recursed without end)."""
     try:
         os.listdir(base)
     except (FileNotFoundError, NotADirectoryError):
@@ -17530,26 +17582,33 @@ def _pqc_glob_checked(pat, unlisted):
     except OSError:
         unlisted.append(base)
         return []
-    if i == len(parts) - 1:
-        return sorted(glob.glob(pat))
-    rest, out = "/".join(parts[i + 1:]), []
-    for d in sorted(glob.glob("/".join(parts[:i + 1]))):
-        if any(ch in rest for ch in "*?["):
-            out += _pqc_glob_checked(glob.escape(d) + "/" + rest, unlisted)
+    hits = glob.glob(os.path.join(glob.escape(base), parts[0]))
+    rest = parts[1:]
+    if not rest:
+        return hits
+    j = next((k for k, s in enumerate(rest) if _pqc_glob_magic(s)), None)
+    out = []
+    for d in hits:
+        if j is None:
+            out.append(os.path.join(d, *rest))
         else:
-            out.append(os.path.join(d, rest))
+            out += _pqc_glob_walk(os.path.join(d, *rest[:j]), rest[j:], unlisted)
     return out
 
 
-def pqc_openssl_cnf_texts(candidates, unlisted=None):
-    """{path: text} for the OpenSSL config files among `candidates` (globs allowed), one entry per real
-    file. Text is None when the file can't be read, or when Scouter can't tell whether it is there
-    (permission denied on the way): only a confirmed absence leaves a file out. Directories a pattern
-    couldn't search are appended to `unlisted`."""
-    out, seen = {}, set()
+def pqc_openssl_cnf_texts(candidates, unlisted=None, files=None):
+    """{path: text} for every location among `candidates` (globs allowed) that holds an OpenSSL config
+    file. Aliases (two paths to one file) are kept apart: each is a location a program may load, and
+    dropping one would make it look deleted. `files` (when given) gets {path: real file} so the watch
+    can tell aliases apart. Text is None when the file can't be read, or when Scouter can't tell whether
+    it is there (permission denied on the way): only a confirmed absence leaves a path out. Directories
+    a pattern couldn't search are appended to `unlisted`."""
+    out = {}
     unlisted = unlisted if unlisted is not None else []
     for pat in candidates:
         for p in _pqc_glob_checked(pat, unlisted):
+            if p in out:
+                continue
             state = pqc_path_state(p)
             if state == "absent":
                 continue
@@ -17557,9 +17616,10 @@ def pqc_openssl_cnf_texts(candidates, unlisted=None):
                 out[p] = None
                 continue
             rp = os.path.realpath(p)
-            if rp in seen or not os.path.isfile(rp):
+            if not os.path.isfile(rp):
                 continue
-            seen.add(rp)
+            if files is not None:
+                files[p] = rp
             out[p] = _pqc_read_small(p, 256 * 1024)
     return out
 
@@ -18171,7 +18231,8 @@ class PQCCollector:
     def _default_watch(self, collector):
         w = pqc_platform_watch()
         ssh = collector._cycle_ssh or pqc_ssh_inventory(w.get("ssh_homes") or [], display=False)
-        return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"), w.get("openssl_unlisted"))
+        return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"), w.get("openssl_unlisted"),
+                               w.get("openssl_files"))
 
     def check_watch(self):
         """Compare the downgrade-watch state with the last one seen. The first check only records the
@@ -18181,12 +18242,17 @@ class PQCCollector:
             return
         now = int(time.time())
         with self.lock:
-            cur = pqc_watch_settle(self.watch_baseline, cur, now=now,
-                                   active={d["target"] for d in self.downgrades if d.get("active")})
+            active = {d["target"] for d in self.downgrades if d.get("active")}
+            # an alerted OpenSSL path missing from this pass is settled only if it is confirmed absent on
+            # disk: an alias found first, or a candidate that moved, doesn't mean the file is gone
+            gone = {t for t in active if t.startswith("openssl:") and t[8:] not in (cur.get("openssl") or {})
+                    and pqc_path_state(t[8:]) == "absent"}
+            cur = pqc_watch_settle(self.watch_baseline, cur, now=now, active=active, gone=gone)
             if self.watch_baseline is not None:
                 targets = _pqc_watch_targets(cur)
                 unchecked = set(cur.get("unchecked") or [])
-                for ev in pqc_watch_compare(self.watch_baseline, cur):
+                for ev in pqc_watch_collapse(pqc_watch_compare(self.watch_baseline, cur),
+                                             cur.get("openssl_files") or {}):
                     sig = "%s|%s|%s" % (ev["target"], ",".join(ev.get("removed") or []), ev.get("verdict_now"))
                     if any(d.get("sig") == sig and d.get("active") for d in self.downgrades):
                         continue
@@ -18646,9 +18712,10 @@ PQC_LINUX_OPENSSL_CNF = ("/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/e
 def pqc_platform_watch():
     """Linux inputs for the downgrade watch: SSH homes and OpenSSL configs (including the RHEL
     crypto-policies back end). There is no system-wide PQ fallback switch to check."""
-    unlisted = []
+    unlisted, files = [], {}
     return {"ssh_homes": RemoteAccessCollector._ssh_homes(),
-            "openssl": pqc_openssl_cnf_texts(PQC_LINUX_OPENSSL_CNF, unlisted), "openssl_unlisted": unlisted,
+            "openssl": pqc_openssl_cnf_texts(PQC_LINUX_OPENSSL_CNF, unlisted, files), "openssl_unlisted": unlisted,
+            "openssl_files": files,
             "tls_fallback": None}
 
 PQC_MAPPED_LIBS = (("libssl", "openssl"), ("libcrypto", "openssl"), ("libgnutls", "gnutls"), ("libnss3", "nss"))

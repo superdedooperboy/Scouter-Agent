@@ -190,14 +190,19 @@ class OpenSSLGroups(unittest.TestCase):
                          ["X25519", "P-256"])
 
     def test_config_texts_dedupe_and_missing(self):
+        """Each location is kept once (round 13: an alias is a location of its own, and `files` says it
+        is the same file); a missing path is left out."""
         with tempfile.TemporaryDirectory() as d:
             a = os.path.join(d, "a.cnf")
             with open(a, "w") as f:
                 f.write("Groups = X25519\n")
-            os.symlink(a, os.path.join(d, "b.cnf"))
-            got = agent.pqc_openssl_cnf_texts([a, os.path.join(d, "b.cnf"), os.path.join(d, "*.cnf"),
-                                               os.path.join(d, "missing.cnf")])
-            self.assertEqual(list(got), [a])
+            b = os.path.join(d, "b.cnf")
+            os.symlink(a, b)
+            files = {}
+            got = agent.pqc_openssl_cnf_texts([a, b, os.path.join(d, "*.cnf"), os.path.join(d, "missing.cnf")],
+                                              None, files)
+            self.assertEqual(list(got), [a, b])
+            self.assertEqual(files[a], files[b])
 
 
 def state(client=SSH_PQ_DEFAULT, verdict="pq", server=None, openssl=None, fallback=False, users=()):
@@ -392,7 +397,7 @@ class Wiring(unittest.TestCase):
 
     def test_platform_watch_shape(self):
         w = agent.pqc_platform_watch()
-        self.assertEqual(set(w), {"ssh_homes", "openssl", "openssl_unlisted", "tls_fallback"})
+        self.assertEqual(set(w), {"ssh_homes", "openssl", "openssl_unlisted", "openssl_files", "tls_fallback"})
         st = agent.pqc_watch_state(None, w["openssl"], w["tls_fallback"])
         json.dumps(st)
 

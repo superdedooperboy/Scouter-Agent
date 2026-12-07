@@ -2340,5 +2340,77 @@ class AnotherFilesChangeIsItsOwnAlert(ASharedAlertRecoversPathByPath):
         self.assertEqual(x["where"], [a])
 
 
+
+class AHandoverNeedsAnAlertThatCoversThePath(AnotherFilesChangeIsItsOwnAlert):
+    """Round 17, P2: round 16 handed a path to another file's alert whenever that alert was active at the
+    moment it was looked at. Processed first, an alert could hand a path to one about to resolve in the
+    same pass, or to one tracking a different group, and both cleared while the path still lacked the
+    first alert's group. The outcome depended on which alert was raised first."""
+
+    for _name in [n for n in dir(AnotherFilesChangeIsItsOwnAlert) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    G1, G2, G3, X = "SecP256r1MLKEM768", "X25519MLKEM768", "SecP384r1MLKEM1024", "X25519"
+
+    @staticmethod
+    def groups(*g):
+        return "Groups = " + ":".join(g) + "\n"
+
+    def run_scenario(self, x_first):
+        """X: f loses G1. Y: f2 loses G2. Then, in one pass, l-link moves from f to f2 and f2 gets G2
+        back; f2 still lacks G1."""
+        g = self.groups
+        self.write(self.f, g(self.G2, self.G1, self.X))
+        self.write(self.f2, g(self.G2, self.X))
+        link = self.link("l-link")
+        self.link("c-link", self.f2)
+        self.c.check_watch()
+        steps = [lambda: self.write(self.f, g(self.G2, self.X)), lambda: self.write(self.f2, g(self.X))]
+        for step in (steps if x_first else steps[::-1]):
+            step()
+            self.c.check_watch()
+        self.link("l-link", self.f2)
+        self.write(self.f2, g(self.G2, self.X))
+        self.c.check_watch()
+        self.c.check_watch()
+        return link, {tuple(d["removed"]): d for d in self.c.downgrades}
+
+    def test_the_outcome_doesnt_depend_on_which_alert_came_first(self):
+        """The auditor's fixture, both ways round."""
+        for x_first in (True, False):
+            with self.subTest(x_first=x_first):
+                self.setUp()
+                link, by = self.run_scenario(x_first)
+                self.assertTrue(by[(self.G1,)]["active"])                    # l-link still lacks G1
+                self.assertEqual(by[(self.G1,)]["where"], [link])
+                self.assertFalse(by[(self.G2,)]["active"])                   # f2 has G2 back
+
+    def test_partial_coverage_keeps_the_path(self):
+        """Y tracks only one of the two groups l-link lacks for X: X keeps it, and both list it."""
+        g = self.groups
+        self.write(self.f, g(self.G2, self.G1, self.G3, self.X))
+        self.write(self.f2, g(self.G2, self.G1, self.X))
+        link = self.link("l-link")
+        self.link("c-link", self.f2)
+        self.c.check_watch()
+        self.write(self.f, g(self.G2, self.X))                               # X: G1 and G3 removed
+        self.c.check_watch()
+        self.write(self.f2, g(self.G2, self.X))                              # Y: G1 removed
+        self.c.check_watch()
+        self.link("l-link", self.f2)
+        self.c.check_watch()
+        by = {tuple(sorted(d["removed"])): d for d in self.c.downgrades}
+        x, y = by[tuple(sorted((self.G1, self.G3)))], by[(self.G1,)]
+        self.assertTrue(x["active"])
+        self.assertEqual(x["where"], [link])
+        self.assertTrue(y["active"])
+        self.assertIn(link, y["where"] + pqc_affected(y, self.c))
+
+
+def pqc_affected(d, c):
+    return agent.pqc_watch_affected(d, c.watch)
+
+
 if __name__ == "__main__":
     unittest.main()

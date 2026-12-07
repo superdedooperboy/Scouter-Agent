@@ -18290,24 +18290,40 @@ class PQCCollector:
                     ev.update(sig=sig, detected_at=now, active=True,
                               id="pqc:downgrade:" + hashlib.sha256(("%s|%d" % (sig, now)).encode()).hexdigest()[:12])
                     self.downgrades.append(ev)
+                # OpenSSL alerts, step 1: each judges every path it covers on its own, with no handover:
+                # still downgraded (and which groups are missing), or can't be seen undone
+                held = bool(cur.get("openssl_unidentified"))
+                now_file = cur.get("openssl_files") or {}
+                judged = {}
                 for d in self.downgrades:
                     if d.get("active") and d["target"].startswith("openssl:"):
-                        # one alert, but every path that loads the downgraded config must recover: a path
-                        # removed or repointed elsewhere doesn't undo it for the others. While a location
-                        # can't be identified it may be one of them, so the alert is held.
-                        held = bool(cur.get("openssl_unidentified"))
-                        still, unknown = [], []
-                        now_file = cur.get("openssl_files") or {}
+                        st_, unk = {}, []
                         for p in pqc_watch_affected(d, cur):
                             t = "openssl:" + p
+                            if t in unchecked or targets.get(t) is None:
+                                unk.append(p)
+                                continue
+                            diff = pqc_watch_diff(t, d.get("before"), targets[t])
+                            if diff is not None:
+                                st_[p] = set(diff.get("removed") or [])
+                        judged[id(d)] = (d, st_, unk)
+                for d in self.downgrades:
+                    if d.get("active") and d["target"].startswith("openssl:"):
+                        # step 2. One alert, but every path that loads the downgraded config must recover.
+                        # A path that now loads another file is handed to that file's alert only when it
+                        # also sees the path downgraded now (so it stays active) for at least the groups
+                        # this alert still finds missing; decided from step 1 alone, so the order the
+                        # alerts were raised in can't change the outcome. A path that can't be checked
+                        # stays; while a location can't be identified it may be one of them (held).
+                        _, st_, unknown = judged[id(d)]
+                        still = []
+                        for p, missing in st_.items():
                             fp = now_file.get(p)
                             if d.get("file") and fp and fp != d["file"] and any(
-                                    e is not d and e.get("active") and e.get("file") == fp for e in self.downgrades):
-                                continue                 # now loads another file whose own alert covers it
-                            if t in unchecked or targets.get(t) is None:
-                                unknown.append(p)        # can't be seen undone: keeps the alert
-                            elif pqc_watch_diff(t, d.get("before"), targets[t]) is not None:
-                                still.append(p)
+                                    e is not d and e.get("file") == fp and p in est and missing <= est[p]
+                                    for e, est, _ in judged.values()):
+                                continue                 # handed to the alert for the file it now loads
+                            still.append(p)
                         if unknown or held:
                             d["unchecked_at"] = now
                         else:

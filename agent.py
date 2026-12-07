@@ -3027,6 +3027,8 @@ class IOCFeeds:
                 for v in set(indicators.get(kind, [])):   # dedupe within this feed
                     if not v or (kind == "hash" and v in BENIGN_HASHES):
                         continue                            # drop empty-file & other benign hashes
+                    if kind == "domain" and ioc_shared_host(v):
+                        continue                            # shared hosting: only the exact URL counts
                     hit = dict(hit_base)
                     self.idx[kind].setdefault(v, []).append(hit)
                     n += 1
@@ -3399,6 +3401,29 @@ def parse_threatfox_json(body):
         elif "hash" in itype or itype in ("md5", "sha1", "sha256"):
             out["hash"].append(ioc.lower())
     return out
+
+
+# Hosts that serve many unrelated people's content: Google Docs/Drive exports, GitHub raw files,
+# Discord and Dropbox attachments, object storage. A feed listing one bad file there (URLhaus derives a
+# domain from every URL it lists) would otherwise flag every download from the platform, so a
+# DOMAIN-level indicator on one of these is dropped at install; the exact URL still matches.
+IOC_SHARED_HOSTS = {
+    "docs.google.com", "drive.google.com", "drive.usercontent.google.com", "storage.googleapis.com",
+    "firebasestorage.googleapis.com", "github.com", "raw.githubusercontent.com", "gist.githubusercontent.com",
+    "objects.githubusercontent.com", "codeload.github.com", "release-assets.githubusercontent.com",
+    "gitlab.com", "bitbucket.org", "cdn.discordapp.com", "media.discordapp.net", "dropbox.com",
+    "www.dropbox.com", "dl.dropbox.com", "onedrive.live.com", "1drv.ms", "api.onedrive.com",
+    "s3.amazonaws.com", "cdn.jsdelivr.net", "unpkg.com", "pastebin.com", "paste.ee", "transfer.sh",
+    "files.catbox.moe", "mega.nz", "t.me", "api.telegram.org",
+}
+# every host under these is shared infrastructure (e.g. doc-08-ao-docstext.googleusercontent.com)
+IOC_SHARED_SUFFIXES = ("googleusercontent.com", "dropboxusercontent.com", "mediafire.com")
+
+
+def ioc_shared_host(host):
+    """True if `host` is shared hosting, where a domain-level indicator can't single anything out."""
+    h = str(host or "").strip().lower().rstrip(".")
+    return bool(h) and (h in IOC_SHARED_HOSTS or any(h == s or h.endswith("." + s) for s in IOC_SHARED_SUFFIXES))
 
 
 def parse_urlhaus_csv(body):

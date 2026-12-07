@@ -236,6 +236,13 @@ agents, versioned independently.
 
 ### Fixed
 
+- **A download from Google Docs, GitHub or another shared host could match URLhaus by host.** Both
+  agents. Present in earlier releases. URLhaus lists malicious URLs, and the agent also matched each
+  one's host, so one bad file on a shared Google export node flagged every unrelated PDF downloaded
+  from it as a threat-intel match. Domain-level indicators on shared hosting (googleusercontent.com,
+  Google Drive and Docs, GitHub raw and release files, Discord and Dropbox attachments, S3, paste and
+  file-drop sites) are now dropped, from any feed; the exact listed URL still matches. Already-cached
+  feeds are cleaned when they load. Alerts raised before the fix stay in history to close.
 - **A helper app whose path contains spaces was flagged as masquerading.** Both agents. Present in
   earlier releases. The process-name check cut the command line at its first space, so a path such as
   ".../Google Chrome Helper (Renderer)" was read as "Google" and flagged (T1036) whenever its signature

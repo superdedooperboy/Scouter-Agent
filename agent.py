@@ -16998,7 +16998,10 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None):
     text = reader(path)
     if meta is not None:
         try:
-            meta["mtime"] = max(int(meta.get("mtime") or 0), int(os.stat(path).st_mtime))
+            st = os.stat(path)
+            # the inode change time moves on a rename, a `cp -p` or a timestamp reset, which mtime hides
+            meta["mtime"] = max(int(meta.get("mtime") or 0), int(max(st.st_mtime, st.st_ctime)))
+            meta.setdefault("files", []).append([path, st.st_ino])   # the SET of files: removals count
         except (OSError, TypeError, ValueError):
             pass
     if text is None:
@@ -17063,27 +17066,48 @@ def _pqc_note(meta, why):
 PQC_SSH_OVERRIDES_CAP = 40
 
 
+def _pqc_ssh_global(scope):
+    return scope is None or scope in ("Host *", "Match all")
+
+
+def _pqc_ssh_join_scope(outer, inner):
+    """The condition for lines in block `inner` inside an Include held by block `outer`: both must
+    match. A global side adds nothing; otherwise the result is never global."""
+    if _pqc_ssh_global(outer):
+        return inner
+    if _pqc_ssh_global(inner):
+        return outer
+    return "%s → %s" % (outer, inner)
+
+
 def pqc_ssh_effective(lines, default, client=True, meta=None):
     """From config lines: the effective global KexAlgorithms, where it came from, and per-Host/Match
     overrides (each with its own verdict). Client lists are judged by preference order, server lists
     by what they offer (the client's preference decides the outcome)."""
     judge = pqc_ssh_client_verdict if client else pqc_ssh_verdict
-    scope, glob_val, glob_src, overrides, saved = None, None, None, [], []
+    # `outer` is the condition of the Include that holds the current lines: ssh applies an included file
+    # only when the block holding the Include matches, so a "Host *" inside it is conditional too.
+    scope, outer, glob_val, glob_src, overrides, saved = None, None, None, None, [], []
     for path, n, key, val in lines:
         if key == PQC_SSH_SCOPE_PUSH:
-            saved.append(scope)
-        elif key == PQC_SSH_SCOPE_POP:
-            scope = saved.pop() if saved else scope
-        elif key in ("host", "match"):
+            saved.append((outer, scope))
+            outer, scope = _pqc_ssh_join_scope(outer, scope), None
+            continue
+        if key == PQC_SSH_SCOPE_POP:
+            outer, scope = saved.pop() if saved else (outer, scope)
+            continue
+        if key in ("host", "match"):
             scope = "%s %s" % (key.capitalize(), val)
-        elif key == "kexalgorithms":
-            if scope is None or scope in ("Host *", "Match all"):
+            continue
+        cond = _pqc_ssh_join_scope(outer, scope)
+        if key == "kexalgorithms":
+            if _pqc_ssh_global(cond):
                 if glob_val is None:
                     glob_val, glob_src = val, "%s:%d" % (path, n)
             else:
                 eff = pqc_apply_kex(val, default)
                 # ssh uses the first value it reads: a block after the global value never takes effect
-                overrides.append(dict(judge(eff), scope=scope[:160], source="%s:%d" % (path, n),
+                overrides.append(dict(judge(eff), scope=cond[:160], source="%s:%d" % (path, n),
                                       value=val[:400], kex=eff[:40], shadowed=glob_val is not None))
     eff = pqc_apply_kex(glob_val, default) if glob_val is not None else list(default)
     # Blocks that can take effect are kept first. If more of them than the cap exist, the policy that
@@ -17139,8 +17163,10 @@ def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
     system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=sysmeta)
     out = {"client": dict(pqc_ssh_effective(system, default, meta=sysmeta), scope="system")}
     users, mtimes = [], {}
+    fps = {"system": pqc_ssh_fp(sysmeta.get("files") or [])}
     for home in homes or []:
         cfg = os.path.join(home, ".ssh", "config")
+        fps[home] = pqc_ssh_fp([])                      # no config is a state too: creating one changes it
         if os.path.exists(cfg):
             umeta = {}
             ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta)
@@ -17149,10 +17175,40 @@ def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
             eff = pqc_ssh_effective(ulines + system, default, meta=both)
             if umeta.get("mtime"):
                 mtimes[home] = int(umeta["mtime"])       # a change here matters even with no KexAlgorithms
+            fps[home] = pqc_ssh_fp(umeta.get("files") or [])
             if eff.get("configured") is not None or eff.get("overrides") or umeta.get("incomplete"):
                 users.append(dict(eff, home=home))
     out["client_users"] = users[:50]
     out["client_config_mtime"] = dict(list(mtimes.items())[:200])
+    out["client_policy_fp"] = dict(list(fps.items())[:201])   # which files make up each policy, now
+    return out
+
+
+def pqc_ssh_fp(items):
+    """A short, stable fingerprint of a list (files of a policy, a binary's identity)."""
+    return hashlib.sha256(json.dumps(sorted(items), default=str).encode()).hexdigest()[:16]
+
+
+def pqc_ssh_binary_fp(path):
+    """An ssh binary's identity: inode, size and both timestamps. A replaced binary (an upgrade, which
+    macOS installs with its build-time timestamps) gets a new inode, so it reads as a change."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return "missing"
+    return pqc_ssh_fp([[st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]])
+
+
+def pqc_ssh_track_since(seen, fps, now):
+    """For each key ({key: fingerprint}), the time Scouter first saw it in its CURRENT form, kept in
+    `seen` ({key: [fingerprint, since]}, persisted). A changed fingerprint (a file added, removed or
+    replaced; a new binary) restarts it: what a session that started earlier used can't be known."""
+    out = {}
+    for k, fp in fps.items():
+        cur = seen.get(k)
+        if not isinstance(cur, list) or len(cur) != 2 or cur[0] != fp:
+            seen[k] = [fp, int(now)]
+        out[k] = int(seen[k][1])
     return out
 
 
@@ -17823,6 +17879,12 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
     cl = _pqc_ssh_cmdline(cmdline)
     if ssh_inv.get("binary_doubt"):
         cl["doubts"].append(ssh_inv["binary_doubt"])
+    # the ssh program now on disk may not be the one that made the connection (replaced since)
+    bin_new = since is not None and int(ssh_inv.get("binary_since") or 0) >= since > 0
+    bin_why = ("the ssh program was replaced, or first seen by Scouter, after this connection started, so "
+               "the defaults it used are unknown")
+    if cl["kex"] and bin_new and cl["kex"][:1] in "+-^":      # a plain list doesn't use the defaults
+        cl["doubts"].append(bin_why)
     if cl["kex"]:
         kex = pqc_apply_kex(cl["kex"], default)
         v = pqc_ssh_client_verdict(kex)
@@ -17843,6 +17905,15 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
                   int(((ssh_inv.get("client_config_mtime") or {}).get(home) or 0) if home else 0))
     if since is not None and changed and changed >= since:
         doubts.append("the ssh config changed after this connection started, so it may not be the one it used")
+    ps = ssh_inv.get("client_policy_since") or {}
+    if ps and home and home not in ps:
+        doubts.append("this user's ssh config isn't one Scouter reads, so it is unknown")
+    pset = max(int(ps.get("system") or 0), int(ps.get(home) or 0) if home else 0)
+    if since is not None and pset and pset >= since:
+        doubts.append("the ssh config files were added, removed or replaced, or first seen by Scouter, after "
+                      "this connection started, so the policy it used can't be established")
+    if bin_new:
+        doubts.append(bin_why)
     gv = eff.get("verdict")
     kex_now = list(eff.get("kex") or out.get("kex") or [])
     live = [o for o in eff.get("overrides") or [] if not o.get("shadowed")]
@@ -18992,7 +19063,8 @@ class PQCCollector:
 
     def __init__(self, history, enabled=True, probe_enabled=True, interval=1800, inventory_interval=6 * 3600,
                  catalog_file=None, is_isolated=None, probe_tls=None, probe_ssh=None, inventory_fn=None,
-                 exposure_fn=None, fetch_cert=None, watch_fn=None, ssh_fn=None, ssh_version_fn=None):
+                 exposure_fn=None, fetch_cert=None, watch_fn=None, ssh_fn=None, ssh_version_fn=None,
+                 ssh_binary_fp_fn=None):
         self.history = history
         self.enabled = enabled
         self.probe_forced_off = not probe_enabled      # --no-pqc-probe: the host's own, final word
@@ -19011,6 +19083,14 @@ class PQCCollector:
         self._ssh_fn = ssh_fn or self._default_ssh                # the SSH policy, read fresh per pass
         self._ssh_version_fn = ssh_version_fn                     # exe -> OpenSSH version (None: read it)
         self._ssh_bin_cache, self._ssh_homes, self._cycle_ssh = {}, [], None
+        self._ssh_binary_fp_fn = ssh_binary_fp_fn or pqc_ssh_binary_fp    # exe -> identity (None: skip)
+        self._ssh_policy_seen = {}          # {policy / binary key: [fingerprint, first seen]}, persisted
+        if history is not None:
+            try:
+                seen = json.loads(history.meta_get("pqc_ssh_policy_seen") or "{}")
+                self._ssh_policy_seen = seen if isinstance(seen, dict) else {}
+            except Exception:  # noqa: BLE001 — a damaged record only means starting over
+                self._ssh_policy_seen = {}
         self._go_cache, self._client_cache, self._name_cache, self._cert_names = {}, {}, {}, {}
         self._fetch_cert = fetch_cert or pqc_fetch_served_cert
         self.exposure = None
@@ -19075,7 +19155,13 @@ class PQCCollector:
         # restored after a restart): a config edited since would otherwise be judged by the old one, and
         # the "changed after the connection started" check would compare against old timestamps.
         ssh_now = collector._ssh_fn(collector)
+        used = set()
         if ssh_now is not None:
+            if ssh_now.get("client_policy_fp"):
+                fps = ssh_now["client_policy_fp"]
+                used.update(fps)
+                ssh_now = dict(ssh_now, client_policy_since=pqc_ssh_track_since(collector._ssh_policy_seen, fps,
+                                                                                time.time()))
             collector.inventory = dict(collector.inventory or {}, ssh=ssh_now)
             collector._cycle_ssh = ssh_now                # the downgrade watch reuses this read
             collector._client_cache.clear()
@@ -19107,10 +19193,24 @@ class PQCCollector:
 
         def ssh_refine(res, exe, sessions):
             inv = pqc_ssh_inv_for_exe(ssh_now, exe_version(exe), policy_for) if ssh_now else ssh_now
+            fp = collector._ssh_binary_fp_fn(exe)
+            if inv and fp is not None:
+                key = "bin:%s" % exe
+                used.add(key)
+                inv = dict(inv, binary_since=pqc_ssh_track_since(collector._ssh_policy_seen, {key: fp},
+                                                                 time.time())[key])
             return pqc_ssh_refine_for_pids(res, inv, exe, sessions, procs,
                                            past=getattr(h, "pqc_process_records", None))
-        return pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
-                                  learn_name=collector.learn_name, ssh_refine=ssh_refine)
+        exp = pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
+                                 learn_name=collector.learn_name, ssh_refine=ssh_refine)
+        if used:
+            seen = collector._ssh_policy_seen
+            if len(seen) > 500:                          # keep this pass's keys, then the newest others
+                rest = sorted((k for k in seen if k not in used), key=lambda k: -int(seen[k][1]))
+                for k in rest[max(0, 500 - len(used)):]:
+                    del seen[k]
+            h.meta_set("pqc_ssh_policy_seen", json.dumps(seen))
+        return exp
 
     def _default_ssh(self, collector):
         """The SSH section of the inventory, read again for this pass (None keeps the cached one: an

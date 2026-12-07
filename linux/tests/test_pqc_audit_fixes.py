@@ -18,7 +18,10 @@ ssh options, and what lost word boundaries could change is a doubt); a policy re
 a config changed after the connection started never yields 'verified'. Round 6: the policy is read fresh
 for every exposure pass; Include / KexAlgorithms follow ssh's quoting and an Include restores the Host /
 Match scope; each connection is judged by its own ssh binary's version; scp / sftp's ssh children aren't
-doubted for their fixed single-keyword options.
+doubted for their fixed single-keyword options. Round 7: an Include's enclosing Host / Match condition
+carries into the included file; the SET of policy files and each ssh binary's identity are tracked with
+when Scouter first saw them in their current form, so a removal, a moved-in file or a replaced binary
+after a session started withholds 'verified'.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -244,6 +247,7 @@ class SshJudgesTheRecordedSession(unittest.TestCase):
         c.inventory = {"ssh": SSH_INV}
         c._ssh_fn = lambda col: None                 # keep SSH_INV (never this host's real config)
         c._ssh_version_fn = lambda exe: "10.0"       # the fixture's ssh, whatever /usr/bin/ssh is here
+        c._ssh_binary_fp_fn = lambda exe: None       # don't track this host's real ssh binary
         c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
         h.pqc_outbound = lambda days: rows
         h.recent_dns = lambda days, limit: []
@@ -789,6 +793,7 @@ def _exposure_with(inv_cached, inv_now=None, version="10.0", procs=None, rows=No
     c.inventory = {"ssh": inv_cached}
     c._ssh_fn = lambda col: inv_now
     c._ssh_version_fn = lambda exe: version
+    c._ssh_binary_fp_fn = lambda exe: None
     c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
     now = int(time.time())
     h.pqc_outbound = lambda days: rows or [{"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "exe": "/usr/bin/ssh",
@@ -935,6 +940,179 @@ class ScpAndSftpChildrenAreReadable(unittest.TestCase):
     def test_other_values_are_still_doubted(self):
         for cmd in ("ssh -oRemoteCommand=uptime host", "ssh -o LocalForward 8080 localhost:80 host"):
             self.assertEqual(refine(user="alice", cmdline=cmd)["confidence"], "medium", cmd)
+
+
+# ---------------------------------------------------------------------------- round 7
+import pwd  # noqa: E402
+
+ME = pwd.getpwuid(os.getuid())              # a real user, so the exposure step can find the home
+
+
+class AnIncludeKeepsItsCondition(unittest.TestCase):
+    """Round 7, P1: an Include inside `Host legacy.example` applies only to that host, so a `Host *`
+    inside the included file is conditional too. The agent took it as global (ssh -G showed classical
+    for another host; both agents said Verified · Protected)."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def _effective(self, main, files):
+        d = tempfile.mkdtemp()
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        with open(os.path.join(d, "config"), "w") as f:
+            f.write(main)
+        meta = {}
+        return agent.pqc_ssh_effective(agent.pqc_ssh_config_lines(os.path.join(d, "config"), d, meta=meta),
+                                       self.DEFAULT, meta=meta)
+
+    def test_a_host_star_inside_a_conditional_include_is_not_global(self):
+        """The auditor's fixture."""
+        eff = self._effective("Host legacy.example\n  Include legacy.conf\nHost *\n  KexAlgorithms curve25519-sha256\n",
+                              {"legacy.conf": "Host *\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"})
+        self.assertEqual((eff["configured"], eff["verdict"]), ("curve25519-sha256", "classical"))
+        self.assertEqual([o["scope"] for o in eff["overrides"]], ["Host legacy.example"])
+        client = refine(dict(SSH_INV, client=eff), user="alice", cmdline="ssh other.example")
+        o = agent.pqc_outcome(ssh_dest(), SSH_SERVER, client)
+        self.assertEqual((o["outcome"], o["confidence"]), ("harvestable", "expected"))
+        self.assertIn("Host legacy.example block would negotiate mlkem768x25519-sha256", o["note"])
+
+    def test_nested_conditions_combine(self):
+        eff = self._effective("Host legacy.example\n  Include legacy.conf\n",
+                              {"legacy.conf": "Match user alice\nKexAlgorithms curve25519-sha256\n"})
+        self.assertEqual(eff["overrides"][0]["scope"], "Host legacy.example → Match user alice")
+
+    def test_a_global_include_keeps_its_host_star_global(self):
+        eff = self._effective("Include all.conf\n", {"all.conf": "Host *\nKexAlgorithms curve25519-sha256\n"})
+        self.assertEqual(eff["configured"], "curve25519-sha256")
+
+
+class ThePolicyFilesAreTracked(unittest.TestCase):
+    """Round 7, P2: the change check compared a session's start with the timestamps of files that still
+    exist. Removing a user's classical config flipped a recorded session from Verified · Harvestable to
+    Verified · Protected. Found while checking: a file moved in keeps its old mtime, and an ssh binary
+    replaced under a running session reads as the new version."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.h = agent.HistoryDB(path=os.path.join(self.d, "h.db"))
+
+    def _pass(self, c, inv):
+        now = int(time.time())
+        c.inventory = {"ssh": inv}
+        c._ssh_fn = lambda col: inv
+        c._ssh_version_fn = lambda exe: "10.0"
+        c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
+        self.h.pqc_outbound = lambda days: [{"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "exe": "/usr/bin/ssh",
+                                            "proc_name": "ssh", "public": 1, "times_seen": 1, "first_seen": now - 600,
+                                            "last_seen": now - 60, "pid": 200}]
+        self.h.recent_dns = lambda days, limit: []
+        self.h.pqc_process_records = lambda pid, exe, start, end: []
+        orig = agent.collect_processes
+        agent.collect_processes = lambda: {200: {"exe": "/usr/bin/ssh", "user": ME.pw_name,
+                                                 "cmdline": "ssh target.example", "elapsed": "20:00"}}
+        try:
+            exp = c._default_exposure(c)
+        finally:
+            agent.collect_processes = orig
+        (r,) = [r for r in exp["rows"] if r["kind"] == "ssh"]
+        return r
+
+    def _invs(self):
+        old = int(time.time()) - 86400
+        mine = dict(CLASSICAL_SYS, home=ME.pw_dir, changed_at=old)
+        with_cfg = dict(SSH_INV, client=dict(SYSTEM, changed_at=old), client_users=[mine],
+                        client_policy_fp={"system": "S", ME.pw_dir: "A"})
+        removed = dict(SSH_INV, client=dict(SYSTEM, changed_at=old), client_users=[],
+                       client_policy_fp={"system": "S", ME.pw_dir: "EMPTY"})
+        return with_cfg, removed, old
+
+    def test_removing_the_users_config_doesnt_flip_the_session_to_protected(self):
+        """The auditor's fixture: the user's classical config is removed between two passes."""
+        with_cfg, removed, old = self._invs()
+        c = agent.PQCCollector(self.h, enabled=True, ssh_binary_fp_fn=lambda exe: None)
+        c._ssh_policy_seen = {"system": ["S", old], ME.pw_dir: ["A", old]}       # seen for a day already
+        r = self._pass(c, with_cfg)
+        self.assertEqual((r["outcome"], r["confidence"]), ("harvestable", "verified"))
+        r = self._pass(c, removed)
+        self.assertNotEqual(r["confidence"], "verified")
+        self.assertIn("added, removed or replaced", r["note"])
+
+    def test_the_record_survives_a_restart(self):
+        with_cfg, removed, old = self._invs()
+        c = agent.PQCCollector(self.h, enabled=True, ssh_binary_fp_fn=lambda exe: None)
+        c._ssh_policy_seen = {"system": ["S", old], ME.pw_dir: ["A", old]}
+        self._pass(c, with_cfg)
+        c2 = agent.PQCCollector(self.h, enabled=True, ssh_binary_fp_fn=lambda exe: None)    # agent restarted
+        self.assertEqual(c2._ssh_policy_seen[ME.pw_dir], ["A", old])
+        r = self._pass(c2, removed)
+        self.assertNotEqual(r["confidence"], "verified")
+
+    def test_a_policy_first_seen_after_the_session_started_isnt_verified(self):
+        with_cfg, _, _ = self._invs()
+        c = agent.PQCCollector(self.h, enabled=True, ssh_binary_fp_fn=lambda exe: None)  # nothing seen yet
+        r = self._pass(c, with_cfg)
+        self.assertEqual(r["confidence"], "expected")
+
+    def test_the_files_of_a_policy_are_fingerprinted_with_removals_and_moves(self):
+        etc, home = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, ".ssh"))
+        cfg = os.path.join(home, ".ssh", "config")
+        default = agent.pqc_ssh_default_kex("10.0")
+        none = agent.pqc_ssh_client_policy([home], default, etc)["client_policy_fp"][home]
+        with open(cfg, "w") as f:
+            f.write("KexAlgorithms curve25519-sha256\n")
+        one = agent.pqc_ssh_client_policy([home], default, etc)
+        self.assertNotEqual(one["client_policy_fp"][home], none)
+        # an older file moved into place: same mtime, but a new inode and a new change time
+        other = os.path.join(home, "old-config")
+        with open(other, "w") as f:
+            f.write("KexAlgorithms curve25519-sha256\n")
+        os.utime(other, (1_000_000_000, 1_000_000_000))
+        os.replace(other, cfg)
+        moved = agent.pqc_ssh_client_policy([home], default, etc)
+        self.assertNotEqual(moved["client_policy_fp"][home], one["client_policy_fp"][home])
+        self.assertGreater(moved["client_config_mtime"][home], time.time() - 60)   # ctime, not the old mtime
+        os.remove(cfg)
+        self.assertEqual(agent.pqc_ssh_client_policy([home], default, etc)["client_policy_fp"][home], none)
+
+    def test_a_users_config_scouter_doesnt_read_isnt_verified(self):
+        now = time.time()
+        inv = dict(SSH_INV, client_policy_since={"system": int(now - 86400), "/Users/bob": int(now - 86400)})
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", cmdline="ssh h", since=now - 600,
+                                        home_of=lambda u: "/Users/" + u)
+        self.assertEqual(r["confidence"], "medium")
+        self.assertIn("isn't one Scouter reads", r["doubt"])
+
+    def test_a_replaced_ssh_binary(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "ssh")
+        with open(p, "wb") as f:
+            f.write(b"OpenSSH_9.8p1")
+        seen, t0 = {}, int(time.time()) - 3600
+        fp = agent.pqc_ssh_binary_fp(p)
+        self.assertEqual(agent.pqc_ssh_track_since(seen, {"bin:" + p: fp}, t0)["bin:" + p], t0)
+        self.assertEqual(agent.pqc_ssh_track_since(seen, {"bin:" + p: agent.pqc_ssh_binary_fp(p)}, t0 + 60)["bin:" + p], t0)
+        new = os.path.join(d, "ssh.new")                 # an upgrade: a new file put in place
+        with open(new, "wb") as f:
+            f.write(b"OpenSSH_10.0p1")
+        os.utime(new, (1_000_000_000, 1_000_000_000))    # with an old (build-time) timestamp
+        os.replace(new, p)
+        self.assertEqual(agent.pqc_ssh_track_since(seen, {"bin:" + p: agent.pqc_ssh_binary_fp(p)}, t0 + 120)["bin:" + p],
+                         t0 + 120)
+        now = time.time()
+        inv = dict(SSH_INV, binary_since=int(now - 60))
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", cmdline="ssh h", since=now - 600,
+                                        home_of=lambda u: "/Users/" + u)
+        self.assertIn("ssh program was replaced", r["doubt"])
+        self.assertEqual(r["confidence"], "medium")
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", since=now - 600,
+                                        cmdline="ssh -oKexAlgorithms=curve25519-sha256 h",
+                                        home_of=lambda u: "/Users/" + u)
+        self.assertEqual(r["confidence"], "high")                    # a plain list doesn't use the defaults
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", since=now - 600,
+                                        cmdline="ssh -oKexAlgorithms=-sntrup* h", home_of=lambda u: "/Users/" + u)
+        self.assertEqual(r["confidence"], "medium")
 
 
 if __name__ == "__main__":

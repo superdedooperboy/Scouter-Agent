@@ -2280,5 +2280,65 @@ class AnAliasStaysPartOfItsAlert(ASharedAlertRecoversPathByPath):
         self.assertFalse(self.alert()["active"])
 
 
+
+class AnotherFilesChangeIsItsOwnAlert(ASharedAlertRecoversPathByPath):
+    """Round 16, P2: the duplicate check matched on path and removed groups only, so after a symlink was
+    repointed to a second file, that file losing the same group was dropped as a duplicate of the first
+    file's alert. Found while checking: the first alert kept judging the moved path, so it stayed open
+    on the second file's account."""
+
+    for _name in [n for n in dir(ASharedAlertRecoversPathByPath) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def setUp(self):
+        super().setUp()
+        self.f2 = os.path.join(self.d, "store", "f2.cnf")
+        self.write(self.f2, self.PQ2)
+
+    def active(self):
+        self.c.check_watch()
+        return sorted((d for d in self.c.downgrades if d["active"]), key=lambda d: d.get("file") or "")
+
+    def setup_two_files(self):
+        a, b = self.downgrade_with("a-link", "b-link")                      # alert X on f (a, b)
+        c = self.link("c-link", self.f2)
+        self.c.check_watch()
+        self.link("a-link", self.f2)                                         # a now loads healthy f2
+        self.c.check_watch()
+        self.write(self.f2, self.PQ1)                                        # f2 loses the same group
+        return a, b, c
+
+    def test_a_change_to_another_file_at_the_same_path_alerts(self):
+        """The auditor's fixture."""
+        a, b, c = self.setup_two_files()
+        self.assertEqual(len(self.active()), 2)
+        self.write(self.f, self.PQ2)                                         # f restored
+        os.remove(a)                                                         # the repointed symlink removed
+        (y,) = self.active()
+        self.assertEqual(y["file"], os.path.realpath(self.f2))
+        self.assertEqual(y["where"], [c])
+
+    def test_a_moved_path_is_handed_to_its_new_files_alert(self):
+        a, b, c = self.setup_two_files()
+        x, y = self.active()
+        self.assertEqual((x["file"], x["where"]), (os.path.realpath(self.f), [b]))
+        self.assertEqual((y["file"], sorted(y["where"])), (os.path.realpath(self.f2), sorted([a, c])))
+        self.write(self.f, self.PQ2)                                         # f fixed: X resolves, Y stays
+        (y,) = self.active()
+        self.assertEqual(y["file"], os.path.realpath(self.f2))
+
+    def test_a_path_moved_to_a_downgraded_file_without_an_alert_keeps_it(self):
+        """With no alert on the new file, the location is still judged by what it loads."""
+        a, b = self.downgrade_with("a-link", "b-link")
+        g = os.path.join(self.d, "store", "g.cnf")
+        self.write(g, self.PQ1)                                              # downgraded, never alerted
+        self.link("a-link", g)
+        os.remove(b)
+        self.write(self.f, self.PQ2)
+        (x,) = self.active()
+        self.assertEqual(x["where"], [a])
+
+
 if __name__ == "__main__":
     unittest.main()

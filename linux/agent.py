@@ -18274,6 +18274,10 @@ class PQCCollector:
                 for ev in pqc_watch_collapse(pqc_watch_compare(self.watch_baseline, cur),
                                              cur.get("openssl_files") or {}):
                     sig = "%s|%s|%s" % (ev["target"], ",".join(ev.get("removed") or []), ev.get("verdict_now"))
+                    if ev.get("file"):
+                        # the same path and groups on a DIFFERENT file (a repointed symlink) is another
+                        # change, never a duplicate of the first file's alert
+                        sig += "|" + ev["file"]
                     if any(d.get("sig") == sig and d.get("active") for d in self.downgrades):
                         continue
                     # a path returning to a file that already has an alert for the same change joins it
@@ -18293,8 +18297,13 @@ class PQCCollector:
                         # can't be identified it may be one of them, so the alert is held.
                         held = bool(cur.get("openssl_unidentified"))
                         still, unknown = [], []
+                        now_file = cur.get("openssl_files") or {}
                         for p in pqc_watch_affected(d, cur):
                             t = "openssl:" + p
+                            fp = now_file.get(p)
+                            if d.get("file") and fp and fp != d["file"] and any(
+                                    e is not d and e.get("active") and e.get("file") == fp for e in self.downgrades):
+                                continue                 # now loads another file whose own alert covers it
                             if t in unchecked or targets.get(t) is None:
                                 unknown.append(p)        # can't be seen undone: keeps the alert
                             elif pqc_watch_diff(t, d.get("before"), targets[t]) is not None:

@@ -2206,5 +2206,79 @@ class ASharedAlertRecoversPathByPath(unittest.TestCase):
         self.assertFalse(self.alert()["active"])
 
 
+
+class AnAliasStaysPartOfItsAlert(ASharedAlertRecoversPathByPath):
+    """Round 15. P2: an alias that couldn't be read lost its file identity, so removing the original path
+    cleared the alert, and it stayed cleared once the alias was readable again. Found while checking: a
+    location whose file can't be identified at all may be an alias too. P3: a path returning to the
+    downgraded file raised a second alert for the same change."""
+
+    # the inherited tests already ran under ASharedAlertRecoversPathByPath
+    for _name in [n for n in dir(ASharedAlertRecoversPathByPath) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    @unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+    def test_an_unreadable_new_alias_keeps_the_alert(self):
+        """The auditor's fixture."""
+        (first,) = self.downgrade_with("b-link")
+        later = self.link("c-link")                                          # added while unreadable
+        _lock(self, self.f)
+        os.remove(first)
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [later])
+        os.chmod(self.f, 0o600)                                              # readable again, still PQ1
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [later])
+        self.write(self.f, self.PQ2)
+        self.assertFalse(self.alert()["active"])
+
+    @unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+    def test_a_location_that_cant_be_identified_holds_the_alert(self):
+        (first,) = self.downgrade_with("a-link")
+        hidden = self.link("c-dir")                                          # an alias Scouter can't see
+        _lock(self, os.path.dirname(hidden))
+        os.remove(first)
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertIn("unchecked_at", ev)
+        os.chmod(os.path.dirname(hidden), 0o700)                             # it was an alias after all
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [hidden])
+
+    def test_a_returning_path_joins_the_alert(self):
+        """The auditor's P3 fixture: the second path leaves and comes back."""
+        first, second = self.downgrade_with("a-link", "b-link")
+        self.link("b-link", self.ok)
+        self.assertEqual(self.alert()["where"], [first])
+        self.link("b-link")
+        ev = self.alert()                                                    # exactly one alert
+        self.assertTrue(ev["active"])
+        self.assertEqual(sorted(ev["where"]), sorted([first, second]))
+
+    def test_the_alerts_own_path_returning_is_one_alert_too(self):
+        first, second = self.downgrade_with("a-link", "b-link")
+        self.link("a-link", self.ok)
+        self.alert()
+        self.link("a-link")
+        self.assertTrue(self.alert()["active"])
+
+    def test_a_different_downgrade_of_the_same_file_is_its_own_alert(self):
+        self.downgrade_with("a-link", "b-link")
+        self.write(self.f, "Groups = X25519\n")                              # now the last PQ group goes too
+        self.c.check_watch()
+        self.assertEqual(sorted(tuple(d["removed"]) for d in self.c.downgrades if d["active"]),
+                         [("SecP256r1MLKEM768",), ("X25519MLKEM768",)])
+
+    def test_it_resolves_once_everything_is_readable_and_fixed(self):
+        self.downgrade_with("a-link", "b-link")
+        self.link("c-link")
+        self.write(self.f, self.PQ2)
+        self.assertFalse(self.alert()["active"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18661,7 +18661,15 @@ def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None, openssl_unlisted=
             continue
         g = pqc_openssl_groups(text)
         st["openssl"][path] = None if g is None else {"groups": g, "pq": [x for x in g if _pqc_pq_group(x)]}
-    st["openssl_files"] = {p: f for p, f in (openssl_files or {}).items() if p in st["openssl"]}
+    # the real file behind each path, kept for an unreadable path too: an alias that can't be read is
+    # still one of the paths an alert on its file covers
+    st["openssl_files"] = {p: f for p, f in (openssl_files or {}).items()
+                           if p in st["openssl"] or "openssl:" + p in unchecked}
+    # locations whose file couldn't be identified (a lookup error, or a directory that couldn't be
+    # listed): any of them may be an alias of an alerted file
+    st["openssl_unidentified"] = sorted([p for p, text in (openssl or {}).items()
+                                         if text is None and p not in (openssl_files or {})]
+                                        + list(openssl_unlisted or []))
     return st
 
 
@@ -19598,13 +19606,22 @@ class PQCCollector:
                     sig = "%s|%s|%s" % (ev["target"], ",".join(ev.get("removed") or []), ev.get("verdict_now"))
                     if any(d.get("sig") == sig and d.get("active") for d in self.downgrades):
                         continue
+                    # a path returning to a file that already has an alert for the same change joins it
+                    same = ev.get("file") and next(
+                        (d for d in self.downgrades if d.get("active") and d.get("file") == ev["file"]
+                         and sorted(d.get("removed") or []) == sorted(ev.get("removed") or [])), None)
+                    if same:
+                        same["where"] = sorted(set(same.get("where") or []) | set(ev.get("where") or []))
+                        continue
                     ev.update(sig=sig, detected_at=now, active=True,
                               id="pqc:downgrade:" + hashlib.sha256(("%s|%d" % (sig, now)).encode()).hexdigest()[:12])
                     self.downgrades.append(ev)
                 for d in self.downgrades:
                     if d.get("active") and d["target"].startswith("openssl:"):
                         # one alert, but every path that loads the downgraded config must recover: a path
-                        # removed or repointed elsewhere doesn't undo it for the others
+                        # removed or repointed elsewhere doesn't undo it for the others. While a location
+                        # can't be identified it may be one of them, so the alert is held.
+                        held = bool(cur.get("openssl_unidentified"))
                         still, unknown = [], []
                         for p in pqc_watch_affected(d, cur):
                             t = "openssl:" + p
@@ -19612,14 +19629,14 @@ class PQCCollector:
                                 unknown.append(p)        # can't be seen undone: keeps the alert
                             elif pqc_watch_diff(t, d.get("before"), targets[t]) is not None:
                                 still.append(p)
-                        if unknown:
+                        if unknown or held:
                             d["unchecked_at"] = now
                         else:
                             d.pop("unchecked_at", None)
-                        d["active"] = bool(still or unknown)
-                        if d["active"]:
+                        d["active"] = bool(still or unknown or held)
+                        if still or unknown:
                             d["where"] = still + unknown
-                        else:
+                        elif not d["active"]:
                             d["resolved_at"] = now
                         continue
                     if d.get("active"):

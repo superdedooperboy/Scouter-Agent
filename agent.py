@@ -21189,6 +21189,7 @@ ALERT_REASON_TITLES = [
     (r"Custom detection: (?P<x>.+?)(?: \(|$)", "{x}", ""),
     (r"Decoded \S+ payload matches", "Obfuscated payload matches a detection", ""),
     # threat intel
+    (r"Retro-hunt: ", "Past contact with a threat-intel indicator", "intel"),
     (r"Threat-intel match — listed on (?P<x>.+)", "Threat-intel match: {x}", "intel"),
     (r"Destination \S+ is on threat-intel feed", "Connection to a host on a threat-intel feed", "intel"),
     (r"VirusTotal: \d+ vendors flag this .+ as malicious", "VirusTotal flags this as malicious", "intel"),
@@ -21302,6 +21303,7 @@ ALERT_TYPE_TITLES = {
     "auth": "Unusual login", "persist": "Persistence change", "provenance": "Software install change",
     "tcc": "Privacy permission change", "access": "Remote access change", "account": "Account change",
     "shell": "Suspicious shell command", "library": "Suspicious library", "ssh": "SSH finding",
+    "intel": "Threat-intel match",
 }
 _ALERT_SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _alert_tech_cache = []
@@ -21368,6 +21370,728 @@ def alert_headline(ntype, label, reasons, detail=None, tech_names=None):
             return names[lead[1]]
     return ALERT_TYPE_TITLES.get(ntype) or ("Suspicious %s" % ntype if ntype else "Alert")
 # <<< alert headline
+
+
+# >>> threat intel (shared: byte-identical in both agents, tests/test_threat_intel.py enforces it)
+# The Threat Intelligence tab, built from what the agent already holds: the bundled ATT&CK groups, the
+# cached IOC feeds, the KEV + initial-access catalogs, the curated advisories and this host's own
+# history. Nothing here fetches anything; nothing about the host leaves it.
+#   adversary overlap  which known groups' techniques this host's recent alerts resemble (a lead, never
+#                      attribution): rare techniques count for more than common ones
+#   group readiness    one group's techniques split into seen here / detected / telemetry only / blind
+#   sightings          every alert that carried a threat-intel match, with the indicator and the feed
+#   lookup             an IP, domain, URL or hash against the cached feeds and this host's history
+#   retro-hunt         stored DNS, connections, downloads and hashes re-checked against the feeds as
+#                      they update, so an indicator listed after it was seen here is still caught
+#   exploited now      recently exploited / publicly exploitable CVEs, tagged by relevance to this host
+TI_WINDOWS = (7, 30, 90)
+TI_MIN_MATCH = 2                      # a group needs this many of the host's techniques to be listed
+TI_TOP_GROUPS = 25
+TI_EXCLUDED_SUBSTATUS = ("Benign", "False Positive", "Security Testing")
+TI_RETRO_DAYS = 30                    # how far back a retro-hunt looks
+TI_RETRO_ROWS = 200000                # per source, newest first
+TI_RETRO_KEEP = 7 * 86400             # a retro-hunt alert stays live this long after it was found
+TI_RETRO_MAX = 500                    # findings kept (oldest dropped)
+TI_LOOKUP_ROWS = 50
+_TI_HEX = re.compile(r"^[0-9a-f]+$")
+_TI_DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$")
+_TI_CVE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
+
+
+def _ti_parent(tid):
+    return tid.split(".", 1)[0] if tid and "." in tid else None
+
+
+def ti_alert_window(alerts, days, now=None):
+    """Alerts last seen within `days`, minus those an analyst closed as benign, a false positive or
+    security testing: those aren't adversary behavior."""
+    cutoff = (now or time.time()) - days * 86400
+    out = []
+    for a in alerts or []:
+        if not isinstance(a, dict) or (a.get("last_seen") or 0) < cutoff:
+            continue
+        if a.get("triage_status") == "closed" and a.get("triage_substatus") in TI_EXCLUDED_SUBSTATUS:
+            continue
+        out.append(a)
+    return out
+
+
+def ti_observed_techniques(alerts):
+    """technique id -> {"alerts": n, "ids": [up to 5 node ids]} from the alerts' reasons."""
+    obs = {}
+    for a in alerts:
+        seen = set()
+        for r in a.get("reasons") or []:
+            m = r.get("mitre") if isinstance(r, dict) else None
+            m = str(m or "").strip().upper()
+            if not re.match(r"^T\d{4}(\.\d{3})?$", m) or m in seen:
+                continue
+            seen.add(m)
+            o = obs.setdefault(m, {"alerts": 0, "ids": []})
+            o["alerts"] += 1
+            if len(o["ids"]) < 5 and a.get("node_id"):
+                o["ids"].append(a["node_id"])
+    return obs
+
+
+def ti_technique_weights(groups):
+    """technique id -> how much a match on it says, ln((N+1)/(1+df)): a technique few groups use
+    (df small) is evidence; one nearly every group uses (T1059, T1105) is barely any. A parent's df
+    counts groups that use it or any of its sub-techniques."""
+    import math
+    n = len(groups)
+    df = {}
+    for g in groups:
+        ts = set(g.get("tech") or [])
+        ts |= {_ti_parent(t) for t in ts if _ti_parent(t)}
+        for t in ts:
+            df[t] = df.get(t, 0) + 1
+    return {t: math.log((n + 1.0) / (1.0 + c)) for t, c in df.items()}, (math.log(n + 1.0) if n else 0.0)
+
+
+def _ti_match(tid, gset, gparents):
+    """1.0 the group uses this exact technique; 0.5 it uses the parent or a sibling/child of it."""
+    if tid in gset:
+        return 1.0
+    par = _ti_parent(tid)
+    if (par and par in gset) or (not par and tid in gparents):
+        return 0.5
+    return 0.0
+
+
+def ti_adversary_overlap(groups, observed, coverage=None, tech_names=None, top=TI_TOP_GROUPS):
+    """Rank groups by how much of the host's observed behavior their known techniques explain.
+
+    score = sum(match * weight) over observed techniques / sum(weight) of all observed, as 0-100. A
+    group must match TI_MIN_MATCH distinct techniques. `coverage` (technique id -> {"depth", "applies"})
+    turns each group's techniques NOT seen here into hunt leads: the ones the agent can't detect first."""
+    tech_names = tech_names or {}
+    coverage = coverage or {}
+    weights, wmax = ti_technique_weights(groups)
+    obs_w = {t: weights.get(t, weights.get(_ti_parent(t) or "", wmax)) for t in observed}
+    total = sum(obs_w.values()) or 0.0
+    ranked = []
+    for g in groups:
+        gset = set(g.get("tech") or [])
+        if not gset:
+            continue
+        gparents = {_ti_parent(t) for t in gset if _ti_parent(t)}
+        matched, score = [], 0.0
+        for t in observed:
+            m = _ti_match(t, gset, gparents)
+            if m:
+                score += m * obs_w[t]
+                matched.append({"id": t, "name": tech_names.get(t) or t, "exact": m == 1.0,
+                                "alerts": observed[t]["alerts"], "ids": observed[t]["ids"],
+                                "weight": round(obs_w[t], 2)})
+        if len(matched) < TI_MIN_MATCH or not total:
+            continue
+        matched.sort(key=lambda x: (-x["exact"], -x["weight"], x["id"]))
+        seen_ids = {m["id"] for m in matched} | {_ti_parent(m["id"]) for m in matched if _ti_parent(m["id"])}
+        leads = []
+        for t in gset:
+            if t in seen_ids or _ti_parent(t) in seen_ids:
+                continue
+            cv = coverage.get(t) or coverage.get(_ti_parent(t) or "") or {}
+            if cv and cv.get("applies") is False:
+                continue                                   # not a technique on this platform
+            leads.append({"id": t, "name": tech_names.get(t) or t, "depth": int(cv.get("depth") or 0),
+                          "weight": round(weights.get(t, wmax), 2)})
+        leads.sort(key=lambda x: (x["depth"], -x["weight"], x["id"]))
+        ranked.append({"id": g.get("id"), "name": g.get("name"), "aliases": (g.get("aliases") or [])[:6],
+                       "source": g.get("source", "mitre"), "score": round(100.0 * score / total, 1),
+                       "matched": matched, "matched_count": len(matched),
+                       "exact_count": sum(1 for m in matched if m["exact"]),
+                       "group_techniques": len(gset), "leads": leads[:12], "leads_total": len(leads),
+                       "blind_leads": sum(1 for x in leads if x["depth"] <= 1)})
+    ranked.sort(key=lambda r: (-r["score"], -r["exact_count"], -r["matched_count"], str(r["name"])))
+    return ranked[:top]
+
+
+def ti_group_readiness(group, coverage, observed, tech_names=None):
+    """One group's techniques that apply to this platform, each placed in one bucket: seen (fired on
+    this host in the window), detected (a rule or correlation backs it, depth >= 2), telemetry (collected
+    but no rule, depth 1) or blind (nothing). Readiness = (seen + detected) / applicable."""
+    tech_names = tech_names or {}
+    rows, counts = [], {"seen": 0, "detected": 0, "telemetry": 0, "blind": 0}
+    na = 0
+    for t in sorted(set(group.get("tech") or [])):
+        cv = coverage.get(t) or {}
+        if cv.get("applies") is False:
+            na += 1
+            continue
+        depth = int(cv.get("depth") or 0)
+        o = observed.get(t)
+        bucket = "seen" if o else ("detected" if depth >= 2 else "telemetry" if depth == 1 else "blind")
+        counts[bucket] += 1
+        rows.append({"id": t, "name": tech_names.get(t) or cv.get("name") or t, "tactics": cv.get("tactics") or [],
+                     "depth": depth, "bucket": bucket, "alerts": (o or {}).get("alerts", 0),
+                     "ids": (o or {}).get("ids", []), "sources": [s.get("label") for s in (cv.get("covered_by") or [])][:4]})
+    n = len(rows)
+    ready = counts["seen"] + counts["detected"]
+    return {"id": group.get("id"), "name": group.get("name"), "aliases": group.get("aliases") or [],
+            "desc": group.get("desc") or "", "software": (group.get("software") or [])[:40],
+            "source": group.get("source", "mitre"), "techniques": rows, "counts": counts,
+            "applicable": n, "not_applicable": na, "readiness": round(100.0 * ready / n) if n else None}
+
+
+# ---- indicators: sightings ----------------------------------------------------------------------
+def _ti_is_intel_reason(text):
+    t = str(text or "")
+    return (t.startswith("Threat-intel match") or t.startswith("Retro-hunt:")
+            or bool(re.match(r"Destination \S+ is on threat-intel feed", t)))
+
+
+def ti_indicator_of(a):
+    """(kind, value) of the indicator an intel alert matched, best effort from its stored evidence."""
+    d = a.get("detail") if isinstance(a.get("detail"), dict) else {}
+    for h in d.get("ioc") or []:
+        if isinstance(h, dict) and h.get("value"):
+            return h.get("kind") or ti_classify(h["value"])[0], str(h["value"])
+    if d.get("indicator"):
+        return d.get("kind") or ti_classify(d["indicator"])[0], str(d["indicator"])
+    hs = d.get("hashes") if isinstance(d.get("hashes"), dict) else {}
+    if hs.get("sha256"):
+        return "hash", hs["sha256"]
+    for k, kind in (("source_url", "url"), ("url", "url"), ("domain", "domain"), ("raddr", "ip"), ("ip", "ip")):
+        if d.get(k):
+            return kind, str(d[k])
+    lab = str(a.get("label") or "")
+    m = re.match(r"^\[?([0-9a-fA-F:.]+?)\]?:\d+$", lab)
+    if m:
+        return "ip", m.group(1)
+    return ti_classify(lab)[0], lab
+
+
+def ti_feeds_of(a):
+    """Feed names an intel alert cites: from its evidence, else from its reason text."""
+    d = a.get("detail") if isinstance(a.get("detail"), dict) else {}
+    names = []
+    for h in d.get("ioc") or []:
+        if isinstance(h, dict):
+            n = h.get("name") or h.get("feed")
+            if n and n not in names:
+                names.append(n)
+    if not names:
+        for r in a.get("reasons") or []:
+            t = r.get("text") if isinstance(r, dict) else str(r)
+            m = re.match(r"Threat-intel match — listed on (.+)", str(t or "")) or \
+                re.match(r"Destination \S+ is on threat-intel feed (.+)", str(t or ""))
+            if m:
+                for n in m.group(1).split(", "):
+                    if n and n not in names:
+                        names.append(n)
+    return names
+
+
+def ti_sightings(alerts, limit=500):
+    """Every stored alert that carried a threat-intel match, newest first, with its indicator."""
+    rows = []
+    for a in alerts or []:
+        if not any(_ti_is_intel_reason(r.get("text") if isinstance(r, dict) else r) for r in a.get("reasons") or []):
+            continue
+        kind, value = ti_indicator_of(a)
+        d = a.get("detail") if isinstance(a.get("detail"), dict) else {}
+        proc = d.get("proc_name") or d.get("source_app") or \
+            (os.path.basename(d.get("exe")) if d.get("exe") else None) or \
+            (", ".join(d.get("processes")[:3]) if isinstance(d.get("processes"), list) else None) or \
+            (d.get("name") if a.get("type") == "process" else None)
+        rows.append({"node_id": a.get("node_id"), "type": a.get("type"), "headline": a.get("headline"),
+                     "label": a.get("label"), "severity": a.get("severity"), "kind": kind,
+                     "value": str(value or "")[:300], "feeds": ti_feeds_of(a), "process": proc,
+                     "retro": a.get("type") == "intel" or d.get("source") == "Retro-hunt",
+                     "first_seen": a.get("first_seen"), "last_seen": a.get("last_seen"),
+                     "times_seen": a.get("times_seen"), "status": a.get("triage_status") or "open"})
+    rows.sort(key=lambda r: -(r.get("last_seen") or 0))
+    by_feed = {}
+    for r in rows:
+        for f in r["feeds"] or ["(unnamed feed)"]:
+            by_feed[f] = by_feed.get(f, 0) + 1
+    return {"rows": rows[:limit], "total": len(rows), "by_feed": by_feed,
+            "open": sum(1 for r in rows if r["status"] != "closed")}
+
+
+# ---- indicators: lookup ------------------------------------------------------------------------
+def ti_classify(q):
+    """(kind, normalized value) for a pasted indicator: ip | hash | url | domain | None."""
+    v = str(q or "").strip().strip("\"'<>")
+    if not v:
+        return None, ""
+    low = v.lower()
+    low = low.replace("[.]", ".").replace("(.)", ".").replace("hxxp", "http")   # defanged forms
+    try:
+        return "ip", str(ipaddress.ip_address(low.strip("[]")))
+    except ValueError:
+        pass
+    if len(low) in (32, 40, 64) and _TI_HEX.match(low):
+        return "hash", low
+    if re.match(r"^[a-z][a-z0-9+.-]*://", low):
+        return "url", low
+    if _TI_DOMAIN.match(low.rstrip(".")):
+        return "domain", low.rstrip(".")
+    return None, low
+
+
+def _ti_ro(history):
+    """A read-only connection to the history database, or None."""
+    if not history or not getattr(history, "enabled", False):
+        return None
+    try:
+        ro = sqlite3.connect("file:%s?mode=ro" % history.path, uri=True, timeout=5)
+        ro.row_factory = sqlite3.Row
+        return ro
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ti_rows(ro, sql, args, limit=TI_LOOKUP_ROWS):
+    try:
+        return [dict(r) for r in ro.execute(sql + " LIMIT %d" % int(limit), args).fetchall()]
+    except Exception:  # noqa: BLE001 — a table this platform doesn't keep
+        return []
+
+
+def ti_feed_matches(ioc, kind, value):
+    """Cached-feed hits for one indicator: [{feed, name, severity}] (no network call)."""
+    if not ioc or not getattr(ioc, "enabled", False) or not value:
+        return []
+    try:
+        if kind == "ip":
+            hits = ioc.match_ip(value)
+        elif kind == "hash":
+            hits = ioc.match_hash({"sha256": value} if len(value) == 64 else
+                                  {"sha1": value} if len(value) == 40 else {"md5": value})
+        elif kind == "url":
+            hits = ioc.match_url(value)
+        elif kind == "domain":
+            hits = ioc.match_url("http://" + value + "/")
+        else:
+            hits = []
+    except Exception:  # noqa: BLE001
+        hits = []
+    return [{"feed": h.get("feed"), "name": h.get("name"), "severity": h.get("severity")} for h in hits]
+
+
+def ti_lookup(q, ioc=None, history=None):
+    """What the cached feeds and this host's own history know about one indicator."""
+    kind, value = ti_classify(q)
+    out = {"query": str(q or "")[:300], "kind": kind, "value": value, "feeds": [], "seen": {}, "alerts": [],
+           "total_seen": 0}
+    if not kind:
+        out["error"] = "Not an IP address, domain, URL or file hash"
+        return out
+    out["feeds"] = ti_feed_matches(ioc, kind, value)
+    ro = _ti_ro(history)
+    if ro is None:
+        out["history"] = False
+        return out
+    seen = {}
+    try:
+        host = host_from_url(value) if kind == "url" else (value if kind == "domain" else None)
+        if kind == "ip":
+            seen["connections"] = _ti_rows(ro, "SELECT proc_name, exe, rport, direction, country, asorg, first_seen, "
+                                           "last_seen, times_seen FROM connections WHERE raddr=? ORDER BY last_seen DESC",
+                                           (value,))
+            seen["connection events"] = _ti_rows(ro, "SELECT ts, proc_name, exe, rport, proto FROM conn_events "
+                                                 "WHERE raddr=? ORDER BY ts DESC", (value,))
+            seen["dns answers"] = _ti_rows(ro, "SELECT qname, proc_name, exe, first_seen, last_seen, times_seen "
+                                           "FROM dns_events WHERE resolved_ip=? ORDER BY last_seen DESC", (value,))
+        elif kind == "hash":
+            col = "sha256" if len(value) == 64 else "md5" if len(value) == 32 else None
+            if col:
+                seen["executables"] = _ti_rows(ro, "SELECT exe, first_seen, last_seen, times_seen FROM hashes "
+                                               "WHERE %s=? ORDER BY last_seen DESC" % col, (value,))
+                seen["downloads"] = _ti_rows(ro, "SELECT name, path, source_app, source_url, first_seen, last_seen "
+                                             "FROM downloads WHERE %s=? ORDER BY last_seen DESC" % col, (value,))
+                seen["files"] = _ti_rows(ro, "SELECT path, signed, first_seen, last_seen FROM files "
+                                         "WHERE %s=? ORDER BY last_seen DESC" % col, (value,))
+        if kind == "url":
+            seen["downloads"] = _ti_rows(ro, "SELECT name, path, source_app, source_url, first_seen, last_seen "
+                                         "FROM downloads WHERE lower(source_url)=? ORDER BY last_seen DESC", (value,))
+        if host:
+            seen["dns lookups"] = _ti_rows(ro, "SELECT qname, qtype, proc_name, exe, resolved_ip, first_seen, last_seen, "
+                                           "times_seen FROM dns_events WHERE qname=? OR substr(qname, -length(?)-1)=? "
+                                           "ORDER BY last_seen DESC", (host, host, "." + host))
+            if kind == "domain":
+                seen["downloads"] = _ti_rows(ro, "SELECT name, path, source_app, source_url, first_seen, last_seen "
+                                             "FROM downloads WHERE instr(lower(source_url), ?) > 0 "
+                                             "ORDER BY last_seen DESC", ("//" + host,))
+        needle = value if kind != "url" else (host or value)
+        out["alerts"] = _ti_rows(ro, "SELECT node_id, type, label, severity, first_seen, last_seen, triage_status "
+                                 "FROM alerts WHERE instr(lower(label), ?) > 0 OR instr(lower(detail), ?) > 0 "
+                                 "ORDER BY last_seen DESC", (needle, needle), limit=20)
+    finally:
+        ro.close()
+    out["seen"] = {k: v for k, v in seen.items() if v}
+    out["total_seen"] = sum(len(v) for v in out["seen"].values())
+    out["history"] = True
+    return out
+
+
+# ---- indicators: retro-hunt ---------------------------------------------------------------------
+_TI_RETRO_SOURCES = (
+    # (kind, label, SQL: value, first, last, count, process) over rows last seen since ?
+    ("ip", "connections",
+     "SELECT raddr AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, SUM(times_seen) AS n, MAX(proc_name) AS p "
+     "FROM connections WHERE last_seen >= ? AND raddr != '' GROUP BY raddr"),
+    ("ip", "connection events",
+     "SELECT raddr AS v, MIN(ts) AS f, MAX(ts) AS l, COUNT(*) AS n, MAX(proc_name) AS p "
+     "FROM conn_events WHERE ts >= ? AND raddr != '' GROUP BY raddr"),
+    ("ip", "dns answers",
+     "SELECT resolved_ip AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, SUM(times_seen) AS n, MAX(proc_name) AS p "
+     "FROM dns_events WHERE last_seen >= ? AND resolved_ip != '' GROUP BY resolved_ip"),
+    ("domain", "dns lookups",
+     "SELECT lower(qname) AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, SUM(times_seen) AS n, MAX(proc_name) AS p "
+     "FROM dns_events WHERE last_seen >= ? AND qname != '' GROUP BY lower(qname)"),
+    ("url", "downloads",
+     "SELECT lower(source_url) AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, COUNT(*) AS n, MAX(source_app) AS p "
+     "FROM downloads WHERE last_seen >= ? AND source_url != '' GROUP BY lower(source_url)"),
+    ("hash", "downloads",
+     "SELECT sha256 AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, COUNT(*) AS n, MAX(name) AS p "
+     "FROM downloads WHERE last_seen >= ? AND sha256 != '' GROUP BY sha256"),
+    ("hash", "executables",
+     "SELECT sha256 AS v, MIN(first_seen) AS f, MAX(last_seen) AS l, SUM(times_seen) AS n, MAX(exe) AS p "
+     "FROM hashes WHERE last_seen >= ? AND sha256 != '' GROUP BY sha256"),
+)
+
+
+def ti_retro_scan(history, ioc, days=TI_RETRO_DAYS, now=None, row_cap=TI_RETRO_ROWS):
+    """Check this host's stored history against the feeds as they are NOW: {key: finding}. Each distinct
+    value is matched once (dict lookups; an IP also against the CIDR lists). Private addresses are
+    skipped, as the live path skips them."""
+    now = now or time.time()
+    ro = _ti_ro(history)
+    found, stats = {}, {"values": 0, "sources": 0}
+    if ro is None or not ioc or not getattr(ioc, "enabled", False):
+        return found, stats
+    try:
+        for kind, label, sql in _TI_RETRO_SOURCES:
+            rows = _ti_rows(ro, sql + " ORDER BY l DESC", (int(now - days * 86400),), limit=row_cap)
+            if rows:
+                stats["sources"] += 1
+            for r in rows:
+                v = str(r.get("v") or "").strip()
+                if not v:
+                    continue
+                if kind == "ip":
+                    try:
+                        if is_private_ip(v):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        continue
+                stats["values"] += 1
+                hits = ti_feed_matches(ioc, kind, v)
+                if not hits:
+                    continue
+                key = kind + "|" + v
+                f = found.setdefault(key, {"kind": kind, "value": v, "feeds": [], "seen_in": [], "processes": [],
+                                           "first_seen": r.get("f"), "last_seen": r.get("l"), "times_seen": 0})
+                for h in hits:
+                    if not any(x.get("feed") == h.get("feed") for x in f["feeds"]):
+                        f["feeds"].append(h)
+                if label not in f["seen_in"]:
+                    f["seen_in"].append(label)
+                p = r.get("p")
+                if p and p not in f["processes"] and len(f["processes"]) < 5:
+                    f["processes"].append(os.path.basename(str(p)) if "/" in str(p) else str(p))
+                firsts = [x for x in (f["first_seen"], r.get("f")) if x]
+                f["first_seen"] = min(firsts) if firsts else None
+                f["last_seen"] = max(f["last_seen"] or 0, r.get("l") or 0) or None
+                f["times_seen"] += int(r.get("n") or 0)
+    finally:
+        ro.close()
+    return found, stats
+
+
+def _ti_when(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else None
+
+
+def ti_retro_id(kind, value):
+    """The alert node id of a retro-hunt finding (stable across runs and restarts)."""
+    return "retro:%s:%s" % (kind, hashlib.sha1((kind + "|" + value).encode("utf-8", "replace")).hexdigest()[:16])
+
+
+def ti_retro_node(f):
+    """An alert node for a retro-hunt finding from a medium/high feed."""
+    sev_rank = {"low": 1, "medium": 2, "high": 3}
+    best = max(f["feeds"], key=lambda h: sev_rank.get(h.get("severity"), 0)) if f["feeds"] else {}
+    sev = best.get("severity") if best.get("severity") in ("medium", "high") else "medium"
+    names = ", ".join(sorted({h.get("name") or h.get("feed") or "?" for h in f["feeds"]}))
+    mitre = "T1204.002" if f["kind"] == "hash" else "T1071"
+    word = {"ip": "an address", "domain": "a domain", "url": "a URL", "hash": "a file"}.get(f["kind"], "an indicator")
+    when = time.strftime("%Y-%m-%d", time.localtime(f["last_seen"])) if f.get("last_seen") else "recently"
+    reasons = [reason("Retro-hunt: %s this host contacted or held (last %s) is now on a threat-intel feed"
+                      % (word, when), mitre, 95),
+               reason("Threat-intel match — listed on %s" % names, mitre, 0)]
+    return {"id": ti_retro_id(f["kind"], f["value"]), "type": "intel", "label": f["value"][:200],
+            "score": IOC_SEVERITY_FLOOR.get(sev, 50), "severity": sev, "reasons": reasons,
+            "detail": {"category": "intel", "source": "Retro-hunt", "indicator": f["value"], "kind": f["kind"],
+                       "ioc": [{"feed": h.get("feed"), "name": h.get("name"), "severity": h.get("severity"),
+                                "kind": f["kind"], "value": f["value"]} for h in f["feeds"]],
+                       "seen_in": f.get("seen_in") or [], "processes": f.get("processes") or [],
+                       "first_seen": _ti_when(f.get("first_seen")), "last_seen": _ti_when(f.get("last_seen")),
+                       "times_seen": f.get("times_seen"), "found_at": _ti_when(f.get("found_at")),
+                       "explanation": "This indicator was not on any enabled feed, or not matched live, when this "
+                                      "host saw it. A later feed update listed it, and the retro-hunt found it "
+                                      "in the stored history. Check what the listed process did around that time."}}
+
+
+class TIRetroHunt:
+    """Re-checks stored history against the IOC feeds: on start, whenever a feed's contents change and
+    at least daily. A finding from a medium/high-severity feed becomes an alert, unless a stored alert
+    already carries a threat-intel match for the same value (the live path caught it). Findings persist
+    in the history meta table so a restart neither forgets nor re-raises them."""
+
+    META_KEY = "ti_retro"
+
+    def __init__(self, history=None, ioc=None, enabled=True, interval=3600, days=TI_RETRO_DAYS, start=True):
+        self.history = history
+        self.ioc = ioc
+        self.enabled = bool(enabled and history and ioc)
+        self.interval = max(300, interval)
+        self.days = days
+        self.lock = threading.Lock()
+        self.run_lock = threading.Lock()
+        self.findings = {}
+        self.last_run = None
+        self.last_fp = None
+        self.last_stats = {}
+        self.error = None
+        self.running = False
+        self._load()
+        if self.enabled and start:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def _load(self):
+        if not self.history or not hasattr(self.history, "meta_get"):
+            return
+        try:
+            blob = json.loads(self.history.meta_get(self.META_KEY) or "{}")
+        except (ValueError, TypeError):
+            blob = {}
+        if isinstance(blob, dict):
+            self.findings = {k: v for k, v in (blob.get("findings") or {}).items() if isinstance(v, dict)}
+            self.last_run = blob.get("last_run")
+            self.last_fp = blob.get("fp")
+
+    def _save(self):
+        if not self.history or not hasattr(self.history, "meta_set"):
+            return
+        with self.lock:
+            blob = {"findings": self.findings, "last_run": self.last_run, "fp": self.last_fp}
+        try:
+            self.history.meta_set(self.META_KEY, json.dumps(blob))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def feeds_fingerprint(self):
+        """Changes when any enabled feed's contents change (count + fetch time)."""
+        try:
+            st = self.ioc.status()
+        except Exception:  # noqa: BLE001
+            return None
+        return "|".join("%s:%s:%s" % (f.get("id"), f.get("count"), f.get("last_fetched"))
+                        for f in st.get("feeds") or [] if f.get("on"))
+
+    def _loop(self):
+        time.sleep(90)                                   # let the feeds load their cache first
+        while True:
+            try:
+                fp = self.feeds_fingerprint()
+                if fp != self.last_fp or not self.last_run or time.time() - self.last_run > 86400:
+                    self.run()
+            except Exception as e:  # noqa: BLE001 — keep the loop alive
+                self.error = str(e)[:200]
+            time.sleep(self.interval)
+
+    def _already_alerted(self, value):
+        """A stored alert that names this value and carried a threat-intel match (the live path)."""
+        ro = _ti_ro(self.history)
+        if ro is None:
+            return False
+        try:
+            row = ro.execute("SELECT 1 FROM alerts WHERE node_id NOT LIKE 'retro:%' AND "
+                             "(instr(lower(label), ?) > 0 OR instr(lower(detail), ?) > 0) AND "
+                             "instr(lower(reasons), 'threat-intel') > 0 LIMIT 1", (value, value)).fetchone()
+            return bool(row)
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            ro.close()
+
+    def run(self, now=None):
+        if not self.enabled:
+            return self.status()
+        if not self.run_lock.acquire(blocking=False):
+            return self.status()                         # one sweep at a time
+        try:
+            self.running = True
+            now = now or time.time()
+            fp = self.feeds_fingerprint()
+            t0 = time.time()
+            found, stats = ti_retro_scan(self.history, self.ioc, days=self.days, now=now)
+            with self.lock:
+                for key, f in found.items():
+                    cur = self.findings.get(key)
+                    if cur:
+                        cur.update({k: f[k] for k in ("feeds", "seen_in", "processes", "first_seen", "last_seen",
+                                                       "times_seen")})
+                        continue
+                    f["found_at"] = int(now)
+                    confident = any(h.get("severity") in ("medium", "high") for h in f["feeds"])
+                    f["alert"] = bool(confident and not self._already_alerted(f["value"].lower()))
+                    f["live_matched"] = bool(confident and not f["alert"])
+                    self.findings[key] = f
+                if len(self.findings) > TI_RETRO_MAX:
+                    for k in sorted(self.findings, key=lambda k: self.findings[k].get("found_at") or 0)[
+                            :len(self.findings) - TI_RETRO_MAX]:
+                        del self.findings[k]
+                stats["seconds"] = round(time.time() - t0, 2)
+                stats["matches"] = len(found)
+                self.last_stats = stats
+                self.last_run = int(now)
+                self.last_fp = fp
+                self.error = None
+            self._save()
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e)[:200]
+        finally:
+            self.running = False
+            self.run_lock.release()
+        return self.status()
+
+    def snapshot(self, now=None):
+        """Alert nodes for findings raised in the last TI_RETRO_KEEP seconds."""
+        if not self.enabled:
+            return []
+        now = now or time.time()
+        with self.lock:
+            fs = [dict(f) for f in self.findings.values()
+                  if f.get("alert") and now - (f.get("found_at") or 0) < TI_RETRO_KEEP]
+        return [ti_retro_node(f) for f in fs]
+
+    def status(self):
+        with self.lock:
+            fs = sorted((dict(f, node_id=ti_retro_id(f.get("kind") or "", f.get("value") or ""))
+                         for f in self.findings.values()), key=lambda f: -(f.get("found_at") or 0))
+        return {"enabled": self.enabled, "running": self.running, "last_run": self.last_run, "days": self.days,
+                "stats": self.last_stats, "error": self.error, "findings": fs[:200], "total": len(fs),
+                "alerts": sum(1 for f in fs if f.get("alert"))}
+
+
+# ---- exploited now -----------------------------------------------------------------------------
+def ti_host_words(vuln_status=None):
+    """(installed words, running words): whole words naming software on this host. Running = live
+    processes; installed adds the vulnerable components and public-exploit software the vulnerability
+    scan found."""
+    live = set()
+
+    def words(s):
+        return {w for w in re.split(r"[^a-z0-9]+", str(s or "").lower()) if len(w) >= 3}
+    try:
+        for p in collect_processes().values():
+            live |= words(os.path.basename(p.get("exe") or "")) | words(p.get("name"))
+    except Exception:  # noqa: BLE001 — relevance is best-effort
+        pass
+    installed = set(live)
+    for f in (vuln_status or {}).get("findings") or []:
+        installed |= words(f.get("component"))
+    for e in (vuln_status or {}).get("exploit_surface") or []:
+        installed |= words(e.get("product")) | words(e.get("component"))
+    return installed, live
+
+
+def _ti_vuln_cves(vuln_status):
+    """(open CVEs, handled CVEs) from the vulnerability findings: handled = marked patched, mitigated,
+    accepted or a false positive."""
+    open_, handled = set(), set()
+    for f in (vuln_status or {}).get("findings") or []:
+        ids = set()
+        for x in [f.get("cve"), f.get("id")] + list(f.get("aliases") or []):
+            ids.update(c.upper() for c in _TI_CVE.findall(str(x or "")))
+        st = (f.get("remediation") or {}).get("status") if isinstance(f.get("remediation"), dict) else f.get("remediation")
+        (handled if st in ("patched", "mitigated", "accepted", "false_positive") else open_).update(ids)
+    return open_, handled - open_
+
+
+def ti_exploited(kev=None, ia=None, days=30, host_words=None, vuln_status=None, live_words=None):
+    """CVEs added to KEV (exploited in the wild) or the initial-access catalog (working public exploit)
+    in the last `days`, merged by CVE and tagged by relevance to this host:
+      affected   the vulnerability scan found it here and it's still open
+      handled    found here and marked patched / mitigated / accepted / false positive
+      installed  software by that name is here (version not checked)
+      not_seen   nothing by that name on this host"""
+    host_words = host_words or set()
+    live_words = live_words or set()
+    open_cves, handled = _ti_vuln_cves(vuln_status)
+    surface = {str(e.get("cve") or "").upper() for e in (vuln_status or {}).get("exploit_surface") or []}
+    items = {}
+    cutoff = time.time() - days * 86400
+
+    def put(cve, rec, src):
+        cve = str(cve or "").upper()
+        if not cve:
+            return
+        added = (rec.get("added") or "")[:10]
+        try:
+            if time.mktime(time.strptime(added, "%Y-%m-%d")) < cutoff:
+                return
+        except (ValueError, TypeError):
+            return                                       # undated: not "recent"
+        prod = rec.get("product")
+        prod = (prod[0] if prod else "") if isinstance(prod, list) else (prod or "")
+        it = items.setdefault(cve, {"cve": cve, "name": rec.get("name"), "vendor": rec.get("vendor"),
+                                    "product": prod, "added": added, "sources": [], "ransomware": False,
+                                    "due": None, "exploit_available": False, "service": None, "port": None})
+        if src not in it["sources"]:
+            it["sources"].append(src)
+        it["added"] = min(it["added"], added) if it["added"] else added
+        for k in ("name", "vendor", "product"):
+            if not it.get(k):
+                it[k] = rec.get(k) if k != "product" else prod
+        if src == "kev":
+            it["ransomware"] = it["ransomware"] or bool(rec.get("ransomware"))
+            it["due"] = rec.get("due") or it["due"]
+        else:
+            it["exploit_available"] = True
+            it["service"] = rec.get("service") or it["service"]
+            it["port"] = rec.get("port") or it["port"]
+    try:
+        for cve, rec in (kev.recent(days) if kev and getattr(kev, "enabled", False) else []):
+            put(cve, rec, "kev")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for cve, rec in (ia.recent(days) if ia and getattr(ia, "enabled", False) else []):
+            put(cve, rec, "initial-access")
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for it in items.values():
+        kw = KevFeed.hunt_keyword(it.get("product"), it.get("vendor"), it.get("name"))
+        it["keyword"] = kw
+        it["sql"] = KevFeed.hunt_sql(kw) if kw else None
+        if it["cve"] in open_cves:
+            rel = "affected"
+        elif it["cve"] in handled:
+            rel = "handled"
+        elif it["cve"] in surface or (kw and kw in host_words):
+            rel = "installed"
+        else:
+            rel = "not_seen"
+        it["relevance"] = rel
+        it["running"] = bool(kw and kw in live_words)
+        out.append(it)
+    order = {"affected": 0, "installed": 1, "handled": 2, "not_seen": 3}
+    out.sort(key=lambda x: (order[x["relevance"]], not x["running"], not x["ransomware"], _neg_date(x["added"]),
+                            x["cve"]))
+    counts = {k: sum(1 for x in out if x["relevance"] == k) for k in order}
+    counts["ransomware"] = sum(1 for x in out if x["ransomware"])
+    return {"available": bool(items) or bool((kev and getattr(kev, "enabled", False)) or
+                                             (ia and getattr(ia, "enabled", False))),
+            "days": days, "items": out, "counts": counts, "total": len(out)}
+# <<< threat intel
 
 
 def _in_suspicious_dir(path, homes):
@@ -23479,7 +24203,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 auth=None, filescan=None, persist=None, tcc=None, raccess=None, accounts=None,
                 posture=None, shellhist=None, rules=None, sqldet=None, browser_threats=None, suppressions=None,
                 responder=None, esf=None, incident_store=None, history=None, decoys=None,
-                provenance=None, webshell=None, ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None):
+                provenance=None, webshell=None, ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None, retro=None):
     t0 = time.time()
     procs = collect_processes()
     net = collect_network()
@@ -23830,6 +24554,11 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         for item in pqc.snapshot():
             add_node(item)
 
+    # --- retro-hunt: stored history that a feed update has since listed as malicious ---
+    if retro:
+        for item in retro.snapshot():
+            add_node(item)
+
     # --- suspicious DNS lookups (DGA/entropy + TXT/NULL tunnelling shapes from the host DNS source) ---
     if dns:
         for item in dns.snapshot():
@@ -24172,7 +24901,8 @@ class SnapshotCache:
                                esf=self.esf, incident_store=self.incidents,
                                history=self.history, decoys=self.decoys,
                                provenance=self.provenance, webshell=self.webshell, ialog=self.ialog,
-                               aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns, pqc=self.pqc)
+                               aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns, pqc=self.pqc,
+                               retro=getattr(self, "retro", None))
             if self.history:
                 data["meta"]["history"] = self.history.stats()
             if self.decoys:
@@ -27070,7 +27800,8 @@ class MeshReporter:
 
     # Read-only endpoints the mesh may pull on demand for a host "Full view" (mirrors the local UI
     # WITHOUT streaming or remoting in). GET-only: nothing here mutates state, and POST is never relayed.
-    VIEW_WHITELIST = {"/api/snapshot", "/api/alerts", "/api/metrics", "/api/detection-fidelity",
+    VIEW_WHITELIST = {"/api/ti-adversary", "/api/ti-group", "/api/ti-sightings",
+                      "/api/ti-retrohunt", "/api/ti-exploited", "/api/snapshot", "/api/alerts", "/api/metrics", "/api/detection-fidelity",
                       "/api/detection-fidelity/suggest", "/api/incidents", "/api/attack",
                       "/api/groups", "/api/rules", "/api/suppressions", "/api/playbook",
                       "/api/alert-history", "/api/ai-analysis", "/api/health", "/api/sensors",
@@ -30443,6 +31174,82 @@ def make_handler(cache):
     cache.mesh_write_token = MESH_WRITE_TOKEN
     LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
+
+    # ---- Threat Intelligence tab (the shared "threat intel" block does the work) ----
+    _ti_cache = {}
+
+    def _ti_alerts(days=None):
+        """Stored alerts with their live triage state, as /api/alerts shows them; cached 30 s."""
+        now = time.time()
+        hit = _ti_cache.get("alerts")
+        if hit and now - hit[0] < 30:
+            alerts = hit[1]
+        else:
+            alerts = cache.history.recent_alerts(limit=None) if cache.history else []
+            if cache.triage:
+                for a in alerts:
+                    try:
+                        eff = cache.triage.effective(a.get("node_id"), a.get("type"), a.get("detail"),
+                                                     techniques_of(a.get("reasons")))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    a["triage_status"] = eff.get("status", "open")
+                    a["triage_substatus"] = eff.get("substatus")
+            _ti_cache["alerts"] = (now, alerts)
+        return alerts if days is None else ti_alert_window(alerts, days, now)
+
+    def _ti_days(q, default=30, allowed=TI_WINDOWS):
+        try:
+            d = int((q.get("days") or [default])[0])
+        except (ValueError, TypeError):
+            d = default
+        return d if d in allowed else default
+
+    def _ti_attack():
+        """(groups, technique names, coverage, tactic names) for the adversary views, or None."""
+        att = cache.attack
+        if not att or not att.available():
+            return None
+        actors = []
+        enr = cache.enrich
+        if enr and getattr(enr, "ioc", None):
+            try:
+                actors = enr.ioc.actors_snapshot()
+            except Exception:  # noqa: BLE001
+                actors = []
+        gd = att.groups_data(actors=actors)
+        b = att.build(history=cache.history, rules=cache.rules)
+        cov = {t["id"]: {"depth": t.get("depth") or 0, "applies": bool(t.get("mac")), "name": t.get("name"),
+                         "tactics": t.get("tactics") or [], "covered_by": t.get("covered_by") or []}
+               for t in b.get("techniques") or []}
+        names = dict(gd.get("tech_names") or {})
+        names.update(alert_tech_names())                 # "Parent: Sub" for sub-techniques
+        return gd.get("groups") or [], names, cov, b.get("tactic_names") or {}
+
+    def _ti_adversary(q, days, one=False):
+        att = _ti_attack()
+        if not att:
+            return {"available": False}
+        groups, names, cov, tac = att
+        win = _ti_alerts(days)
+        obs = ti_observed_techniques(win)
+        if one:
+            gid = (q.get("id") or [""])[0]
+            g = next((x for x in groups if x.get("id") == gid), None)
+            if not g:
+                return {"available": True, "error": "Unknown group"}
+            r = ti_group_readiness(g, cov, obs, names)
+            r.update({"available": True, "days": days, "tactic_names": tac})
+            return r
+        return {"available": True, "days": days, "windows": list(TI_WINDOWS), "alerts": len(win),
+                "observed": sorted(({"id": t, "name": names.get(t) or t, "alerts": o["alerts"], "ids": o["ids"]}
+                                    for t, o in obs.items()), key=lambda x: (-x["alerts"], x["id"])),
+                "groups": ti_adversary_overlap(groups, obs, cov, names), "group_count": len(groups),
+                "min_match": TI_MIN_MATCH,
+                "group_index": sorted(({"id": g.get("id"), "name": g.get("name"),
+                                        "aliases": (g.get("aliases") or [])[:3], "source": g.get("source")}
+                                       for g in groups), key=lambda g: str(g["name"]).lower())}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # quiet
             pass
@@ -30624,7 +31431,7 @@ def make_handler(cache):
 
         # Read-only-by-nature endpoints: they answer questions (a hunt, a lookup, a rule dry-run) and
         # change nothing on the machine, so they stay available even when the mesh is the authority.
-        LOCAL_READS = {"/api/hunt-sql", "/api/geo-lookup", "/api/rules-test", "/api/vt-scan",
+        LOCAL_READS = {"/api/hunt-sql", "/api/ti-retrohunt", "/api/geo-lookup", "/api/rules-test", "/api/vt-scan",
                        "/api/vt-queue", "/api/artifact-status"}
 
         def _managed(self):
@@ -31208,6 +32015,39 @@ def make_handler(cache):
             elif path == "/api/attack":
                 self._send_json(cache.attack.build(history=cache.history, rules=cache.rules)
                                 if cache.attack else {"available": False})
+            elif path in ("/api/ti-adversary", "/api/ti-group"):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                self._send_json(_ti_adversary(q, _ti_days(q), one=(path == "/api/ti-group")))
+            elif path == "/api/ti-sightings":
+                d = ti_sightings(_ti_alerts(None))
+                ioc = getattr(cache.enrich, "ioc", None) if cache.enrich else None
+                st = ioc.status() if ioc else {"enabled": False, "feeds": []}
+                d["ioc_enabled"] = bool(st.get("enabled"))
+                d["total_indicators"] = st.get("total_indicators") or 0
+                d["feeds"] = [{k: f.get(k) for k in ("id", "name", "on", "count", "last_fetched", "last_error",
+                                                       "severity", "kinds")} for f in st.get("feeds") or []]
+                self._send_json(d)
+            elif path == "/api/ti-lookup":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ioc = getattr(cache.enrich, "ioc", None) if cache.enrich else None
+                self._send_json(ti_lookup((q.get("q") or [""])[0][:2048], ioc, cache.history))
+            elif path == "/api/ti-retrohunt":
+                r = getattr(cache, "retro", None)
+                self._send_json(r.status() if r else {"enabled": False, "findings": []})
+            elif path == "/api/ti-exploited":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                vs = getattr(cache, "vulns", None)
+                try:
+                    vst = vs.status() if vs else {}
+                except Exception:  # noqa: BLE001
+                    vst = {}
+                installed, live = ti_host_words(vst)
+                kv, ia = getattr(cache, "kev", None), getattr(cache, "ia", None)
+                d = ti_exploited(kv, ia, _ti_days(q, 30, (7, 14, 30, 90)), installed, vst, live)
+                d["kev"] = kv.status() if kv else {"enabled": False}
+                d["ia"] = ia.status() if ia else {"enabled": False}
+                d["vuln_scanned"] = vst.get("scanned")
+                self._send_json(d)
             elif path == "/api/groups":
                 actors = []
                 enr = cache.enrich
@@ -31422,6 +32262,16 @@ def make_handler(cache):
                     self._send_json(sh.set_enabled(bool(payload.get("enabled"))))
                 else:
                     self._send_json({"ok": False, "error": "op must be enable|key|mode"}, status=400)
+            elif u.path == "/api/ti-retrohunt":
+                # Re-check stored history against the feeds now (a read: it changes nothing on the host).
+                r = getattr(cache, "retro", None)
+                if not r or not r.enabled:
+                    self._send_json({"ok": False, "error": "Retro-hunt is off (IOC feeds disabled or --no-retro-hunt)"},
+                                    status=400)
+                else:
+                    if not r.running:
+                        threading.Thread(target=r.run, daemon=True).start()
+                    self._send_json(dict(r.status(), ok=True, running=True))
             elif u.path == "/api/kev":
                 # Set the VulnCheck community API token (op=token). Empty token falls back to CISA KEV.
                 length = int(self.headers.get("Content-Length") or 0)
@@ -34638,6 +35488,9 @@ def main():
                     help="with --ai-audit, retain each session's PROMPT TEXT (sanitised) in the AI-agent "
                          "session forensics view. Off by default — session timelines show tool calls and "
                          "findings but withhold the prompt text until you opt in")
+    ap.add_argument("--no-retro-hunt", action="store_true",
+                    help="don't re-check stored DNS, connections, downloads and hashes against the IOC feeds "
+                         "when they update (default on; needs the IOC feeds)")
     ap.add_argument("--no-pqc", action="store_true",
                     help="disable quantum-readiness checks (default on): the crypto inventory, the "
                          "post-quantum handshake probes and the Quantum view")
@@ -34999,6 +35852,8 @@ def main():
                           aisurf=aisurf, ai_audit=ai_audit, dns=dns, accepted=accepted, pqc=pqc)
     pqc.start()
     cache.pqc = pqc
+    cache.retro = TIRetroHunt(history=history, ioc=ioc,
+                              enabled=not args.no_ioc and not args.no_retro_hunt)   # re-checks history as feeds update
     cache.ai_surface = aisurf          # full AI-surface inventory, served by /api/ai-surface
     cache.ai_audit = ai_audit          # local-only sanitised findings, served by /api/ai-audit
     cache.dns = dns                    # DNS-query collector, served by /api/dns

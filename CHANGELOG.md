@@ -161,6 +161,40 @@ agents, versioned independently.
   that doesn't fit shows a ▸; clicking it shows the whole command line, wrapped, and clicking again
   folds it. Hovering still shows it in full. A click on it doesn't open that row's process, and an
   expanded line stays expanded while the view refreshes.
+- **Threat Intelligence tab: four new views.** Both agents. They join the Threat Group Graph and are
+  built only from what the agent already holds: the bundled ATT&CK groups, the cached IOC feeds, the
+  KEV and initial-access catalogs, the curated advisories and this host's history. None of them
+  fetches anything.
+  - **Adversary Overlap:** ranks known groups by how much of this host's recent alert behavior
+    (7, 30 or 90 days) their ATT&CK techniques explain. A technique few groups use counts for more
+    than one nearly every group uses, a sub-technique matched only at the parent level counts half,
+    and a group needs two matching techniques to be listed. Alerts closed as benign, a false positive
+    or security testing are left out. The view says plainly that this is a lead for hunting, not
+    attribution. Each group shows why it matched (with links to the alerts) and hunt leads: its
+    other techniques, the ones this agent can't detect first.
+  - **Group readiness:** for any group, found by search or picked from the ranking, its techniques
+    that apply to this platform are split into seen here, detected, telemetry only and blind, with a
+    readiness score. Buttons overlay the group on the ATT&CK matrix or select it in the group graph.
+  - **Indicators:** look up an IP, domain, URL or file hash (defanged forms work) against the cached
+    feeds and this host's stored connections, DNS, downloads, hashes and alerts. Below it are every
+    alert that carried a threat-intel match (indicator, feeds, process, status) and the feeds' health.
+  - **Retro-hunt:** when a feed updates (and at least daily), the agent re-checks the last 30 days of
+    stored DNS lookups and answers, connections, downloads and executable hashes against it. An
+    indicator listed after this host saw it raises an alert, "Past contact with a threat-intel
+    indicator", when the feed is medium or high severity and the live path hasn't already alerted
+    on it. Low-severity matches are recorded without an alert. Findings survive a restart and are
+    never raised twice. "Run now" starts a sweep. `--no-retro-hunt` turns it off.
+  - **Exploited Now:** CVEs added in the last 7 to 90 days to KEV or the initial-access catalog,
+    merged by CVE and tagged by relevance: affected (the vulnerability scan found it and it's
+    open), installed (software by that name is here; version not checked), handled (marked patched,
+    mitigated, accepted or a false positive) or not seen. Ransomware use, a public exploit and the
+    KEV due date are shown, and each has a one-click hunt.
+  - **Briefings:** the curated advisories as short briefings with their sources. "Check this host"
+    runs every hunt against the stored history and says whether anything turned up. They stay pinned
+    in the Hunt tab too.
+  - New endpoints: `/api/ti-adversary`, `/api/ti-group`, `/api/ti-sightings`, `/api/ti-lookup`,
+    `/api/ti-retrohunt` and `/api/ti-exploited`. The Mesh may read all but the lookup, which stays
+    on the host.
 
 ### Changed
 

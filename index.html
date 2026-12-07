@@ -125,7 +125,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
     var m = (init.method || (input && typeof input==='object' && input.method) || 'GET').toUpperCase();
     var url = String((input && input.url) || input || '');
     var path = url.split('?')[0].replace(/^https?:\/\/[^/]+/, '');
-    var READS = ['/api/hunt-sql','/api/geo-lookup','/api/rules-test','/api/vt-scan','/api/vt-queue','/api/artifact-status'];
+    var READS = ['/api/hunt-sql','/api/ti-retrohunt','/api/geo-lookup','/api/rules-test','/api/vt-scan','/api/vt-queue','/api/artifact-status'];
     if(m !== 'GET' && m !== 'HEAD' && READS.indexOf(path) < 0){
       managedToast();
       return Promise.resolve(new Response(JSON.stringify({ok:false, managed:true,
@@ -345,6 +345,33 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   #vulns{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
   #aisurface{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
   #pqc{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
+  #tiadv,#tiind,#tiexp,#tibrief{position:absolute;inset:0;overflow:auto;display:none;background:var(--bg);padding:16px}
+  .tihead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px}
+  .tihead h2{font-size:16px;margin:0}
+  .tiseg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .tiseg button{background:var(--panel2);color:var(--muted);border:0;border-right:1px solid var(--line);padding:4px 10px;font-size:12px;cursor:pointer}
+  .tiseg button:last-child{border-right:0}
+  .tiseg button.on{background:var(--tint-accent-bg2);color:var(--txt);font-weight:700}
+  .tiseg button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .titiles{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .tinote{font-size:12px;color:var(--muted);max-width:760px;margin:2px 0 8px;line-height:1.45}
+  .tisplit{display:grid;grid-template-columns:minmax(280px,380px) minmax(0,1fr);gap:14px;align-items:start}
+  @media (max-width:900px){.tisplit{grid-template-columns:minmax(0,1fr)}}
+  .ticard{border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:10px 12px}
+  .tigrp{border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:9px 11px;cursor:pointer;display:block;width:100%;text-align:left;color:var(--txt);font:inherit;margin:0 0 7px}
+  .tigrp:hover{border-color:var(--edge)}
+  .tigrp.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+  .tigrp:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  .tibar{height:6px;border-radius:3px;background:var(--well);overflow:hidden;display:flex;margin:6px 0 4px}
+  .tibar i{display:block;height:100%}
+  .titech{display:inline-block;font-size:11px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:6px;background:var(--chip);border:1px solid var(--line);margin:0 3px 3px 0;white-space:nowrap}
+  .titech.half{border-style:dashed}
+  .tisec{font-weight:700;margin:14px 0 4px}
+  .tisec .hint{font-weight:400}
+  .tilook{display:flex;gap:6px;max-width:640px}
+  .tilook input{flex:1;min-width:0;background:var(--well);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font:inherit;font-size:13px}
+  .tival{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .tilink{color:var(--accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px;background:none;border:0;padding:0;font:inherit;text-align:left}
   #metrics .mcardrow{text-align:left}
   #metrics .mcard{display:inline-block;vertical-align:top;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:0 10px 10px 0;min-width:180px;text-align:left}
   #metrics .mcard h3{margin:0 0 2px;font-size:13px}
@@ -1191,6 +1218,10 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
         <button id="tabPqc" onclick="showTab('pqc')">PQC Coverage<span id="pqcBadge" class="tabbadge" style="display:none"></span></button>
       </div>
       <div class="tsub" id="tsubTI" data-g="ti" style="display:none">
+        <button id="tabTiAdv" onclick="showTab('tiadv')">Adversary Overlap</button>
+        <button id="tabTiInd" onclick="showTab('tiind')">Indicators<span id="tiIndBadge" class="tabbadge" style="display:none"></span></button>
+        <button id="tabTiExp" onclick="showTab('tiexp')">Exploited Now<span id="tiExpBadge" class="tabbadge" style="display:none"></span></button>
+        <button id="tabTiBrief" onclick="showTab('tibrief')">Briefings</button>
         <button id="tabGroups" onclick="showTab('groups')">Threat Group Graph</button>
       </div>
     </div>
@@ -1488,6 +1519,10 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
     <div id="incidents"></div>
     <div id="attack"></div>
     <div id="groups"></div>
+    <div id="tiadv"><div id="tiAdvMain"></div></div>
+    <div id="tiind"><div id="tiIndMain"></div></div>
+    <div id="tiexp"><div id="tiExpMain"></div></div>
+    <div id="tibrief"><div id="tiBriefMain"></div></div>
     <div id="toasts"></div>
     <div id="vtq" class="modal" style="display:none" onclick="if(event.target===this)vtQueueClose()">
       <div class="modalpanel">
@@ -3418,7 +3453,7 @@ if(document.readyState==='loading') document.addEventListener('DOMContentLoaded'
 // ---- tabs / meta ----
 // Tab groups: each parent expands to its constituent tabs; Sensor Health and Metrics stand alone.
 const TAB_GROUPS={dr:['alerts','incidents','timeline','tree','auth','graph'],deth:['hunt','detections','response','attack'],
-  exp:['vulns','aisurface','pqc'],ti:['groups']};
+  exp:['vulns','aisurface','pqc'],ti:['tiadv','tiind','tiexp','tibrief','groups']};
 const TG_IDS={dr:'DR',deth:'DETH',exp:'EXP',ti:'TI'};
 const tgLast={};   // last-used child per group, so re-opening a group returns to where you were
 function tabGroupOf(t){ for(const g in TAB_GROUPS) if(TAB_GROUPS[g].includes(t)) return g; return null; }
@@ -3523,8 +3558,8 @@ function phCardify(){
 function showTab(t){
   currentTab=t;
   syncTabGroups(t);
-  document.getElementById('app').classList.toggle('nodetail', t==='metrics'||t==='auth'||t==='vulns'||t==='aisurface'||t==='pqc');  // reclaim the unused right rail
-  for(const [tab,btn] of [['graph','tabGraph'],['tree','tabTree'],['hunt','tabHunt'],['timeline','tabTimeline'],['alerts','tabAlerts'],['incidents','tabIncidents'],['detections','tabDetections'],['response','tabResponse'],['sensors','tabSensors'],['metrics','tabMetrics'],['vulns','tabVulns'],['aisurface','tabAiSurface'],['pqc','tabPqc'],['auth','tabAuth'],['attack','tabAttack'],['groups','tabGroups']])
+  document.getElementById('app').classList.toggle('nodetail', t==='metrics'||t==='auth'||t==='vulns'||t==='aisurface'||t==='pqc'||t==='tiadv'||t==='tiind'||t==='tiexp'||t==='tibrief');  // reclaim the unused right rail
+  for(const [tab,btn] of [['graph','tabGraph'],['tree','tabTree'],['hunt','tabHunt'],['timeline','tabTimeline'],['alerts','tabAlerts'],['incidents','tabIncidents'],['detections','tabDetections'],['response','tabResponse'],['sensors','tabSensors'],['metrics','tabMetrics'],['vulns','tabVulns'],['aisurface','tabAiSurface'],['pqc','tabPqc'],['auth','tabAuth'],['attack','tabAttack'],['groups','tabGroups'],['tiadv','tabTiAdv'],['tiind','tabTiInd'],['tiexp','tabTiExp'],['tibrief','tabTiBrief']])
     document.getElementById(btn).classList.toggle('on',t===tab);
   document.getElementById('auth').style.display=t==='auth'?'block':'none';
   document.getElementById('alerts').style.display=t==='alerts'?'block':'none';
@@ -3541,6 +3576,7 @@ function showTab(t){
   document.getElementById('vulns').style.display=t==='vulns'?'block':'none';
   document.getElementById('aisurface').style.display=t==='aisurface'?'block':'none';
   document.getElementById('pqc').style.display=t==='pqc'?'block':'none';
+  for(const p of ['tiadv','tiind','tiexp','tibrief']) document.getElementById(p).style.display=t===p?'block':'none';
   const zc=document.querySelector('.zoomctl'); if(zc) zc.style.display=t==='graph'?'':'none';
   if(t==='graph'){ rebuildView(); if(!graphFitted){ graphFitted=true; setTimeout(fitView,350); } }  // lazily render + fit on first view
   else { running=false; updateViewStatus(lastViewShown, lastViewTotal); }  // stop sim + hide chip off-graph
@@ -3559,6 +3595,10 @@ function showTab(t){
   if(t==='incidents') openIncidents();   // one-shot load + render; no auto-refresh (use the Refresh button)
   if(t==='attack') renderAttack();
   if(t==='groups') renderGroups();
+  if(t==='tiadv') renderTiAdv();
+  if(t==='tiind') renderTiInd();
+  if(t==='tiexp') renderTiExp();
+  if(t==='tibrief') renderTiBrief();
 }
 function vAgo(ts){ if(!ts) return 'never'; const d=Date.now()/1000-ts; if(d<3600) return Math.round(d/60)+'m ago'; if(d<86400) return Math.round(d/3600)+'h ago'; return Math.round(d/86400)+'d ago'; }
 // ---- Compromise Assessment: the Mesh pack, run locally over Velociraptor VQL ----
@@ -6824,6 +6864,259 @@ function grpHighlight(){
     el.classList.toggle('hl', (grpSelA&&(a===grpSelA||b===grpSelA))||(grpSelB&&(a===grpSelB||b===grpSelB)));
   });
 }
+// ---- Threat Intelligence: adversary overlap + group readiness, indicators, exploited now, briefings ----
+// Built from what the agent already holds (bundled ATT&CK groups, cached feeds, KEV + initial-access
+// catalogs, curated advisories, this host's history). The server does the matching; these only draw.
+var TIADV=null, TIADV_DAYS=30, TIGRP=null, TIGRP_ID='', TIIND=null, TIRETRO=null, TILOOK=null,
+    TIADV_ALL=false, TIADV_OBS_ALL=false, TIEXP=null, TIEXP_DAYS=30, TIEXP_ALL=false, TIBRIEF_RES={}, TIBRIEF_MORE={};
+function tiErr(id,e){ var b=document.getElementById(id); if(b) b.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; }
+function tiSeg(cur,fn,opts,fmt){ return '<span class="tiseg" role="group">'+opts.map(function(o){ var v=Array.isArray(o)?o[0]:o, l=Array.isArray(o)?o[1]:(fmt?fmt(o):o);
+  return '<button type="button" class="'+(v===cur?'on':'')+'" aria-pressed="'+(v===cur)+'" onclick="'+fn+'('+jsq(v)+')">'+esc(l)+'</button>'; }).join('')+'</span>'; }
+function tiAgo(ts){ return ts&&Date.now()/1000-ts<60?'just now':vAgo(ts); }
+function tiPlain(s){ return String(s||'').replace(/\[([^\]]+)\]\([^)]*\)/g,'$1').replace(/\s*\(Citation:[^)]*\)/g,'').replace(/<\/?code>/g,''); }
+function tiDate(ts){ if(!ts) return ''; var d=new Date(ts*1000); return d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}); }
+function tiTechUrl(id){ return 'https://attack.mitre.org/techniques/'+String(id).replace('.','/')+'/'; }
+function tiTechLink(id){ return '<a href="'+esc(tiTechUrl(id))+'" target="_blank" rel="noopener" style="color:var(--accent);font-variant-numeric:tabular-nums">'+esc(id)+'</a>'; }
+var TI_DEPTH=[['Blind','var(--sev-high)'],['Telemetry only','var(--sev-medium)'],['Rule','var(--sev-low)'],['Robust rule','var(--good)'],['Layered','var(--good)']];
+function tiDepthChip(d){ var x=TI_DEPTH[Math.max(0,Math.min(4,d|0))]; return aiChip(x[0],x[1]); }
+var TI_BUCKET={seen:['Seen here','var(--sev-critical)'],detected:['Detected','var(--good)'],telemetry:['Telemetry only','var(--sev-medium)'],blind:['Blind','var(--sev-high)']};
+function tiAlertLink(id,txt){ return '<button type="button" class="tilink" onclick="openAlert('+jsq(id)+')">'+esc(txt)+'</button>'; }
+
+// -- Adversary Overlap --
+function renderTiAdv(){
+  var box=document.getElementById('tiAdvMain'); if(!box) return;
+  if(!TIADV) box.innerHTML='<div class="hint">Matching this host’s alerts against known groups…</div>';
+  fetch('/api/ti-adversary?days='+TIADV_DAYS).then(r=>r.json()).then(function(d){ TIADV=d; tiAdvDraw();
+    if(!TIGRP_ID && d.groups&&d.groups.length) tiGroupOpen(d.groups[0].id); else if(TIGRP_ID) tiGroupOpen(TIGRP_ID); }).catch(function(e){ tiErr('tiAdvMain',e); });
+}
+function tiAdvDays(d){ TIADV_DAYS=+d; TIADV=null; renderTiAdv(); }
+function tiAdvDraw(){
+  var box=document.getElementById('tiAdvMain'); if(!box) return;
+  var d=TIADV||{};
+  if(d.available===false){ box.innerHTML='<div class="hint">ATT&amp;CK group data isn’t available (attack-data.json missing next to the agent).</div>'; return; }
+  var gs=d.groups||[], obs=d.observed||[];
+  var h='<div class="tihead"><h2>Adversary overlap</h2>'+tiSeg(TIADV_DAYS,'tiAdvDays',d.windows||[7,30,90],function(x){return x+' days';})+
+    '<span style="flex:1"></span><label class="hint" for="tiGrpPick" style="margin:0">Readiness for any group</label>'+
+    '<input id="tiGrpPick" list="tiGrpList" placeholder="Search groups…" style="background:var(--well);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:4px 8px;font:inherit;font-size:12px;width:200px" onchange="tiGroupPick(this.value)">'+
+    '<datalist id="tiGrpList">'+(d.group_index||[]).map(function(g){ return '<option value="'+esc(g.name+' · '+g.id)+'">'; }).join('')+'</datalist></div>';
+  h+='<div class="tinote">Which known groups use the ATT&amp;CK techniques this host’s alerts show. It’s a lead for hunting, not attribution: most techniques are shared by many groups, so a rare one counts for more than a common one, and a benign host still overlaps someone. Alerts closed as benign, a false positive or security testing are left out.</div>';
+  h+='<div class="titiles">'+aiTile(d.alerts||0,'alerts in window')+aiTile(obs.length,'techniques seen')+aiTile(gs.length,'groups matching '+(d.min_match||2)+'+')+aiTile(d.group_count||0,'groups known')+'</div>';
+  if(obs.length){ var oc=TIADV_OBS_ALL?obs.length:10; h+='<div class="hint" style="margin:0 0 3px">Techniques seen</div><div style="margin-bottom:10px">'+obs.slice(0,oc).map(function(t){
+      return '<span class="titech" title="'+esc(t.name)+'">'+esc(t.id)+' <span class="hint" style="margin:0">'+esc(t.name)+' ×'+t.alerts+'</span></span>'; }).join('')+
+      (obs.length>10?' <button type="button" class="tilink" style="font-size:12px" onclick="TIADV_OBS_ALL=!TIADV_OBS_ALL;tiAdvDraw()">'+(TIADV_OBS_ALL?'Show fewer':'+'+(obs.length-10)+' more')+'</button>':'')+'</div>'; }
+  if(!obs.length){ box.innerHTML=h+'<div class="ticard"><b>No alerts with ATT&amp;CK techniques in the last '+TIADV_DAYS+' days.</b><div class="hint" style="margin-top:4px">Nothing to compare against groups yet. You can still check readiness for any group with the search above.</div></div><div id="tiGrpBox" style="margin-top:12px"></div>'; tiGroupDraw(); return; }
+  h+='<div class="tisplit"><div>';
+  if(!gs.length) h+='<div class="ticard hint">No group uses '+(d.min_match||2)+' or more of these techniques.</div>';
+  var cut=TIADV_ALL?gs.length:8;
+  gs.forEach(function(g,gi){
+    if(gi>=cut && g.id!==TIGRP_ID) return;
+    var on=g.id===TIGRP_ID;
+    h+='<button type="button" class="tigrp'+(on?' on':'')+'" onclick="tiGroupOpen('+jsq(g.id)+')">'+
+      '<span style="display:flex;align-items:baseline;gap:6px"><b>'+esc(g.name)+'</b><span class="hint" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">'+esc((g.aliases||[]).slice(0,3).join(', '))+'</span>'+
+      (g.source!=='mitre'?aiChip('feed','var(--purple)'):'')+'<b style="font-variant-numeric:tabular-nums">'+Math.round(g.score)+'%</b></span>'+
+      '<span class="tibar" aria-hidden="true"><i style="width:'+Math.max(2,Math.min(100,g.score))+'%;background:var(--accent)"></i></span>'+
+      '<span class="hint" style="margin:0;display:block">Uses '+g.matched_count+' of the '+obs.length+' techniques seen ('+g.exact_count+' exact) · '+g.blind_leads+' of its other techniques you can’t see</span></button>';
+  });
+  if(gs.length>8) h+='<button type="button" class="tilink" onclick="TIADV_ALL=!TIADV_ALL;tiAdvDraw()">'+(TIADV_ALL?'Show the top 8':'Show all '+gs.length+' groups')+'</button>';
+  h+='</div><div id="tiGrpBox"></div></div>';
+  box.innerHTML=h; tiGroupDraw();
+}
+function tiGroupPick(v){ var m=String(v||'').match(/·\s*(\S+)\s*$/); var id=m?m[1]:''; if(!id){ var g=((TIADV||{}).group_index||[]).filter(function(x){return x.name.toLowerCase()===String(v).toLowerCase();})[0]; id=g?g.id:''; } if(id) tiGroupOpen(id); }
+function tiGroupOpen(id){
+  TIGRP_ID=id; document.querySelectorAll('#tiAdvMain .tigrp').forEach(function(b){ b.classList.toggle('on', b.getAttribute('onclick').indexOf(JSON.stringify(id))>=0); });
+  fetch('/api/ti-group?id='+encodeURIComponent(id)+'&days='+TIADV_DAYS).then(r=>r.json()).then(function(d){ if(TIGRP_ID!==id) return; TIGRP=d; tiGroupDraw(); }).catch(function(e){ tiErr('tiGrpBox',e); });
+}
+function tiGroupDraw(){
+  var box=document.getElementById('tiGrpBox'); if(!box) return;
+  var r=TIGRP; if(!r||!TIGRP_ID){ box.innerHTML=''; return; }
+  if(r.error){ box.innerHTML='<div class="ticard hint">'+esc(r.error)+'</div>'; return; }
+  var rank=((TIADV||{}).groups||[]).filter(function(g){return g.id===r.id;})[0];
+  var c=r.counts||{}, n=r.applicable||0, pct=function(k){ return n?(100*(c[k]||0)/n):0; };
+  var h='<div class="ticard">';
+  h+='<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><h2 style="font-size:16px;margin:0">'+esc(r.name)+'</h2><span class="hint" style="margin:0">'+esc(r.id)+(r.aliases&&r.aliases.length?' · '+esc(r.aliases.slice(0,5).join(', ')):'')+'</span>'+
+     '<span style="flex:1"></span>'+(r.source==='mitre'?'<button class="btn" style="font-size:11px;padding:2px 9px" onclick="tiOverlay('+jsq(r.id)+')">Overlay on ATT&amp;CK matrix</button>':'')+
+     '<button class="btn" style="font-size:11px;padding:2px 9px" onclick="tiShowInGraph('+jsq(r.id)+')">Show in group graph</button></div>';
+  var desc=tiPlain(r.desc);
+  if(desc) h+='<div class="tinote" style="margin-top:6px" title="'+esc(desc)+'">'+esc(desc.length>340?desc.slice(0,339)+'…':desc)+'</div>';
+  h+='<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:8px"><div><b style="font-size:26px;font-variant-numeric:tabular-nums">'+(r.readiness==null?'–':r.readiness+'%')+'</b>'+
+     '<div class="hint" style="margin:0">ready: seen here or detected</div></div><div style="flex:1;min-width:220px">'+
+     '<div class="tibar" style="height:10px" role="img" aria-label="'+esc(['seen','detected','telemetry','blind'].map(function(k){return (c[k]||0)+' '+TI_BUCKET[k][0];}).join(', '))+'">'+
+     ['seen','detected','telemetry','blind'].map(function(k){ return '<i style="width:'+pct(k)+'%;background:'+TI_BUCKET[k][1]+'"></i>'; }).join('')+'</div>'+
+     '<div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px">'+['seen','detected','telemetry','blind'].map(function(k){ return '<span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:'+TI_BUCKET[k][1]+';margin-right:4px"></span>'+TI_BUCKET[k][0]+' <b>'+(c[k]||0)+'</b></span>'; }).join('')+'</div></div></div>';
+  h+='<div class="hint" style="margin:4px 0 0">'+n+' of its techniques apply to this platform'+(r.not_applicable?(' ('+r.not_applicable+' don’t)'):'')+'. Readiness counts what would surface here, not how hard it is to evade: see ATT&amp;CK Coverage for depth.</div>';
+  if(rank){
+    h+='<div class="tisec">Why it matched <span class="hint">· '+rank.matched_count+' techniques, '+Math.round(rank.score)+'% of what this host showed, weighted by rarity</span></div>';
+    h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Technique</th><th>Name</th><th>Match</th><th>Alerts</th></tr></thead><tbody>'+
+      rank.matched.map(function(m){ return '<tr><td>'+tiTechLink(m.id)+'</td><td>'+esc(m.name)+'</td><td>'+(m.exact?aiChip('exact','var(--accent)'):aiChip('related','var(--muted)'))+'</td><td>'+
+        (m.ids||[]).slice(0,3).map(function(id,i){ return tiAlertLink(id, i===0?(m.alerts+' alert'+(m.alerts===1?'':'s')):'#'+(i+1)); }).join(' ')+'</td></tr>'; }).join('')+'</tbody></table></div>';
+    if(rank.leads&&rank.leads.length){
+      h+='<div class="tisec">Hunt leads <span class="hint">· its techniques not seen here, the ones this agent can’t detect first ('+rank.leads_total+' in all)</span></div><div>'+
+        rank.leads.map(function(x){ return '<div style="display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px solid var(--line)">'+tiTechLink(x.id)+'<span style="flex:1">'+esc(x.name)+'</span>'+tiDepthChip(x.depth)+'</div>'; }).join('')+'</div>';
+    }
+  }
+  var rows=(r.techniques||[]).slice().sort(function(a,b){ var o={seen:0,blind:1,telemetry:2,detected:3}; return (o[a.bucket]-o[b.bucket])||a.id.localeCompare(b.id); });
+  h+='<div class="tisec">All techniques <span class="hint">· '+rows.length+'</span></div><div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Technique</th><th>Name</th><th>Tactic</th><th>Here</th><th>Detected by</th></tr></thead><tbody>'+
+    rows.map(function(t){ var tn=(r.tactic_names||{}); return '<tr><td>'+tiTechLink(t.id)+'</td><td>'+esc(t.name)+'</td><td class="hint">'+esc((t.tactics||[]).map(function(x){return tn[x]||x;}).join(', '))+'</td><td>'+
+      aiChip(TI_BUCKET[t.bucket][0],TI_BUCKET[t.bucket][1])+(t.alerts?(' '+tiAlertLink(t.ids[0],t.alerts+'×')):'')+'</td><td class="hint">'+esc((t.sources||[]).join(' · '))+'</td></tr>'; }).join('')+'</tbody></table></div>';
+  box.innerHTML=h+'</div>';
+}
+function tiOverlay(id){ atkGroup=id; showTab('attack'); }
+function tiShowInGraph(id){ showTab('groups'); var tries=0; (function go(){ if(typeof groupsData!=='undefined'&&groupsData&&typeof grpSelect==='function'){ if(grpSelA!==id) grpSelect(id); } else if(++tries<40) setTimeout(go,150); })(); }
+
+// -- Indicators: lookup, retro-hunt, sightings, feeds --
+function renderTiInd(){
+  var box=document.getElementById('tiIndMain'); if(!box) return;
+  if(!TIIND) box.innerHTML='<div class="hint">Loading indicators…</div>';
+  Promise.all([fetch('/api/ti-sightings').then(r=>r.json()), fetch('/api/ti-retrohunt').then(r=>r.json()).catch(function(){ return {enabled:false}; })])
+    .then(function(x){ TIIND=x[0]; TIRETRO=x[1]; tiIndDraw(); if(TIRETRO&&TIRETRO.running) tiRetroPoll(); }).catch(function(e){ tiErr('tiIndMain',e); });
+}
+function tiIndDraw(){
+  var box=document.getElementById('tiIndMain'); if(!box) return;
+  var s=TIIND||{}, rt=TIRETRO||{}, rows=s.rows||[];
+  var h='<div class="tihead"><h2>Indicators</h2></div><div class="tinote">Threat-intel matches on this host, from the feeds the agent keeps locally. A lookup checks the cached feeds and this host’s own history; nothing is sent anywhere.</div>';
+  h+='<form class="tilook" onsubmit="tiLookup();return false"><label for="tiLookQ" class="hint" style="position:absolute;left:-9999px">Indicator to look up</label>'+
+     '<input id="tiLookQ" autocomplete="off" spellcheck="false" placeholder="IP address, domain, URL or file hash" value="'+esc((TILOOK&&TILOOK.query)||'')+'"><button class="btn" type="submit">Look up</button></form><div id="tiLookRes" style="margin-top:8px"></div>';
+  h+='<div class="titiles">'+aiTile(s.total||0,'sightings','tisec-sight')+aiTile(s.open||0,'still open','tisec-sight')+aiTile(rt.total||0,'retro-hunt matches','tisec-retro')+aiTile((s.total_indicators||0).toLocaleString(),'indicators loaded','tisec-feeds')+'</div>';
+  // retro-hunt
+  h+='<div id="tisec-retro" class="ticard" style="margin-top:10px;scroll-margin-top:8px"><div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><b>Retro-hunt</b>'+
+     '<span class="hint" style="margin:0">'+(rt.enabled===false?'Off: it needs the IOC feeds (and no --no-retro-hunt).':
+       ('Re-checks the last '+(rt.days||30)+' days of DNS, connections, downloads and file hashes whenever a feed updates. Last run '+(rt.running?'running now':tiAgo(rt.last_run))+
+        (rt.stats&&rt.stats.values!=null?(' · '+(rt.stats.values||0).toLocaleString()+' values checked'):'')))+'</span><span style="flex:1"></span>'+
+     (rt.enabled===false?'':'<button class="btn" style="font-size:11px;padding:2px 9px" '+(rt.running?'disabled':'')+' onclick="tiRetroRun()">'+(rt.running?'Running…':'Run now')+'</button>')+'</div>';
+  if(rt.error) h+='<div class="hint" style="color:var(--sev-high)">'+esc(rt.error)+'</div>';
+  var fs=rt.findings||[];
+  if(rt.enabled!==false){
+    if(!fs.length) h+='<div class="hint" style="margin-top:6px">Nothing in the stored history is on a feed.</div>';
+    else h+='<div style="overflow-x:auto;margin-top:6px"><table class="aisurf-tbl"><thead><tr><th>Indicator</th><th>Feeds</th><th>Seen in</th><th>By</th><th>Last seen</th><th>Outcome</th></tr></thead><tbody>'+
+      fs.map(function(f){ var out=f.alert?tiAlertLink(f.node_id,'Alert raised'):f.live_matched?'<span class="hint">Caught live</span>':'<span class="hint">Low-severity feed: recorded only</span>';
+        return '<tr><td><button type="button" class="tilink tival" style="text-align:left" onclick="tiLookupValue('+jsq(f.value)+')" title="Look it up">'+esc(f.value)+'</button><span class="hint">'+esc(f.kind)+'</span></td><td>'+esc((f.feeds||[]).map(function(x){return x.name||x.feed;}).join(', '))+'</td><td class="hint">'+esc((f.seen_in||[]).join(', '))+'</td><td class="hint">'+esc((f.processes||[]).join(', '))+'</td><td class="hint">'+tiDate(f.last_seen)+'</td><td>'+out+'</td></tr>'; }).join('')+'</tbody></table></div>';
+  }
+  h+='</div>';
+  // sightings
+  h+='<div id="tisec-sight" class="tisec" style="scroll-margin-top:8px">Sightings <span class="hint">· every alert that carried a threat-intel match'+(Object.keys(s.by_feed||{}).length?(': '+esc(Object.keys(s.by_feed).map(function(k){return k+' '+s.by_feed[k];}).join(' · '))):'')+'</span></div>';
+  if(!rows.length) h+='<div class="hint">No alert has matched a threat-intel feed.</div>';
+  else h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Last seen</th><th>Indicator</th><th>Feeds</th><th>Process / app</th><th>Alert</th><th>Status</th></tr></thead><tbody>'+
+    rows.slice(0,300).map(function(r){ return '<tr><td class="hint" style="white-space:nowrap">'+tiDate(r.last_seen)+'</td><td style="max-width:360px"><button type="button" class="tilink tival" style="text-align:left" title="'+esc(r.value)+'" onclick="tiLookupValue('+jsq(r.value)+')">'+esc(r.value)+'</button><span class="hint">'+esc(r.kind||'')+'</span></td><td>'+esc((r.feeds||[]).join(', '))+'</td><td class="hint">'+esc(r.process||'')+'</td><td>'+
+      tiAlertLink(r.node_id, r.headline||r.label||'Open')+(r.retro?' '+aiChip('retro','var(--purple)'):'')+'</td><td class="hint">'+esc(r.status)+'</td></tr>'; }).join('')+'</tbody></table></div>';
+  // feeds
+  var fd=(s.feeds||[]).filter(function(f){return f.on;});
+  h+='<div id="tisec-feeds" class="tisec" style="scroll-margin-top:8px">Feeds <span class="hint">· '+(s.ioc_enabled?(fd.length+' on, '+(s.total_indicators||0).toLocaleString()+' indicators'):'IOC feeds are off (--no-ioc)')+
+     ' · <button type="button" class="tilink" onclick="tiOpenFeeds()">Manage feeds</button></span></div>';
+  if(fd.length) h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Feed</th><th>Indicators</th><th>Severity</th><th>Updated</th><th>Problem</th></tr></thead><tbody>'+
+    fd.map(function(f){ return '<tr><td>'+esc(f.name)+'</td><td style="font-variant-numeric:tabular-nums">'+(f.count||0).toLocaleString()+'</td><td class="hint">'+esc(f.severity||'')+'</td><td class="hint">'+(f.last_fetched?vAgo(f.last_fetched):'never')+'</td><td style="color:var(--sev-high);font-size:12px">'+esc(f.last_error||'')+'</td></tr>'; }).join('')+'</tbody></table></div>';
+  box.innerHTML=h;
+  if(TILOOK) tiLookDraw();
+  var b=document.getElementById('tiIndBadge'); if(b){ var n=fs.filter(function(f){return f.alert;}).length; b.textContent=n; b.style.display=n?'':'none'; }
+}
+function tiOpenFeeds(){ var b=document.getElementById('iocBody'); if(b&&b.style.display==='none'&&typeof iocToggleSection==='function') iocToggleSection(); var s=document.getElementById('iocBody')||b; if(s&&s.scrollIntoView) s.scrollIntoView({behavior:'smooth',block:'start'}); }
+function tiLookupValue(v){ var i=document.getElementById('tiLookQ'); if(i) i.value=v; tiLookup(); var r=document.getElementById('tiLookQ'); if(r&&r.scrollIntoView) r.scrollIntoView({behavior:'smooth',block:'center'}); }
+function tiLookup(){
+  var q=(document.getElementById('tiLookQ')||{}).value||''; if(!q.trim()) return;
+  var box=document.getElementById('tiLookRes'); if(box) box.innerHTML='<div class="hint">Looking up…</div>';
+  fetch('/api/ti-lookup?q='+encodeURIComponent(q.trim())).then(function(r){ if(!r.ok) throw new Error(r.status===403?'Lookups run on the host’s own console':'HTTP '+r.status); return r.json(); })
+    .then(function(d){ TILOOK=d; tiLookDraw(); }).catch(function(e){ tiErr('tiLookRes',e.message||e); });
+}
+function tiVtUrl(kind,v){ return kind==='ip'?'https://www.virustotal.com/gui/ip-address/'+encodeURIComponent(v):kind==='domain'?'https://www.virustotal.com/gui/domain/'+encodeURIComponent(v):kind==='hash'?'https://www.virustotal.com/gui/file/'+encodeURIComponent(v):''; }
+function tiLookDraw(){
+  var box=document.getElementById('tiLookRes'); if(!box) return;
+  var d=TILOOK||{}; if(d.error){ box.innerHTML='<div class="hint">'+esc(d.error)+'.</div>'; return; }
+  var f=d.feeds||[], seen=d.seen||{}, al=d.alerts||[];
+  var vt=tiVtUrl(d.kind,d.value);
+  var h='<div class="ticard"><div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><span class="tival" style="-webkit-line-clamp:3">'+esc(d.value)+'</span>'+aiChip(d.kind,'var(--muted)')+
+    (f.length?aiChip('Listed on '+f.map(function(x){return x.name;}).join(', '),'var(--sev-critical)'):aiChip('Not on any loaded feed','var(--good)'))+
+    '<span style="flex:1"></span>'+(vt?'<a href="'+esc(vt)+'" target="_blank" rel="noopener" style="color:var(--accent);font-size:12px">VirusTotal ↗</a>':'')+'</div>';
+  h+='<div class="hint" style="margin:6px 0 0">'+(d.history===false?'History is off, so only the feeds were checked.':(d.total_seen?('Seen on this host: '+Object.keys(seen).map(function(k){return seen[k].length+(seen[k].length>=50?'+':'')+' '+k;}).join(' · ')):'Never seen on this host (in the stored history).'))+'</div>';
+  Object.keys(seen).forEach(function(k){ var rs=seen[k]; var cols=Object.keys(rs[0]||{});
+    h+='<div class="tisec" style="font-size:12.5px">'+esc(k.charAt(0).toUpperCase()+k.slice(1))+'</div><div style="overflow-x:auto"><table class="aisurf-tbl nocard"><thead><tr>'+cols.map(function(c){return '<th>'+esc(c.replace(/_/g,' '))+'</th>';}).join('')+'</tr></thead><tbody>'+
+      rs.slice(0,20).map(function(r){ return '<tr>'+cols.map(function(c){ var v=r[c]; if(/^(ts|first_seen|last_seen)$/.test(c)&&typeof v==='number') v=new Date(v*1000).toLocaleString(); return '<td class="hint" style="max-width:340px;word-break:break-all">'+esc(v==null?'':''+v)+'</td>'; }).join('')+'</tr>'; }).join('')+'</tbody></table></div>'; });
+  if(al.length) h+='<div class="tisec" style="font-size:12.5px">Alerts that mention it</div>'+al.map(function(a){ return '<div style="padding:2px 0">'+tiAlertLink(a.node_id,a.label||a.node_id)+' <span class="hint">'+esc(a.type||'')+' · '+esc(a.severity||'')+' · '+tiDate(a.last_seen)+'</span></div>'; }).join('');
+  box.innerHTML=h+'</div>';
+}
+var TIRETRO_POLL=null;
+function tiRetroRun(){ fetch('/api/ti-retrohunt',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(r=>r.json()).then(function(d){
+    if(d&&d.ok===false){ alert(d.error||'Could not start the retro-hunt'); return; } TIRETRO=d; tiIndDraw(); tiRetroPoll(); }).catch(function(){}); }
+function tiRetroPoll(){ if(TIRETRO_POLL) return; TIRETRO_POLL=setInterval(function(){
+    if(currentTab!=='tiind'){ clearInterval(TIRETRO_POLL); TIRETRO_POLL=null; return; }
+    fetch('/api/ti-retrohunt').then(r=>r.json()).then(function(d){ TIRETRO=d; if(!d.running){ clearInterval(TIRETRO_POLL); TIRETRO_POLL=null; renderTiInd(); } else tiIndDraw(); }).catch(function(){}); }, 1500); }
+
+// -- Exploited Now --
+function renderTiExp(){
+  var box=document.getElementById('tiExpMain'); if(!box) return;
+  if(!TIEXP) box.innerHTML='<div class="hint">Checking recently exploited CVEs against this host…</div>';
+  fetch('/api/ti-exploited?days='+TIEXP_DAYS).then(r=>r.json()).then(function(d){ TIEXP=d; tiExpDraw(); }).catch(function(e){ tiErr('tiExpMain',e); });
+}
+function tiExpDays(d){ TIEXP_DAYS=+d; renderTiExp(); }
+function tiExpAll(v){ TIEXP_ALL=(v==='all'); tiExpDraw(); }
+var TI_REL={affected:['Affected','var(--sev-critical)','The vulnerability scan found it on this host and it’s still open'],
+  installed:['Installed','var(--sev-high)','Software by this name is on this host; its version isn’t checked'],
+  handled:['Handled','var(--good)','Found here and marked patched, mitigated, accepted or a false positive'],
+  not_seen:['Not seen','var(--muted)','Nothing by this name on this host']};
+function tiExpDraw(){
+  var box=document.getElementById('tiExpMain'); if(!box) return;
+  var d=TIEXP||{}, items=d.items||[], c=d.counts||{};
+  var h='<div class="tihead"><h2>Exploited now</h2>'+tiSeg(TIEXP_DAYS,'tiExpDays',[7,14,30,90],function(x){return x+' days';})+tiSeg(TIEXP_ALL?'all':'rel','tiExpAll',[['rel','Relevant to this host'],['all','All']])+'</div>';
+  h+='<div class="tinote">CVEs added in the last '+TIEXP_DAYS+' days to KEV (exploited in the wild'+((d.kev||{}).source?', from '+esc(d.kev.source==='vulncheck'?'VulnCheck KEV':'CISA KEV'):'')+') or to VulnCheck’s initial-access list (a working public exploit), checked against this host. “Installed” matches software by name; the version isn’t checked, so confirm before acting.</div>';
+  if(!(d.kev||{}).enabled&&!(d.ia||{}).enabled){ box.innerHTML=h+'<div class="ticard hint">The KEV and initial-access feeds are off (started with --no-vuln).</div>'; return; }
+  h+='<div class="titiles">'+aiTile(c.affected||0,'affected')+aiTile(c.installed||0,'installed')+aiTile(c.handled||0,'handled')+aiTile(c.ransomware||0,'ransomware-linked')+aiTile(d.total||0,'in '+TIEXP_DAYS+' days')+'</div>';
+  var shown=TIEXP_ALL?items:items.filter(function(x){return x.relevance!=='not_seen';});
+  if(!shown.length){ box.innerHTML=h+'<div class="ticard"><b>Nothing exploited in the last '+TIEXP_DAYS+' days matches software on this host.</b><div class="hint" style="margin-top:4px">'+(items.length?(items.length+' CVEs were added in that time. <button type="button" class="tilink" onclick="tiExpAll(\'all\')">Show all</button>'):'No CVEs were added in that time.')+(d.vuln_scanned?'':' The vulnerability scan hasn’t finished yet, so only running software was checked.')+'</div></div>'; return; }
+  h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Here</th><th>CVE</th><th>Product</th><th>Vulnerability</th><th>Evidence</th><th>Added</th><th></th></tr></thead><tbody>';
+  shown.forEach(function(x){ var rel=TI_REL[x.relevance]||TI_REL.not_seen, i=items.indexOf(x);
+    h+='<tr><td><span title="'+esc(rel[2])+'">'+aiChip(rel[0],rel[1])+'</span>'+(x.running?' <span class="hint" title="A process by this name is running">running</span>':'')+'</td>'+
+      '<td><a href="https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(x.cve)+'" target="_blank" rel="noopener" style="color:var(--accent);font-variant-numeric:tabular-nums;white-space:nowrap">'+esc(x.cve)+'</a></td>'+
+      '<td><b>'+esc(x.product||x.keyword||'')+'</b><div class="hint" style="margin:0">'+esc(x.vendor||'')+'</div></td><td class="hint" style="max-width:380px">'+esc(x.name||'')+'</td>'+
+      '<td>'+((x.sources||[]).indexOf('kev')>=0?aiChip('Exploited in the wild','var(--sev-high)')+' ':'')+(x.exploit_available?aiChip('Public exploit','var(--sev-medium)')+' ':'')+(x.ransomware?aiChip('Ransomware','var(--sev-critical)'):'')+
+      (x.port?'<div class="hint" style="margin:2px 0 0">'+esc((x.service||'')+' :'+x.port)+'</div>':'')+'</td><td class="hint" style="white-space:nowrap">'+esc(x.added||'')+(x.due?'<div style="margin:0">due '+esc(x.due)+'</div>':'')+'</td>'+
+      '<td>'+(x.sql?'<button class="btn" style="font-size:11px;padding:2px 9px" title="Look for '+esc(x.keyword)+' in running processes and recent executions" onclick="tiExpHunt('+i+')">▶ Hunt</button>':'')+'</td></tr>';
+  });
+  box.innerHTML=h+'</tbody></table></div>';
+}
+function tiHuntSql(sql,label){ showTab('hunt'); setTimeout(function(){ if(typeof huntMode==='function') huntMode('sql'); var ta=document.getElementById('huntSql'); if(ta) ta.value=sql; runHunt();
+  var m=document.getElementById('huntMeta'); if(m) m.textContent='history DB · '+label; }, 70); }
+function tiExpHunt(i){ var x=((TIEXP||{}).items||[])[i]; if(x&&x.sql) tiHuntSql(x.sql,'hunting '+(x.product||x.keyword)+' ('+x.cve+')'); }
+
+// -- Briefings --
+function renderTiBrief(){
+  var box=document.getElementById('tiBriefMain'); if(!box) return;
+  fetch('/api/advisory-hunts').then(r=>r.json()).then(function(d){ if(d&&d.available!==false) ADVHUNTS=d; tiBriefDraw(); }).catch(function(e){ tiErr('tiBriefMain',e); });
+}
+function tiSentences(t,n){ t=String(t||''); var c=0;   // a sentence ends at . ! ? followed by a space and a capital (not 9.1 or e.g.)
+  for(var i=0;i<t.length-2;i++){ if('.!?'.indexOf(t[i])>=0&&t[i+1]===' '&&/[A-Z]/.test(t[i+2])&&++c>=n) return t.slice(0,i+1); } return t; }
+function tiBriefDraw(){
+  var box=document.getElementById('tiBriefMain'); if(!box) return;
+  var advs=(ADVHUNTS||{}).advisories||[];
+  var h='<div class="tihead"><h2>Briefings</h2></div><div class="tinote">Curated advisories for threats in the news, each with ready-made hunts. “Check this host” runs every hunt against the stored history and shows what it finds. The same hunts are pinned in the Hunt tab, with Velociraptor versions where there are any.</div>';
+  if(!advs.length) h+='<div class="ticard hint">No active advisories.</div>';
+  advs.forEach(function(a){
+    var res=TIBRIEF_RES[a.id], more=!!TIBRIEF_MORE[a.id];
+    var verdict=!res?aiChip('Not checked','var(--muted)'):res.running?aiChip('Checking…','var(--muted)'):res.hits>0?aiChip('Found on this host','var(--sev-critical)'):res.errors?aiChip('Check incomplete','var(--sev-medium)'):aiChip('Nothing found','var(--good)');
+    h+='<div class="ticard" style="margin-bottom:10px;border-left:4px solid '+advSev(a.severity)+'">';
+    h+='<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span class="sevtag" style="background:'+advSev(a.severity)+'">'+esc(a.severity)+'</span><b style="font-size:14px">'+esc(a.title)+'</b>'+
+       '<span class="hint" style="margin:0">published '+esc(a.published||'')+'</span><span style="flex:1"></span>'+verdict+
+       '<button class="btn" style="font-size:11px;padding:2px 9px" onclick="tiBriefCheck('+jsq(a.id)+')"'+(res&&res.running?' disabled':'')+'>Check this host</button>'+
+       '<button type="button" class="tilink" style="color:var(--muted);font-size:12px" title="Clear this advisory; it won’t show again until restored" onclick="advHuntPost(\'dismiss\','+jsq(a.id)+').then(tiBriefDraw)">Clear</button></div>';
+    var sum=a.summary||'', short=tiSentences(sum,2);
+    h+='<div style="font-size:13px;line-height:1.5;margin:6px 0;max-width:820px">'+esc(more?sum:short)+(short.length<sum.length?' <button type="button" class="tilink" onclick="TIBRIEF_MORE['+jsq(a.id)+']='+(!more)+';tiBriefDraw()">'+(more?'Show less':'Read more')+'</button>':'')+'</div>';
+    if(a.references&&a.references.length) h+='<div class="hint" style="margin:0 0 6px">Sources: '+a.references.map(function(u){ var host=''; try{ host=new URL(u).hostname.replace(/^www\./,''); }catch(e){ host=u; } return '<a href="'+esc(u)+'" target="_blank" rel="noopener" style="color:var(--accent)">'+esc(host)+'</a>'; }).join(' · ')+'</div>';
+    (a.hunts||[]).forEach(function(hn,i){ var r=res&&res.hunts&&res.hunts[i];
+      var st=!r?'':r.error?'<span style="color:var(--sev-medium);font-size:12px" title="'+esc(r.error)+'">couldn’t run</span>':r.rows?'<b style="color:var(--sev-critical);font-size:12px">'+r.rows+(r.rows>=500?'+':'')+' row'+(r.rows===1?'':'s')+'</b>':'<span class="hint" style="margin:0">nothing</span>';
+      h+='<div style="display:flex;gap:8px;align-items:baseline;padding:4px 0;border-top:1px solid var(--line)"><div style="flex:1"><div style="font-size:12.5px;font-weight:600">'+esc(hn.name)+'</div><div class="hint" style="margin:0">'+esc(hn.why||'')+'</div></div>'+
+        '<span style="min-width:70px;text-align:right">'+st+'</span>'+(hn.sql?'<button class="btn" style="font-size:11px;padding:2px 9px" onclick="tiBriefHunt('+jsq(a.id)+','+i+')">Open in Hunt</button>':'')+'</div>'; });
+    h+='</div>';
+  });
+  if((ADVHUNTS||{}).dismissed_count) h+='<div class="hint">'+ADVHUNTS.dismissed_count+' cleared · <button type="button" class="tilink" onclick="advHuntPost(\'restore-all\').then(tiBriefDraw)">restore</button></div>';
+  box.innerHTML=h;
+}
+function tiBriefCheck(aid){
+  var a=((ADVHUNTS||{}).advisories||[]).filter(function(x){return x.id===aid;})[0]; if(!a) return;
+  var res={running:true,hits:0,errors:0,hunts:[]}; TIBRIEF_RES[aid]=res; tiBriefDraw();
+  Promise.all((a.hunts||[]).map(function(hn,i){ if(!hn.sql){ res.hunts[i]=null; return null; }
+    return fetch('/api/hunt-sql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql:hn.sql})}).then(r=>r.json())
+      .then(function(d){ if(!d||!d.ok){ res.errors++; res.hunts[i]={error:(d&&d.error)||'failed'}; } else { var n=(d.rows||[]).length; res.hits+=n; res.hunts[i]={rows:n}; } })
+      .catch(function(e){ res.errors++; res.hunts[i]={error:''+e}; }); }))
+    .then(function(){ res.running=false; if(currentTab==='tibrief') tiBriefDraw(); });
+}
+function tiBriefHunt(aid,i){ var a=((ADVHUNTS||{}).advisories||[]).filter(function(x){return x.id===aid;})[0]; var hn=a&&(a.hunts||[])[i]; if(hn&&hn.sql) tiHuntSql(hn.sql,a.title.split(':')[0]+': '+hn.name); }
 function grpSelect(id){
   if(id===grpSelA){ grpSelA=null; grpSelB=null; }
   else if(grpSelA && !grpSelB && id!==grpSelA){ grpSelB=id; }

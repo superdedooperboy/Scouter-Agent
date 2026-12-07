@@ -1419,6 +1419,9 @@ technique or group, or running a scoped Hunt query for a history hit.
 - Metrics tab — response-performance metrics in aggregate (see below).
 - ATT&CK tab — a coverage matrix of what Scouter detects vs. what's actually fired, with a
   threat-group overlay (see [ATT&CK coverage matrix](#attck-coverage-matrix)).
+- Threat Intelligence tabs — Adversary Overlap, Indicators (lookup, retro-hunt, sightings), Exploited
+  Now and Briefings, all built from data the agent already holds (see
+  [Threat Intelligence](#threat-intelligence)).
 - Threat Groups tab — a group-overlap graph of threat actors by shared TTPs (see
   [Threat Groups explorer](#threat-groups-explorer)).
 - Details panel — click any node for its full command line, arguments, signature
@@ -1645,6 +1648,36 @@ Navigator export. The ⤓ Navigator layer button downloads your coverage as a st
 ATT&CK Navigator layer (`mac-scouter-attack-coverage.json`) — load it into
 [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) to share or overlay against other
 layers. Observed techniques score highest; covered-but-not-fired are shaded below them.
+
+## Threat Intelligence
+
+The Threat Intelligence group puts the intel Scouter already holds next to what this host has
+actually done: the bundled ATT&CK groups, the cached IOC feeds, the KEV and initial-access catalogs,
+the curated advisories and the host's own history. None of these views fetches anything, and nothing
+about the host leaves it.
+
+- Adversary Overlap — ranks known groups by how much of this host's recent alerts (7, 30 or 90 days)
+  their ATT&CK techniques explain. Rare techniques count for more than common ones (T1059 is used by
+  most groups, so it says little), a parent-only match counts half, and a group needs two matching
+  techniques. Alerts closed as benign, a false positive or security testing are left out. This is a
+  lead for hunting, not attribution: a benign host still overlaps someone. Each group shows why it
+  matched, with links to the alerts, and hunt leads (its other techniques, the blind ones first).
+- Group readiness — for any group, its techniques that apply to this platform split into seen here,
+  detected, telemetry only and blind, with a readiness score and buttons to overlay it on the ATT&CK
+  matrix or select it in the group graph.
+- Indicators — look up an IP, domain, URL or file hash (defanged forms like `evil[.]com` work)
+  against the cached feeds and this host's stored connections, DNS, downloads, hashes and alerts.
+  Below it: every alert that carried a threat-intel match, and each feed's size and freshness.
+- Retro-hunt — when a feed updates (and at least daily), the stored DNS lookups and answers,
+  connections, downloads and executable hashes from the last 30 days are re-checked against it. An
+  indicator listed after the host saw it raises "Past contact with a threat-intel indicator" for a
+  medium- or high-severity feed, unless the live path already alerted on it; low-severity matches are
+  recorded only. Findings persist across restarts and are raised once. `--no-retro-hunt` turns it off.
+- Exploited Now — CVEs added in the last 7–90 days to KEV or the initial-access catalog, tagged
+  affected / installed (by name; version not checked) / handled / not seen, with ransomware use,
+  public-exploit and due-date markers and a one-click hunt for each.
+- Briefings — the curated advisories as short briefings; "Check this host" runs every hunt against the
+  stored history and says whether anything turned up.
 
 ## Threat Groups explorer
 

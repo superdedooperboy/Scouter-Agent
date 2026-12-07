@@ -15,7 +15,10 @@ Round 4: every Host / Match policy that could apply is judged against the server
 never borrows 'verified' from part of its traffic (connections with no pid, sessions past the cap).
 Round 5: command lines are parsed the way OpenSSH's getopt does (the remote command's words are never
 ssh options, and what lost word boundaries could change is a doubt); a policy read only in part says so;
-a config changed after the connection started never yields 'verified'.
+a config changed after the connection started never yields 'verified'. Round 6: the policy is read fresh
+for every exposure pass; Include / KexAlgorithms follow ssh's quoting and an Include restores the Host /
+Match scope; each connection is judged by its own ssh binary's version; scp / sftp's ssh children aren't
+doubted for their fixed single-keyword options.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -239,6 +242,8 @@ class SshJudgesTheRecordedSession(unittest.TestCase):
         h = agent.HistoryDB(path=os.path.join(d, "h.db"))
         c = agent.PQCCollector(h, enabled=True)
         c.inventory = {"ssh": SSH_INV}
+        c._ssh_fn = lambda col: None                 # keep SSH_INV (never this host's real config)
+        c._ssh_version_fn = lambda exe: "10.0"       # the fixture's ssh, whatever /usr/bin/ssh is here
         c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
         h.pqc_outbound = lambda days: rows
         h.recent_dns = lambda days, limit: []
@@ -770,6 +775,166 @@ class AConfigChangedAfterTheConnection(unittest.TestCase):
                                         cmdline="ssh -oKexAlgorithms=curve25519-sha256 h",
                                         home_of=lambda u: "/Users/" + u)
         self.assertEqual(r["confidence"], "high")
+
+
+# ---------------------------------------------------------------------------- round 6
+from unittest import mock  # noqa: E402
+
+
+def _exposure_with(inv_cached, inv_now=None, version="10.0", procs=None, rows=None):
+    """The exposure step with a cached inventory and (optionally) what a fresh read finds now."""
+    d = tempfile.mkdtemp()
+    h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+    c = agent.PQCCollector(h, enabled=True)
+    c.inventory = {"ssh": inv_cached}
+    c._ssh_fn = lambda col: inv_now
+    c._ssh_version_fn = lambda exe: version
+    c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
+    now = int(time.time())
+    h.pqc_outbound = lambda days: rows or [{"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "exe": "/usr/bin/ssh",
+                                           "proc_name": "ssh", "public": 1, "times_seen": 1, "first_seen": now - 600,
+                                           "last_seen": now - 60, "pid": 200}]
+    h.recent_dns = lambda days, limit: []
+    h.pqc_process_records = lambda pid, exe, start, end: []
+    procs = procs or {200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": "ssh target.example",
+                            "elapsed": "20:00"}}
+    orig = agent.collect_processes
+    agent.collect_processes = lambda: {k: dict(v) for k, v in procs.items()}
+    try:
+        exp = c._default_exposure(c)
+    finally:
+        agent.collect_processes = orig
+    (r,) = [r for r in exp["rows"] if r["kind"] == "ssh"]
+    return c, r
+
+
+class ThePolicyIsReadFreshEachPass(unittest.TestCase):
+    """Round 6, P1: exposure passes reused the SSH inventory (rebuilt every 6 hours, restored after a
+    restart). A policy changed in between was judged by the old one, with the old timestamps: ssh -G
+    showed the new classical policy while both agents said protected / verified."""
+
+    def test_a_policy_changed_since_the_inventory_is_judged_by_the_new_one(self):
+        """The auditor's fixture."""
+        now = int(time.time())
+        old = dict(SSH_INV, client=dict(SYSTEM, changed_at=now - 86400))
+        new = dict(CLASSICAL_INV, client=dict(CLASSICAL_SYS, changed_at=now - 120))
+        c, r = _exposure_with(old, new)
+        self.assertEqual(r["outcome"], "harvestable")                       # the policy in force now…
+        self.assertEqual(r["confidence"], "expected")                       # …edited after the connection began
+        self.assertIn("changed after this connection started", r["note"])
+        self.assertIs(c.inventory["ssh"], new)                              # the inventory view is refreshed
+        self.assertIs(c._cycle_ssh, new)
+
+    def test_the_downgrade_watch_reuses_this_passs_read(self):
+        c, _ = _exposure_with(SSH_INV, CLASSICAL_INV)
+        with mock.patch.object(agent, "pqc_platform_watch", return_value={"ssh_homes": [], "openssl": {}}), \
+                mock.patch.object(agent, "pqc_ssh_inventory", side_effect=AssertionError("read twice")):
+            st = c._default_watch(c)
+        self.assertEqual(st["ssh_client"]["verdict"], "classical")
+
+    def test_an_unchanged_policy_still_verifies(self):
+        now = int(time.time())
+        inv = dict(SSH_INV, client=dict(SYSTEM, changed_at=now - 86400))
+        _, r = _exposure_with(inv, inv)
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "verified"))
+
+
+class IncludeFollowsSsh(unittest.TestCase):
+    """Round 6, P2: Include was split on spaces, so a quoted path with a space never reached the reader
+    and nothing was flagged (ssh -G loaded the included classical policy; the agents said protected /
+    verified). Found while checking: ssh restores the including file's Host / Match scope after an
+    Include; the agent didn't, so later lines could change scope."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def _effective(self, main, files):
+        d = tempfile.mkdtemp()
+        for name, text in files.items():
+            p = os.path.join(d, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        with open(os.path.join(d, "config"), "w") as f:
+            f.write(main)
+        meta = {}
+        lines = agent.pqc_ssh_config_lines(os.path.join(d, "config"), d, meta=meta)
+        return agent.pqc_ssh_effective(lines, self.DEFAULT, meta=meta)
+
+    def test_a_quoted_include_path_with_a_space_is_read(self):
+        """The auditor's fixture."""
+        files = {"conf dir/legacy.conf": "KexAlgorithms curve25519-sha256\n"}
+        tail = "Host *\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"
+        for inc in ('Include "conf dir/legacy.conf"\n', "Include 'conf dir/legacy.conf'\n",
+                    "Include conf\\ dir/legacy.conf\n"):
+            eff = self._effective(inc + tail, files)
+            self.assertEqual((eff["verdict"], eff["kex"]), ("classical", ["curve25519-sha256"]), inc)
+            self.assertNotIn("incomplete", eff)
+
+    def test_a_line_ssh_would_reject_marks_the_policy_incomplete(self):
+        eff = self._effective('Include "conf dir/legacy.conf\nKexAlgorithms mlkem768x25519-sha256\n', {})
+        self.assertIn("couldn't be read as ssh reads it", eff["incomplete"][0])
+
+    def test_a_quoted_kexalgorithms_value(self):
+        eff = self._effective('KexAlgorithms "curve25519-sha256"\n', {})
+        self.assertEqual(eff["kex"], ["curve25519-sha256"])
+
+    def test_an_include_restores_the_including_files_scope(self):
+        files = {"hosts.conf": "Host legacy\nKexAlgorithms sntrup761x25519-sha512\n"}
+        eff = self._effective("Include hosts.conf\nKexAlgorithms curve25519-sha256\n", files)
+        self.assertEqual(eff["configured"], "curve25519-sha256")          # global again after the Include
+        self.assertEqual([o["scope"] for o in eff["overrides"]], ["Host legacy"])
+
+
+class EachConnectionUsesItsOwnSsh(unittest.TestCase):
+    """Round 6, found while checking: every SSH connection got the defaults of the `ssh` on the agent's
+    PATH, even one made by another ssh binary (Homebrew, a vendored one) with different defaults."""
+
+    def test_the_version_is_read_from_the_binary_without_running_it(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "ssh")
+        with open(p, "wb") as f:                     # own version + an older-peer compatibility table
+            f.write(b"\x7fELF...OpenSSH_6.6.1*\x00OpenSSH_7.4*\x00OpenSSH_8.9p1\x00OpenSSH_8.9\x00rest")
+        os.chmod(p, 0o644)                           # not executable: it is only read
+        self.assertEqual(agent.pqc_ssh_binary_version(p, {}), "8.9p1")
+        self.assertIsNone(agent.pqc_ssh_binary_version(os.path.join(d, "missing"), {}))
+
+    def _policy(self, homes, default, etc="/etc/ssh"):
+        return {"client": dict(agent.pqc_ssh_effective([], default), scope="system"), "client_users": [],
+                "client_config_mtime": {}}
+
+    def test_an_older_ssh_is_judged_by_its_own_defaults(self):
+        with mock.patch.object(agent, "pqc_ssh_client_policy", side_effect=self._policy):
+            _, r = _exposure_with(SSH_INV, version="8.4p1")                  # before PQ defaults (9.0)
+        self.assertEqual((r["outcome"], r["negotiated"]), ("harvestable", "curve25519-sha256"))
+        _, r = _exposure_with(SSH_INV, version="10.0p2")                    # same defaults: no re-read
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "verified"))
+
+    def test_an_unreadable_version_withholds_verified(self):
+        _, r = _exposure_with(SSH_INV, version=None)
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "expected"))
+        self.assertIn("version of the ssh program", r["note"])
+
+
+class ScpAndSftpChildrenAreReadable(unittest.TestCase):
+    """Round 6, a round-5 regression: scp and sftp start an ssh child with fixed options
+    (-oRemoteCommand=none; "-oForwardX11 no" as ONE argument), which round 5 took for lost spaces, so
+    every scp / sftp connection was capped at 'expected'."""
+
+    def test_scps_ssh_child(self):
+        r = refine(user="alice", cmdline="/usr/bin/ssh -x -oPermitLocalCommand=no -oClearAllForwardings=yes "
+                                         "-oRemoteCommand=none -oRequestTTY=no -oForwardAgent=no -l alice -- "
+                                         "target.example scp -t /tmp")
+        self.assertEqual((r["status"], r["confidence"]), ("pq-default", "high"))
+
+    def test_sftps_ssh_child(self):
+        r = refine(user="alice", cmdline="/usr/bin/ssh -oForwardX11 no -oPermitLocalCommand no "
+                                         "-oClearAllForwardings yes -oForwardAgent no -l alice -s -- "
+                                         "target.example sftp")
+        self.assertEqual((r["status"], r["confidence"]), ("pq-default", "high"))
+
+    def test_other_values_are_still_doubted(self):
+        for cmd in ("ssh -oRemoteCommand=uptime host", "ssh -o LocalForward 8080 localhost:80 host"):
+            self.assertEqual(refine(user="alice", cmdline=cmd)["confidence"], "medium", cmd)
 
 
 if __name__ == "__main__":

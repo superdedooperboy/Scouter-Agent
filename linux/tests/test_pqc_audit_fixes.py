@@ -2412,5 +2412,70 @@ def pqc_affected(d, c):
     return agent.pqc_watch_affected(d, c.watch)
 
 
+
+class AnAlertRecoversByWhatItNamed(unittest.TestCase):
+    """Round 18, P3: recovery compared with the whole configuration before the alert, so an alert stayed
+    open after the group it names came back when a different group was lost meanwhile (which raises its
+    own alert). Found while checking: SSH alerts did the same."""
+
+    def run_states(self, states):
+        it = iter(states)
+        c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None, watch_fn=lambda col: next(it))
+        for _ in states:
+            c.check_watch()
+        return {tuple(d["removed"]): d["active"] for d in c.downgrades}
+
+    @staticmethod
+    def openssl(groups):
+        return agent.pqc_watch_state(None, {"/etc/ssl/x.cnf": "Groups = %s\n" % groups})
+
+    @staticmethod
+    def ssh(*kex):
+        return agent.pqc_watch_state({"client": dict(agent.pqc_ssh_client_verdict(list(kex)), kex=list(kex),
+                                                     source="ssh_config:1")})
+
+    def test_an_openssl_alert_resolves_when_its_group_returns(self):
+        """The auditor's fixture."""
+        got = self.run_states([self.openssl("X25519MLKEM768:SecP256r1MLKEM768:X25519"),
+                               self.openssl("X25519MLKEM768:X25519"),                 # SecP256r1MLKEM768 lost
+                               self.openssl("SecP256r1MLKEM768:X25519")])             # back; X25519MLKEM768 lost
+        self.assertEqual(got, {("SecP256r1MLKEM768",): False, ("X25519MLKEM768",): True})
+
+    def test_an_ssh_alert_resolves_when_its_algorithm_returns(self):
+        got = self.run_states([self.ssh("mlkem768x25519-sha256", "sntrup761x25519-sha512", "curve25519-sha256"),
+                               self.ssh("sntrup761x25519-sha512", "curve25519-sha256"),
+                               self.ssh("mlkem768x25519-sha256", "curve25519-sha256")])
+        self.assertEqual(got, {("mlkem768x25519-sha256",): False, ("sntrup761x25519-sha512",): True})
+
+    def test_an_ssh_alert_stays_while_its_worse_verdict_does(self):
+        """ML-KEM back, but listed after a classical algorithm: still classical-preferred, so the
+        downgrade isn't undone."""
+        got = self.run_states([self.ssh("mlkem768x25519-sha256", "curve25519-sha256"),
+                               self.ssh("curve25519-sha256"),
+                               self.ssh("curve25519-sha256", "mlkem768x25519-sha256")])
+        self.assertEqual(got, {("mlkem768x25519-sha256",): True})
+
+    def test_settings_without_named_groups_resolve_as_before(self):
+        got = self.run_states([agent.pqc_watch_state(None, {}), self.openssl("X25519"), self.openssl("X25519MLKEM768")])
+        self.assertEqual(list(got.values()), [False])
+
+
+class AStaleAlertDoesntHoldItsPaths(ASharedAlertRecoversPathByPath):
+    """Round 18: the per-path judgement behind recovery and handover uses the alert's named groups."""
+
+    for _name in [n for n in dir(ASharedAlertRecoversPathByPath) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def test_a_shared_alert_resolves_when_its_group_returns(self):
+        a, b = self.downgrade_with("a-link", "b-link")                      # f loses SecP256r1MLKEM768
+        self.write(self.f, "Groups = SecP256r1MLKEM768:X25519\n")
+        self.c.check_watch()
+        by = {tuple(d["removed"]): d for d in self.c.downgrades}
+        self.assertFalse(by[("SecP256r1MLKEM768",)]["active"])
+        self.assertTrue(by[("X25519MLKEM768",)]["active"])
+        self.assertEqual(sorted(by[("X25519MLKEM768",)]["where"]), sorted([a, b]))
+
+
 if __name__ == "__main__":
     unittest.main()

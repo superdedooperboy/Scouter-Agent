@@ -17486,6 +17486,26 @@ def pqc_watch_settle(base, cur, now=None, active=(), gone=()):
     return out
 
 
+def pqc_watch_still(target, d, now):
+    """What alert `d` reported that is still true at `target` now (a set), or None once it has
+    recovered: the groups / algorithms it named that are still missing and, for SSH, a worse verdict it
+    recorded that is still worse than before. A different loss found since is its own alert, never a
+    reason to keep this one. An alert that names nothing specific (the TLS fallback switch, a
+    classical-only Groups setting added to an OpenSSL config) stays while anything differs, as before."""
+    diff = pqc_watch_diff(target, d.get("before"), now)
+    if diff is None:
+        return None
+    if target == "tls_fallback" or not isinstance(d.get("before"), dict):
+        return set(diff.get("removed") or []) | {"(setting)"}
+    still = set(d.get("removed") or []) & set(diff.get("removed") or [])
+    rank, vb = PQC_SSH_VERDICT_RANK, d.get("verdict_before")
+    if (vb is not None and d.get("verdict_now") is not None
+            and rank.get(d["verdict_now"], 1) < rank.get(vb, 1)
+            and rank.get(diff.get("verdict_now"), 1) < rank.get(vb, 1)):
+        still.add("verdict: %s" % diff.get("verdict_now"))
+    return still or None
+
+
 def _pqc_openssl_twin(target, base, cur, b):
     """For a new OpenSSL path, the baseline target of another path to the same file, or None."""
     if not target.startswith("openssl:"):
@@ -18303,9 +18323,9 @@ class PQCCollector:
                             if t in unchecked or targets.get(t) is None:
                                 unk.append(p)
                                 continue
-                            diff = pqc_watch_diff(t, d.get("before"), targets[t])
-                            if diff is not None:
-                                st_[p] = set(diff.get("removed") or [])
+                            left = pqc_watch_still(t, d, targets[t])     # only what this alert named
+                            if left is not None:
+                                st_[p] = left
                         judged[id(d)] = (d, st_, unk)
                 for d in self.downgrades:
                     if d.get("active") and d["target"].startswith("openssl:"):
@@ -18341,7 +18361,7 @@ class PQCCollector:
                             d["unchecked_at"] = now
                             continue
                         d.pop("unchecked_at", None)
-                        d["active"] = pqc_watch_diff(d["target"], d.get("before"), targets.get(d["target"])) is not None
+                        d["active"] = pqc_watch_still(d["target"], d, targets.get(d["target"])) is not None
                         if not d["active"]:
                             d["resolved_at"] = now
                 live = [d for d in self.downgrades if d.get("active")]

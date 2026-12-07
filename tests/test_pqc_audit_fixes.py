@@ -23,7 +23,9 @@ carries into the included file; the SET of policy files and each ssh binary's id
 when Scouter first saw them in their current form, so a removal, a moved-in file or a replaced binary
 after a session started withholds 'verified'. Round 8: `~` in an Include is the SSH user's home (a
 system-level one makes the policy per-user); caps apply to storage and display only, never to what a
-verdict reads; one file identity for every binary cache and the change tracker.
+verdict reads; one file identity for every binary cache and the change tracker. Round 9: the downgrade
+watch gets the full policy and an alert resolves only when its target is seen undone; a `~` Include
+outside a user's own config is invalid, as in OpenSSH (ssh refuses to run), so the client is unknown.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -1159,22 +1161,14 @@ class TildeIsTheSshUsersHome(unittest.TestCase):
         r = self._refine(policy)
         self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
 
-    def test_a_system_tilde_include_makes_the_policy_per_user(self):
-        self._write(os.path.join(self.etc, "ssh_config"), "Include ~/.ssh/extra.conf\n")
-        self._write(os.path.join(self.home, ".ssh", "extra.conf"), "KexAlgorithms curve25519-sha256\n")
-        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
-        self.assertIn("user it would resolve for isn't known", policy["client"]["incomplete"][0])
-        (u,) = policy["client_users"]                         # no ~/.ssh/config, but its own system reading
-        self.assertEqual(u["configured"], "curve25519-sha256")
-        self.assertEqual(self._refine(policy)["status"], "classical")
-        r = self._refine(policy, user=None)                       # whose ~ ? unknown -> not verified
-        self.assertEqual(r["confidence"], "medium")
-
-    def test_tilde_user_still_uses_the_password_database(self):
+    def test_tilde_user_in_a_users_config_uses_the_password_database(self):
+        self._write(os.path.join(self.home, ".ssh", "config"),
+                    "Include ~%s/.scouter-test-no-such-file\n" % ME.pw_name)
         meta = {}
-        self._write(os.path.join(self.etc, "ssh_config"), "Include ~%s/no-such-file\n" % ME.pw_name)
-        agent.pqc_ssh_config_lines(os.path.join(self.etc, "ssh_config"), self.etc, meta=meta)
-        self.assertNotIn("user_relative", meta)
+        agent.pqc_ssh_config_lines(os.path.join(self.home, ".ssh", "config"), self.home, meta=meta,
+                                   home=self.home, conf="user")
+        self.assertNotIn("invalid", meta)
+        self.assertNotIn("incomplete", meta)
 
 
 class CapsAreForDisplayOnly(unittest.TestCase):
@@ -1262,6 +1256,122 @@ class OneFileIdentity(unittest.TestCase):
         _rewrite_in_place(p, b"\x00else program\x00")
         agent.pqc_client_stack(p, cache=cache)
         self.assertEqual(len(cache), 2)
+
+
+# ---------------------------------------------------------------------------- round 9
+class TildeOnlyInAUsersOwnConfig(unittest.TestCase):
+    """Round 9, P2: round 8 expanded a `~` Include in the SYSTEM ssh_config per user, but OpenSSH
+    (readconf.c) rejects an Include starting with `~` outside a user's own config, and ssh then refuses
+    to run. Both agents inferred a high-confidence PQ policy from a config OpenSSH rejects."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def setUp(self):
+        self.etc, self.home = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.home, ".ssh"))
+
+    def _write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def _verdict(self, policy, user="alice"):
+        r = agent.pqc_ssh_client_refine(dict(BASE), dict(SSH_INV, **policy), user=user, cmdline="ssh t.example",
+                                        home_of=lambda u: self.home)
+        return r, agent.pqc_outcome(ssh_dest(), SSH_SERVER, r)
+
+    def test_a_tilde_include_in_the_system_config_is_invalid(self):
+        """The auditor's fixture."""
+        self._write(os.path.join(self.etc, "ssh_config"),
+                    "Include ~/.ssh/extra.conf\nHost *\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n")
+        self._write(os.path.join(self.home, ".ssh", "extra.conf"), "KexAlgorithms curve25519-sha256\n")
+        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        self.assertIn("refuses to run", policy["client"]["invalid"])
+        r, o = self._verdict(policy)
+        self.assertEqual((r["status"], r["confidence"]), ("unknown", "low"))
+        self.assertEqual((o["outcome"], o["confidence"]), ("unknown", "low"))
+        self.assertIn("refuses to run", o["note"])
+
+    def test_tilde_user_and_nested_includes_are_invalid_too(self):
+        for main, files in (("Include ~root/x.conf\n", {}),
+                            ("Include conf.d/*.conf\n", {"conf.d/a.conf": "Include ~/.ssh/y.conf\n"})):
+            for name, text in files.items():
+                self._write(os.path.join(self.etc, name), text)
+            self._write(os.path.join(self.etc, "ssh_config"), main)
+            policy = agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+            self.assertIn("invalid", policy["client"], main)
+
+    def test_every_users_policy_is_invalid_with_it(self):
+        self._write(os.path.join(self.etc, "ssh_config"), "Include ~/.ssh/extra.conf\n")
+        self._write(os.path.join(self.home, ".ssh", "config"), "KexAlgorithms mlkem768x25519-sha256\n")
+        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        (u,) = policy["client_users"]
+        self.assertIn("invalid", u)
+        r, _ = self._verdict(policy, user="alice")
+        self.assertEqual(r["status"], "unknown")
+        r = agent.pqc_ssh_client_refine(dict(BASE), dict(SSH_INV, **policy), user="alice", home_of=lambda u: self.home,
+                                        cmdline="ssh -oKexAlgorithms=mlkem768x25519-sha256 t")   # ssh still exits
+        self.assertEqual(r["status"], "unknown")
+
+    def test_a_users_own_tilde_include_still_works(self):
+        self._write(os.path.join(self.home, ".ssh", "config"), "Include ~/.ssh/legacy.conf\n")
+        self._write(os.path.join(self.home, ".ssh", "legacy.conf"), "KexAlgorithms curve25519-sha256\n")
+        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        self.assertNotIn("invalid", policy["client"])
+        r, _ = self._verdict(policy)
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
+
+    def test_a_tilde_include_in_sshd_config_lowers_the_servers_confidence(self):
+        self._write(os.path.join(self.etc, "sshd_config"), "Include ~/x.conf\nKexAlgorithms mlkem768x25519-sha256\n")
+        inv = agent.pqc_ssh_inventory([], run_cmd=fake_run, euid=501, etc=self.etc)
+        self.assertEqual(inv["server"]["confidence"], "low")
+
+
+class TheDowngradeWatchSeesEveryUser(unittest.TestCase):
+    """Round 9, P2: the downgrade watch was fed the 50-user display copy. A downgrade for the 50th user
+    was marked resolved once an unrelated account moved that user to 51st, though the classical policy
+    stayed. Found while checking: any target missing from a pass resolved its alert the same way."""
+
+    PQ = dict(SYSTEM, verdict="pq")
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+        self.h.pqc_outbound = lambda days: []
+        self.h.recent_dns = lambda days, limit: []
+        self.c = agent.PQCCollector(self.h, enabled=True, ssh_binary_fp_fn=lambda exe: None)
+        self.c.inventory = {"ssh": SSH_INV}
+
+    def _users(self, homes, classical=()):
+        return dict(SSH_INV, client_users=[dict(CLASSICAL_SYS if h in classical else self.PQ, home=h) for h in homes])
+
+    def _pass(self, inv):
+        self.c._ssh_fn = lambda col: inv
+        with mock.patch.object(agent, "pqc_platform_watch", return_value={"ssh_homes": [], "openssl": {}}):
+            self.c._default_exposure(self.c)
+            self.c.check_watch()
+            self.c._cycle_ssh = None
+        return [d for d in self.c.downgrades if d["target"] == "ssh_user:/home/u49"]
+
+    def test_moving_a_downgraded_user_past_the_display_cap_keeps_the_alert(self):
+        """The auditor's fixture."""
+        homes = ["/home/u%02d" % i for i in range(50)]
+        self._pass(self._users(homes))                                          # baseline
+        (ev,) = self._pass(self._users(homes, classical={"/home/u49"}))          # the 50th user downgrades
+        self.assertTrue(ev["active"])
+        (ev,) = self._pass(self._users(["/home/a-new-user"] + homes, classical={"/home/u49"}))   # now 51st
+        self.assertTrue(ev["active"])
+        self.assertEqual(len(self.c.inventory["ssh"]["client_users"]), 50)     # the display copy is still capped
+
+    def test_a_missing_target_keeps_the_alert_until_it_is_seen_undone(self):
+        homes = ["/home/u%02d" % i for i in range(50)]
+        self._pass(self._users(homes))
+        self._pass(self._users(homes, classical={"/home/u49"}))
+        (ev,) = self._pass(self._users(homes[:49]))                               # u49 unreadable this pass
+        self.assertTrue(ev["active"])
+        self.assertIn("unchecked_at", ev)
+        (ev,) = self._pass(self._users(homes))                                    # seen PQ again: undone
+        self.assertFalse(ev["active"])
 
 
 if __name__ == "__main__":

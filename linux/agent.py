@@ -15658,13 +15658,15 @@ def _pqc_ssh_words(val):
         return None
 
 
-def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=None):
+def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=None, conf="system"):
     """[(file, line_no, keyword, value)] for an ssh_config / sshd_config, with Include expanded inline
     (up to 3 levels), so the order matches how ssh evaluates it (first value wins). `meta` (a dict, when
     given) collects what limits the answer: meta["incomplete"], the reasons part of the policy couldn't
-    be read, and meta["mtime"], the newest modification time among the files read. `home` is the home of
-    the user ssh runs as: ssh expands `~` in an Include against it, never against the agent's account.
-    Without it a `~` Include is incomplete (and meta["user_relative"] says the policy depends on the user)."""
+    be read, and meta["mtime"], the newest modification time among the files read. `conf` is what is being
+    read: "user" (a ~/.ssh/config and what it includes), "system" (ssh_config) or "server" (sshd_config).
+    ssh accepts an Include starting with `~` only in a user's own config (readconf.c), expanded against
+    `home`, the home of the user ssh runs as, never the agent's account. In the system config it is a bad
+    option and ssh refuses to run: meta["invalid"] says so."""
     reader = reader or _pqc_read_small
     out = []
     text = reader(path)
@@ -15704,9 +15706,16 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
                 if "%" in pat or "${" in pat:
                     _pqc_note(meta, "an Include uses a %-token or environment variable Scouter can't expand")
                     continue
+                if pat.startswith("~") and conf != "user":
+                    if conf == "system":
+                        if meta is not None and not meta.get("invalid"):
+                            meta["invalid"] = ("ssh rejects an Include starting with ~ in the system ssh_config "
+                                               "(%s line %d) and refuses to run, so no connection used this "
+                                               "policy" % (os.path.basename(path), n))
+                    else:
+                        _pqc_note(meta, "an Include starting with ~ in sshd_config was skipped")
+                    continue
                 if pat == "~" or pat.startswith("~/"):
-                    if meta is not None:
-                        meta["user_relative"] = True
                     if not home:
                         _pqc_note(meta, "an Include uses ~ and the user it would resolve for isn't known")
                         continue
@@ -15718,7 +15727,7 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
                 for inc in sorted(glob.glob(pat)):
                     # ssh restores the including file's Host / Match state when an included file ends
                     out.append((path, n, PQC_SSH_SCOPE_PUSH, ""))
-                    out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader, meta, home)
+                    out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader, meta, home, conf)
                     out.append((path, n, PQC_SSH_SCOPE_POP, ""))
         else:
             out.append((path, n, key, val))
@@ -15804,6 +15813,8 @@ def pqc_ssh_effective(lines, default, client=True, meta=None):
         res["incomplete"] = incomplete[:10]
     if (meta or {}).get("mtime"):
         res["changed_at"] = int(meta["mtime"])
+    if (meta or {}).get("invalid"):
+        res["invalid"] = meta["invalid"]
     return res
 
 
@@ -15840,32 +15851,25 @@ def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
     "client_users": per-user policies, "client_config_mtime": {home: newest mtime}}. `default` is the
     OpenSSH version's default KexAlgorithms, so a different ssh binary gets its own reading."""
     sysmeta = {}
-    system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=sysmeta)
+    system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=sysmeta, conf="system")
     out = {"client": dict(pqc_ssh_effective(system, default, meta=sysmeta), scope="system")}
-    # A `~` Include in the SYSTEM config means each user reads a different system policy: read it again
-    # for every home (and the shared reading above is incomplete for a user Scouter can't name).
-    per_user = bool(sysmeta.get("user_relative"))
     users, mtimes = [], {}
     fps = {"system": pqc_ssh_fp(sysmeta.get("files") or [])}
     for home in homes or []:
         cfg = os.path.join(home, ".ssh", "config")
-        smeta, sys_lines = sysmeta, system
-        if per_user:
-            smeta = {}
-            sys_lines = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=smeta, home=home)
-        umeta, ulines = {}, []
-        has_cfg = os.path.exists(cfg)
-        if has_cfg:
-            ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta, home=home)
+        fps[home] = pqc_ssh_fp([])                      # no config is a state too: creating one changes it
+        if os.path.exists(cfg):
+            umeta = {}
+            ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta, home=home, conf="user")
             if umeta.get("mtime"):
                 mtimes[home] = int(umeta["mtime"])       # a change here matters even with no KexAlgorithms
-        # no config is a state too (creating one changes it); a per-user system read is part of it
-        fps[home] = pqc_ssh_fp((umeta.get("files") or []) + ((smeta.get("files") or []) if per_user else []))
-        if has_cfg or per_user:
-            both = {"incomplete": (umeta.get("incomplete") or []) + (smeta.get("incomplete") or []),
-                    "mtime": max(int(umeta.get("mtime") or 0), int(smeta.get("mtime") or 0))}
-            eff = pqc_ssh_effective(ulines + sys_lines, default, meta=both)
-            if per_user or eff.get("configured") is not None or eff.get("overrides") or umeta.get("incomplete"):
+            fps[home] = pqc_ssh_fp(umeta.get("files") or [])
+            # ssh reads the system config for every user, so an invalid one makes every policy invalid
+            both = {"incomplete": (umeta.get("incomplete") or []) + (sysmeta.get("incomplete") or []),
+                    "mtime": max(int(umeta.get("mtime") or 0), int(sysmeta.get("mtime") or 0)),
+                    "invalid": sysmeta.get("invalid")}
+            eff = pqc_ssh_effective(ulines + system, default, meta=both)
+            if eff.get("configured") is not None or eff.get("overrides") or umeta.get("incomplete"):
                 users.append(dict(eff, home=home))
     # NOT capped: verdicts need every user's policy. pqc_ssh_display() caps what is stored and shown.
     out["client_users"] = users
@@ -16021,9 +16025,10 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh", display=Tr
                     eff = [x for x in line.split(None, 1)[1].split(",") if x]
                     srv = dict(pqc_ssh_verdict(eff), kex=eff[:40], source="sshd -T", confidence="high")
     if srv is None and os.path.exists(os.path.join(etc, "sshd_config")):
-        eff = pqc_ssh_effective(pqc_ssh_config_lines(os.path.join(etc, "sshd_config"), etc,
-                                                     home=os.path.expanduser("~root")), default, client=False)
-        srv = dict(eff, confidence="medium")
+        smeta = {}
+        eff = pqc_ssh_effective(pqc_ssh_config_lines(os.path.join(etc, "sshd_config"), etc, meta=smeta,
+                                                     conf="server"), default, client=False, meta=smeta)
+        srv = dict(eff, confidence="low" if eff.get("incomplete") else "medium")
     inv["server"] = srv
     return pqc_ssh_display(inv) if display else inv
 
@@ -16599,6 +16604,12 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
     mine = next((u for u in users if home and u.get("home") == home), None) if home else None
     if mine:
         eff, via = mine, "%s's ssh config" % user
+    if eff.get("invalid"):
+        # ssh would refuse to run with this config, so it can't be the policy the connection used
+        out.update(status="unknown", kex=[], confidence="low", via="%s (invalid)" % via, invalid=eff["invalid"],
+                   doubt=eff["invalid"])
+        out.pop("alternatives", None)
+        return out
     elif not home and users:
         doubts.append("the connection's user is unknown and %d user%s their own ssh config"
                       % (len(users), " has" if len(users) == 1 else "s have"))
@@ -16834,6 +16845,9 @@ def pqc_outcome(dest, server, client):
         return {"outcome": "harvestable", "confidence": "expected",
                 "note": "server only offers the pre-standard Kyber draft" + quic}
     # the server agrees ML-KEM; it now depends on the client
+    if (client or {}).get("invalid"):
+        return {"outcome": "unknown", "confidence": "low", "note": "server agrees %s, but %s"
+                % (server.get("group"), client["invalid"])}
     if cst == "mixed":
         return {"outcome": "unknown", "confidence": "low",
                 "note": "server agrees %s, but %s" % (server.get("group"), (client or {}).get("doubt")
@@ -17897,7 +17911,7 @@ class PQCCollector:
                                                                                 time.time()))
             shown = pqc_ssh_display(ssh_now)              # stored and shown capped; judged in full
             collector.inventory = dict(collector.inventory or {}, ssh=shown)
-            collector._cycle_ssh = shown                  # the downgrade watch reuses this read
+            collector._cycle_ssh = ssh_now                # the downgrade watch reuses this read, IN FULL
             collector._client_cache.clear()
         else:
             ssh_now = (collector.inventory or {}).get("ssh")
@@ -17956,7 +17970,7 @@ class PQCCollector:
 
     def _default_watch(self, collector):
         w = pqc_platform_watch()
-        ssh = collector._cycle_ssh or pqc_ssh_inventory(w.get("ssh_homes") or [])
+        ssh = collector._cycle_ssh or pqc_ssh_inventory(w.get("ssh_homes") or [], display=False)
         return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"))
 
     def check_watch(self):
@@ -17978,6 +17992,12 @@ class PQCCollector:
                     self.downgrades.append(ev)
                 for d in self.downgrades:
                     if d.get("active"):
+                        if targets.get(d["target"]) is None:
+                            # not in this pass (unreadable, or left out): it can't be seen undone, so it
+                            # stays active rather than resolving by absence
+                            d["unchecked_at"] = now
+                            continue
+                        d.pop("unchecked_at", None)
                         d["active"] = pqc_watch_diff(d["target"], d.get("before"), targets.get(d["target"])) is not None
                         if not d["active"]:
                             d["resolved_at"] = now

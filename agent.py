@@ -17033,9 +17033,7 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
             _pqc_note(meta, "an Include nested more than 3 deep was skipped")
         elif key == "include":
             for pat in words:
-                if "%" in pat or "${" in pat:
-                    _pqc_note(meta, "an Include uses a %-token or environment variable Scouter can't expand")
-                    continue
+                # checked before the token skip: ssh rejects the `~` whatever follows it
                 if pat.startswith("~") and conf != "user":
                     if conf == "system":
                         if meta is not None and not meta.get("invalid"):
@@ -17044,6 +17042,9 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
                                                "policy" % (os.path.basename(path), n))
                     else:
                         _pqc_note(meta, "an Include starting with ~ in sshd_config was skipped")
+                    continue
+                if "%" in pat or "${" in pat:
+                    _pqc_note(meta, "an Include uses a %-token or environment variable Scouter can't expand")
                     continue
                 if pat == "~" or pat.startswith("~/"):
                     if not home:
@@ -17141,6 +17142,10 @@ def pqc_ssh_effective(lines, default, client=True, meta=None):
                overrides=(live + [o for o in overrides if o["shadowed"]])[:PQC_SSH_OVERRIDES_CAP])
     if incomplete:
         res["incomplete"] = incomplete[:10]
+    if (meta or {}).get("incomplete"):
+        # some of the files or lines weren't read, so even the global value may not be the real one
+        # (the Host / Match cap above leaves the global value intact, so it doesn't count here)
+        res["partly_read"] = True
     if (meta or {}).get("mtime"):
         res["changed_at"] = int(meta["mtime"])
     if (meta or {}).get("invalid"):
@@ -18168,12 +18173,17 @@ def pqc_outcome(dest, server, client):
         return {"outcome": "harvestable", "confidence": conf, "negotiated": neg,
                 "note": ("negotiates %s: the client prefers it although the server offers %s" % (neg, server.get("group"))
                          if sv == "pq" else "negotiates %s: the server offers no post-quantum key exchange" % neg) + why}
+    # A server that offers no post-quantum key exchange makes the connection classical whatever the
+    # client was set to, so these verdicts rest on the server alone. An invalid client config doesn't
+    # change them, but it is said: the connection was made before it broke, or with another config.
+    bad = ("; separately, this host's ssh config is invalid now: %s" % client["invalid"]
+           if kind == "ssh" and (client or {}).get("invalid") else "")
     if sv in ("classical", "no-tls13"):
         return {"outcome": "harvestable", "confidence": "verified" if server.get("confidence") == "high" else "expected",
-                "note": "server side: %s%s" % (server.get("note") or "no post-quantum key exchange", quic)}
+                "note": "server side: %s%s%s" % (server.get("note") or "no post-quantum key exchange", quic, bad)}
     if sv == "pre-standard":
         return {"outcome": "harvestable", "confidence": "expected",
-                "note": "server only offers the pre-standard Kyber draft" + quic}
+                "note": "server only offers the pre-standard Kyber draft" + quic + bad}
     # the server agrees ML-KEM; it now depends on the client
     if (client or {}).get("invalid"):
         return {"outcome": "unknown", "confidence": "low", "note": "server agrees %s, but %s"
@@ -18582,20 +18592,38 @@ def _pqc_pq_group(name):
 
 def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None):
     """What the downgrade watch compares: post-quantum algorithms present in each SSH/OpenSSL config and
-    the SSH clients' verdicts. `openssl` maps a config path to its text (None when unreadable)."""
-    def side(x):
+    the SSH clients' verdicts. `openssl` maps a config path to its text (None when unreadable).
+    st["unchecked"] lists the targets this pass couldn't judge: a policy read only in part (its value
+    would be a guess, usually OpenSSH's defaults), an invalid one, an unreadable OpenSSL config.
+    st["ssh_homes"] lists the homes whose SSH config was read (see pqc_watch_settle)."""
+    unchecked = []
+
+    def side(x, target):
+        if x and (x.get("partly_read") or x.get("invalid")):
+            unchecked.append(target)
+            return None
         if not x or not x.get("kex"):
             return None
         return {"pq": [k for k in x["kex"] if k in PQC_SSH_KEX], "verdict": x.get("verdict"),
                 "source": x.get("source")}
-    st = {"ssh_client": side((ssh or {}).get("client")), "ssh_server": side((ssh or {}).get("server")),
-          "ssh_users": {}, "openssl": {}, "tls_fallback": tls_fallback or {"on": False, "where": []}}
+    st = {"ssh_client": side((ssh or {}).get("client"), "ssh_client"),
+          "ssh_server": side((ssh or {}).get("server"), "ssh_server"),
+          "ssh_users": {}, "openssl": {}, "tls_fallback": tls_fallback or {"on": False, "where": []},
+          "ssh_homes": sorted(k for k in (ssh or {}).get("client_policy_fp") or {} if k != "system"),
+          "unchecked": unchecked}
+    sys_src = ((ssh or {}).get("client") or {}).get("source")
     for u in (ssh or {}).get("client_users") or []:
-        s = side(u)
-        if s and u.get("home"):
+        if not u.get("home"):
+            continue
+        t = "ssh_user:" + u["home"]
+        s = side(u, t)
+        if s and sys_src and u.get("source") == sys_src:
+            s["inherits"] = "system"         # their global value is the system's: reported through it
+        if s or t in unchecked:
             st["ssh_users"][u["home"]] = s
     for path, text in (openssl or {}).items():
         if text is None:
+            unchecked.append("openssl:" + path)
             continue
         g = pqc_openssl_groups(text)
         st["openssl"][path] = None if g is None else {"groups": g, "pq": [x for x in g if _pqc_pq_group(x)]}
@@ -18641,6 +18669,8 @@ def pqc_watch_diff(target, before, now):
         return None
     who = {"ssh_client": "the SSH client", "ssh_server": "the SSH server (sshd)"}.get(
         target, "the SSH config in " + target[9:])
+    if now.get("inherits") and not before.get("inherits"):
+        who += " (its own setting was removed, so the system ssh_config applies)"
     if removed:
         what = "post-quantum key exchange removed from %s" % who
     else:
@@ -18649,13 +18679,51 @@ def pqc_watch_diff(target, before, now):
             "verdict_now": now.get("verdict"), "source": now.get("source")}
 
 
+def pqc_watch_settle(base, cur):
+    """`cur` completed against the previous baseline `base`, as it is compared and then kept:
+    - a user who had a policy of their own in `base`, whose home is still read and who now has none,
+      uses the system policy (marked `inherits`), so removing a post-quantum setting is a downgrade;
+    - a target this pass couldn't judge keeps its last reliable value, so a downgrade seen once it can
+      be read again is measured against what was really there.
+    st["ssh_homes"] is only needed here and isn't kept."""
+    out = dict(cur, ssh_users=dict(cur.get("ssh_users") or {}), openssl=dict(cur.get("openssl") or {}))
+    homes = set(out.pop("ssh_homes", None) or [])
+    unchecked = list(cur.get("unchecked") or [])
+    if not base:
+        return dict(out, unchecked=unchecked)
+    bu, bo = base.get("ssh_users") or {}, base.get("openssl") or {}
+    for home in bu:
+        if home in out["ssh_users"] or home not in homes:
+            continue
+        if "ssh_client" in unchecked:
+            out["ssh_users"][home] = None
+            unchecked.append("ssh_user:" + home)
+        elif cur.get("ssh_client"):
+            out["ssh_users"][home] = dict(cur["ssh_client"], inherits="system")
+    for t in unchecked:
+        if t in ("ssh_client", "ssh_server"):
+            if t in base:
+                out[t] = base[t]
+        elif t.startswith("ssh_user:"):
+            if t[9:] in bu:
+                out["ssh_users"][t[9:]] = bu[t[9:]]
+        elif t.startswith("openssl:"):
+            if t[8:] in bo:
+                out["openssl"][t[8:]] = bo[t[8:]]
+    out["unchecked"] = unchecked
+    return out
+
+
 def pqc_watch_compare(base, cur):
     """All downgrades from baseline `base` to current `cur`: [{target, before, what, removed, ...}]."""
     if not base:
         return []
     b, c = _pqc_watch_targets(base), _pqc_watch_targets(cur)
+    unchecked = set(cur.get("unchecked") or [])
     out = []
     for target, now in c.items():
+        if target in unchecked:
+            continue                 # not judged this pass (pqc_watch_settle kept the last value)
         if target not in b:
             if target.startswith("openssl:") and isinstance(now, dict) and not now["pq"]:
                 before = "absent"   # a new config file that sets classical-only groups
@@ -18663,6 +18731,8 @@ def pqc_watch_compare(base, cur):
                 continue
         else:
             before = b[target]
+        if isinstance(before, dict) and isinstance(now, dict) and before.get("inherits") and now.get("inherits"):
+            continue                 # follows the system policy: the ssh_client target reports its changes
         d = pqc_watch_diff(target, before, now)
         if d:
             out.append(dict(d, target=target, before=before))
@@ -19311,8 +19381,10 @@ class PQCCollector:
             return
         now = int(time.time())
         with self.lock:
+            cur = pqc_watch_settle(self.watch_baseline, cur)
             if self.watch_baseline is not None:
                 targets = _pqc_watch_targets(cur)
+                unchecked = set(cur.get("unchecked") or [])
                 for ev in pqc_watch_compare(self.watch_baseline, cur):
                     sig = "%s|%s|%s" % (ev["target"], ",".join(ev.get("removed") or []), ev.get("verdict_now"))
                     if any(d.get("sig") == sig and d.get("active") for d in self.downgrades):
@@ -19322,9 +19394,9 @@ class PQCCollector:
                     self.downgrades.append(ev)
                 for d in self.downgrades:
                     if d.get("active"):
-                        if targets.get(d["target"]) is None:
-                            # not in this pass (unreadable, or left out): it can't be seen undone, so it
-                            # stays active rather than resolving by absence
+                        if d["target"] in unchecked or targets.get(d["target"]) is None:
+                            # not judged in this pass (read in part, invalid, unreadable or left out): it
+                            # can't be seen undone, so it stays active rather than resolving by absence
                             d["unchecked_at"] = now
                             continue
                         d.pop("unchecked_at", None)

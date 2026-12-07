@@ -728,7 +728,7 @@ class APolicyReadInPartSaysSo(unittest.TestCase):
         self.assertIn("more than 3 deep", " ".join(meta["incomplete"]))
         os.mkdir(os.path.join(d, "conf.d"))
         with open(os.path.join(d, "config2"), "w") as f:
-            f.write("Include conf.d\nInclude ~/.ssh/%h.conf\n")
+            f.write("Include conf.d\nInclude ssh.d/%h.conf\n")
         meta = {}
         agent.pqc_ssh_config_lines(os.path.join(d, "config2"), d, meta=meta)
         self.assertIn("couldn't be read (conf.d", " ".join(meta["incomplete"]))
@@ -1372,6 +1372,209 @@ class TheDowngradeWatchSeesEveryUser(unittest.TestCase):
         self.assertIn("unchecked_at", ev)
         (ev,) = self._pass(self._users(homes))                                    # seen PQ again: undone
         self.assertFalse(ev["active"])
+
+
+class _WatchFixture(unittest.TestCase):
+    """A temp /etc/ssh and home, and a collector whose downgrade watch reads them (never this host's)."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+    PQ = "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"
+    CLASSICAL = "KexAlgorithms curve25519-sha256\n"
+
+    def setUp(self):
+        self.etc, self.home = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.home, ".ssh"))
+        self.homes = [self.home]
+        self.c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None,
+                                    watch_fn=lambda col: agent.pqc_watch_state(
+                                        agent.pqc_ssh_client_policy(self.homes, self.DEFAULT, self.etc)))
+
+    def _write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def system(self, text):
+        self._write(os.path.join(self.etc, "ssh_config"), text)
+
+    def user(self, text):
+        self._write(os.path.join(self.home, ".ssh", "config"), text)
+
+    def events(self, target="ssh_client"):
+        self.c.check_watch()
+        return [d for d in self.c.downgrades if d["target"] == target]
+
+
+OVER_1MIB = "# padding\n" * (110 * 1024)          # comments only, just over the 1 MiB read limit
+
+
+class AnUnreadablePolicyIsNotAnObservation(_WatchFixture):
+    """Round 10, P2: a config read only in part (here: padded past the 1 MiB limit with comments) was
+    judged as OpenSSH's defaults. The watch took that for an observation and resolved a downgrade alert
+    though the configured key exchange never changed; the baseline then forgot the last real value."""
+
+    def test_padding_a_classical_config_keeps_the_alert(self):
+        """The auditor's fixture."""
+        self.system(self.PQ)
+        self.events()                                                        # baseline
+        self.system(self.CLASSICAL)
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        self.system(self.CLASSICAL + OVER_1MIB)                              # same policy, now unreadable
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        self.assertIn("unchecked_at", ev)
+        self.assertIn("ssh_client", self.c.watch["unchecked"])
+        self.system(self.CLASSICAL)                                          # readable again: still classical
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        self.system(self.PQ)                                                 # undone
+        (ev,) = self.events()
+        self.assertFalse(ev["active"])
+
+    def test_the_baseline_keeps_the_last_reliable_value(self):
+        """With defaults that are classical, the old code raised a false alert on the unreadable pass and
+        then measured the real change against the defaults."""
+        self.DEFAULT = agent.pqc_ssh_default_kex("8.0")
+        self.system(self.PQ)
+        self.events()
+        self.system(self.PQ + OVER_1MIB)
+        self.assertEqual(self.events(), [])                                  # nothing was observed
+        self.assertEqual(self.c.watch_baseline["ssh_client"]["pq"], ["mlkem768x25519-sha256"])
+        self.system(self.CLASSICAL)                                          # the real downgrade
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["removed"], ["mlkem768x25519-sha256"])
+
+    def test_a_users_policy_read_in_part_is_unchecked_too(self):
+        self.system("")
+        self.user(self.PQ)
+        self.events("ssh_user:" + self.home)
+        self.user(self.CLASSICAL)
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.user(self.CLASSICAL + OVER_1MIB)                                # unreadable: defaults are PQ
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+        self.assertIn("ssh_user:" + self.home, self.c.watch["unchecked"])
+
+    def test_an_invalid_or_partly_read_server_or_client_is_unchecked(self):
+        st = agent.pqc_watch_state({"client": dict(SYSTEM, invalid="ssh refuses to run"),
+                                    "server": dict(SYSTEM, partly_read=True)})
+        self.assertEqual((st["ssh_client"], st["ssh_server"]), (None, None))
+        self.assertEqual(sorted(st["unchecked"]), ["ssh_client", "ssh_server"])
+
+    def test_the_host_match_cap_alone_leaves_the_global_value_judged(self):
+        self.system("".join("Host h%d\nKexAlgorithms curve25519-sha256\n" % i for i in range(45)) +
+                    "Host *\n" + self.PQ)
+        pol = agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+        self.assertIn("incomplete", pol["client"])
+        self.assertNotIn("partly_read", pol["client"])
+        self.assertEqual(agent.pqc_watch_state(pol)["unchecked"], [])
+
+
+class TildeIsCheckedBeforeTokens(unittest.TestCase):
+    """Round 10, P2: `Include ~/.ssh/%h.conf` in the system ssh_config hit the %-token skip before the
+    `~` check, so ssh's refusal to run was missed and an explicit -o KexAlgorithms verified."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+    CLASSICAL_SERVER = {"proto": "ssh", "verdict": "classical", "group": "curve25519-sha256", "confidence": "high",
+                        "kex": ["curve25519-sha256"], "note": "no post-quantum key exchange"}
+
+    def setUp(self):
+        self.etc = tempfile.mkdtemp()
+
+    def _policy(self, text):
+        with open(os.path.join(self.etc, "ssh_config"), "w") as f:
+            f.write(text)
+        return agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+
+    def _refine(self, policy, cmdline):
+        return agent.pqc_ssh_client_refine(dict(BASE), dict(SSH_INV, **policy), user="alice", cmdline=cmdline,
+                                           home_of=lambda u: None)
+
+    def test_a_tokenized_tilde_include_is_invalid(self):
+        """The auditor's fixture."""
+        policy = self._policy("Include ~/.ssh/%h.conf\n")
+        self.assertIn("refuses to run", policy["client"].get("invalid", ""))
+        r = self._refine(policy, "ssh -o KexAlgorithms=mlkem768x25519-sha256 t.example")
+        o = agent.pqc_outcome(ssh_dest(), SSH_SERVER, r)
+        self.assertEqual((o["outcome"], o["confidence"]), ("unknown", "low"))
+
+    def test_environment_variables_after_a_tilde_too(self):
+        self.assertIn("invalid", self._policy("Include ~/${CONF}\n")["client"])
+
+    def test_a_classical_server_stays_harvestable_and_says_the_config_is_invalid(self):
+        """Harvestable rests on the server's offer, so it keeps its server-side confidence; the invalid
+        client config is reported alongside it."""
+        r = self._refine(self._policy("Include ~/.ssh/extra.conf\n"), "ssh t.example")
+        o = agent.pqc_outcome(ssh_dest(), self.CLASSICAL_SERVER, r)
+        self.assertEqual((o["outcome"], o["confidence"]), ("harvestable", "verified"))
+        self.assertIn("invalid", o["note"])
+        self.assertIn("refuses to run", o["note"])
+
+
+class RemovingAUsersSettingAlerts(_WatchFixture):
+    """Round 10, found while checking: a user was only watched while their own config set KexAlgorithms.
+    Deleting that setting fell back to the system policy silently: the target just disappeared."""
+
+    def test_removing_a_post_quantum_setting_alerts(self):
+        self.system(self.CLASSICAL)
+        self.user(self.PQ)
+        self.events()
+        os.remove(os.path.join(self.home, ".ssh", "config"))
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["removed"], ["mlkem768x25519-sha256"])
+        self.assertIn("removed", ev["what"])
+        self.user(self.PQ)                                                   # restored
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertFalse(ev["active"])
+
+    def test_removing_the_line_alerts_too(self):
+        """With a system config that doesn't set KexAlgorithms, the user dropped out of the watch. (When
+        it does, as on macOS, the user stayed listed with the system's value, and that already alerted.)"""
+        self.DEFAULT = agent.pqc_ssh_default_kex("8.0")                     # classical defaults
+        self.system("")
+        self.user("Host *\n" + self.PQ)
+        self.events()
+        self.user("Host *\nServerAliveInterval 30\n")
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+
+    def test_a_config_without_its_own_setting_is_reported_once(self):
+        """A user whose ~/.ssh/config sets no KexAlgorithms took the system's value as their own, so a
+        system downgrade raised one alert per such user as well as the system's."""
+        self.system(self.PQ)
+        self.user("Host *\nServerAliveInterval 30\n")
+        self.events()
+        self.system(self.CLASSICAL)
+        self.c.check_watch()
+        self.assertEqual([d["target"] for d in self.c.downgrades], ["ssh_client"])
+
+    def test_a_system_downgrade_alerts_once(self):
+        """A user who now follows the system policy is reported through the system's own target."""
+        self.system(self.PQ)
+        self.user(self.PQ)
+        self.events()
+        os.remove(os.path.join(self.home, ".ssh", "config"))
+        self.assertEqual(self.events("ssh_user:" + self.home), [])          # PQ -> PQ: nothing to say
+        self.system(self.CLASSICAL)
+        self.assertEqual(len(self.events("ssh_client")), 1)
+        self.assertEqual(self.events("ssh_user:" + self.home), [])
+
+    def test_users_who_never_had_a_setting_are_not_added(self):
+        self.system(self.PQ)
+        self.events()
+        self.system(self.CLASSICAL)
+        self.c.check_watch()
+        self.assertEqual([d["target"] for d in self.c.downgrades], ["ssh_client"])
+
+    def test_a_home_that_is_no_longer_read_is_not_guessed(self):
+        self.system(self.CLASSICAL)
+        self.user(self.PQ)
+        self.events()
+        self.homes = []
+        self.assertEqual(self.events("ssh_user:" + self.home), [])
 
 
 if __name__ == "__main__":

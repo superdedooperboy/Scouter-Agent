@@ -15646,13 +15646,23 @@ def pqc_apply_kex(value, default):
     return items
 
 
-def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None):
+def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None):
     """[(file, line_no, keyword, value)] for an ssh_config / sshd_config, with Include expanded inline
-    (up to 3 levels), so the order matches how ssh evaluates it (first value wins)."""
+    (up to 3 levels), so the order matches how ssh evaluates it (first value wins). `meta` (a dict, when
+    given) collects what limits the answer: meta["incomplete"], the reasons part of the policy couldn't
+    be read, and meta["mtime"], the newest modification time among the files read."""
     reader = reader or _pqc_read_small
     out = []
     text = reader(path)
+    if meta is not None:
+        try:
+            meta["mtime"] = max(int(meta.get("mtime") or 0), int(os.stat(path).st_mtime))
+        except (OSError, TypeError, ValueError):
+            pass
     if text is None:
+        if meta is not None and (depth or os.path.lexists(path)):
+            _pqc_note(meta, "an ssh config file couldn't be read (%s: unreadable, not a regular file or over "
+                            "1 MiB)" % os.path.basename(path))
         return out
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -15660,13 +15670,18 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None):
             continue
         parts = re.split(r"\s*=\s*|\s+", line, 1)
         key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
-        if key == "include" and depth < 3:
+        if key == "include" and depth >= 3:
+            _pqc_note(meta, "an Include nested more than 3 deep was skipped")
+        elif key == "include":
             for pat in val.split():
+                if "%" in pat or "${" in pat:
+                    _pqc_note(meta, "an Include uses a %-token or environment variable Scouter can't expand")
+                    continue
                 pat = os.path.expanduser(pat)
                 if not os.path.isabs(pat):
                     pat = os.path.join(base_dir, pat)
                 for inc in sorted(glob.glob(pat)):
-                    out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader)
+                    out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader, meta)
         else:
             out.append((path, n, key, val))
     return out
@@ -15685,7 +15700,15 @@ def pqc_ssh_client_verdict(kex):
     return v
 
 
-def pqc_ssh_effective(lines, default, client=True):
+def _pqc_note(meta, why):
+    if meta is not None and why not in meta.setdefault("incomplete", []):
+        meta["incomplete"].append(why)
+
+
+PQC_SSH_OVERRIDES_CAP = 40
+
+
+def pqc_ssh_effective(lines, default, client=True, meta=None):
     """From config lines: the effective global KexAlgorithms, where it came from, and per-Host/Match
     overrides (each with its own verdict). Client lists are judged by preference order, server lists
     by what they offer (the client's preference decides the outcome)."""
@@ -15704,8 +15727,21 @@ def pqc_ssh_effective(lines, default, client=True):
                 overrides.append(dict(judge(eff), scope=scope[:160], source="%s:%d" % (path, n),
                                       value=val[:400], kex=eff[:40], shadowed=glob_val is not None))
     eff = pqc_apply_kex(glob_val, default) if glob_val is not None else list(default)
-    return dict(judge(eff), kex=eff[:40], configured=glob_val, source=glob_src or "OpenSSH default",
-                overrides=overrides[:40])
+    # Blocks that can take effect are kept first. If more of them than the cap exist, the policy that
+    # applies may be one that was dropped, so the result says it is incomplete rather than dropping it
+    # silently.
+    live = [o for o in overrides if not o["shadowed"]]
+    incomplete = list((meta or {}).get("incomplete") or [])
+    if len(live) > PQC_SSH_OVERRIDES_CAP:
+        incomplete.append("%d Host or Match blocks set KexAlgorithms and only %d were checked"
+                          % (len(live), PQC_SSH_OVERRIDES_CAP))
+    res = dict(judge(eff), kex=eff[:40], configured=glob_val, source=glob_src or "OpenSSH default",
+               overrides=(live + [o for o in overrides if o["shadowed"]])[:PQC_SSH_OVERRIDES_CAP])
+    if incomplete:
+        res["incomplete"] = incomplete[:10]
+    if (meta or {}).get("mtime"):
+        res["changed_at"] = int(meta["mtime"])
+    return res
 
 
 def pqc_ssh_key_types(text):
@@ -15751,14 +15787,22 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh"):
     default = pqc_ssh_default_kex(ver["openssh"])
     rc, out, _ = run_cmd(["ssh", "-Q", "kex"], timeout=6)
     inv["supported_pq"] = [k for k in out.split() if k in PQC_SSH_KEX] if rc == 0 else []
-    system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc)
-    inv["client"] = dict(pqc_ssh_effective(system, default), scope="system")
+    sysmeta = {}
+    system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=sysmeta)
+    inv["client"] = dict(pqc_ssh_effective(system, default, meta=sysmeta), scope="system")
     users, keys = [], {"authorized_keys": {}, "known_hosts": {}, "user_keys": {}, "host_keys": {}}
+    mtimes = {}
     for home in homes or []:
         cfg = os.path.join(home, ".ssh", "config")
         if os.path.exists(cfg):
-            eff = pqc_ssh_effective(pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh")) + system, default)
-            if eff.get("configured") is not None or eff.get("overrides"):
+            umeta = {}
+            ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta)
+            both = {"incomplete": (umeta.get("incomplete") or []) + (sysmeta.get("incomplete") or []),
+                    "mtime": max(int(umeta.get("mtime") or 0), int(sysmeta.get("mtime") or 0))}
+            eff = pqc_ssh_effective(ulines + system, default, meta=both)
+            if umeta.get("mtime"):
+                mtimes[home] = int(umeta["mtime"])       # a change here matters even with no KexAlgorithms
+            if eff.get("configured") is not None or eff.get("overrides") or umeta.get("incomplete"):
                 users.append(dict(eff, home=home))
         for name, bucket in (("authorized_keys", "authorized_keys"), ("authorized_keys2", "authorized_keys"),
                              ("known_hosts", "known_hosts")):
@@ -15768,6 +15812,7 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh"):
     for pub in glob.glob(os.path.join(etc, "ssh_host_*_key.pub")):
         _pqc_merge_counts(keys["host_keys"], pqc_ssh_key_types(_pqc_read_small(pub, 65536)))
     inv["client_users"] = users[:50]
+    inv["client_config_mtime"] = dict(list(mtimes.items())[:200])
     inv["keys"] = keys
     srv = None
     sshd = next((p for p in ("/usr/sbin/sshd", "/usr/bin/sshd") if os.path.exists(p)), None)
@@ -16239,38 +16284,100 @@ def pqc_client_stack(exe, pid=None, inventory=None, platform_fn=None, catalog=No
     return res
 
 
-def _pqc_ssh_cmdline_kex(cmdline):
-    """(kex value, custom_config) from an ssh/scp/sftp command line: `-o KexAlgorithms=…` (any
-    spelling ssh accepts) and whether `-F` points it at another config file."""
-    try:
-        argv = shlex.split(cmdline or "")
-    except ValueError:
-        argv = (cmdline or "").split()
-    kex, custom = None, False
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        opt = None
-        if a == "-o" and i + 1 < len(argv):
-            opt, i = argv[i + 1], i + 1
-        elif a.startswith("-o") and len(a) > 2:
-            opt = a[2:]
-        elif a == "-F" or (a.startswith("-F") and len(a) > 2):
-            custom = True
-            i += 1 if a == "-F" else 0
-        if opt:
-            parts = re.split(r"\s*=\s*|\s+", opt.strip(), 1)
-            if parts[0].lower() == "kexalgorithms" and len(parts) > 1 and kex is None:
-                kex = parts[1].strip()
-        i += 1
-    return kex, custom
+# OpenSSH clients' getopt tables: (flags without a value, options that take one)
+PQC_SSH_GETOPT = {
+    "ssh": ("1246AaCfGgKkMNnqsTtVvXxYy", "BbcDEeFIiJLlmOoPpQRSWw"),
+    "scp": ("12346ABCTdfOpqRrstv", "cDFiJlPoSX"),
+    "sftp": ("1246AaCfhNpqrv", "BbcDFiJloPRSs"),
+}
+PQC_SSH_COMMAND_OPTS = ("proxycommand", "localcommand", "remotecommand", "knownhostscommand")
+PQC_SSH_CHANGE_SLACK = 60            # s: a connection may have started up to a snapshot before it was seen
 
 
-def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None):
+def _pqc_ssh_cmdline(cmdline):
+    """What an ssh / scp / sftp command line sets for key exchange, parsed the way OpenSSH's getopt
+    does: {"kex": KexAlgorithms value or None, "custom": -F given, "doubts": [...]}.
+
+    ps (and the history) join argv with spaces, so word boundaries are lost: the text is split on
+    whitespace (a quote in it is a literal character, not shell quoting), and whatever a lost boundary
+    could change is a doubt. ssh reads options before AND right after the destination; the next other
+    word starts the remote command, whose words are never ssh options. scp and sftp stop at their first
+    operand."""
+    words = (cmdline or "").split()
+    out = {"kex": None, "custom": False, "doubts": []}
+    if not words:
+        out["doubts"].append("the session's command line wasn't captured")
+        return out
+    prog = os.path.basename(words[0])
+    if prog not in PQC_SSH_GETOPT:
+        out["doubts"].append("the ssh process's command line doesn't show how it was started (a shared-"
+                             "connection master renames itself)" if prog.startswith("ssh:")
+                             else "the session's command line doesn't show how ssh was started")
+        return out
+    noarg, witharg = PQC_SSH_GETOPT[prog]
+    i, host, lost = 1, False, False
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            i += 2 if (prog == "ssh" and not host) else 1      # ssh: the destination, then the command
+            break
+        if len(w) > 1 and w[0] == "-":
+            j = 1
+            while j < len(w):
+                c = w[j]
+                if c in witharg:
+                    val = w[j + 1:]
+                    if not val:
+                        i += 1
+                        val = words[i] if i < len(words) else None
+                    if c == "F":
+                        out["custom"] = True
+                    elif c == "o" and val:
+                        if "=" in val:
+                            key, v = val.split("=", 1)
+                        else:                   # "-o 'Key value'": the space inside it was lost
+                            lost, key = True, val
+                            i += 1
+                            v = words[i] if i < len(words) else ""
+                            if v == "=":
+                                i += 1
+                                v = words[i] if i < len(words) else ""
+                            elif v.startswith("="):
+                                v = v[1:]
+                        key = key.strip().lower()
+                        if key in PQC_SSH_COMMAND_OPTS:
+                            lost = True         # a command value nearly always held spaces
+                        elif key == "kexalgorithms" and out["kex"] is None and v.strip():
+                            out["kex"] = v.strip()
+                    break
+                if c not in noarg:
+                    out["doubts"].append("ssh was given an option Scouter doesn't know (-%s), so the rest of "
+                                         "its command line can't be read reliably" % c)
+                    return out
+                j += 1
+            i += 1
+            continue
+        if prog == "ssh" and not host:
+            host = True                         # options may follow the destination
+            i += 1
+            continue
+        break
+    if lost:
+        out["doubts"].append("an ssh option on the command line held spaces, which the captured command "
+                             "line can't show, so its words may be split differently")
+    if any("kexalgorithms" in w.lower() for w in words[i:]):
+        out["doubts"].append("KexAlgorithms appears after where ssh stops reading options (in the remote "
+                             "command, unless a lost space earlier moved that boundary)")
+    return out
+
+
+def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, since=None):
     """Narrow an OpenSSH client result (pqc_client_stack) to one connection: the owning user's own
     ~/.ssh/config when the user is known, a `-o KexAlgorithms=` on the command line (which beats every
-    config file), and lower confidence when a Host/Match block, another user's config or `-F` could
-    change the answer. Returns a new dict; `res` (shared through the per-binary cache) is not changed."""
+    config file), and lower confidence when a Host/Match block, another user's config, `-F`, a command
+    line that can't be read reliably, a policy read only in part, or a config changed after `since` (the
+    earliest the connection can have started) could change the answer. Returns a new dict; `res`
+    (shared through the per-binary cache) is not changed."""
     if not res or res.get("stack") != "openssh":
         return res
     ssh_inv = ssh_inv or {}
@@ -16291,15 +16398,27 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None):
     elif not home and users:
         doubts.append("the connection's user is unknown and %d user%s their own ssh config"
                       % (len(users), " has" if len(users) == 1 else "s have"))
-    kex_opt, custom = _pqc_ssh_cmdline_kex(cmdline)
-    if kex_opt:
-        kex = pqc_apply_kex(kex_opt, default)
+    cl = _pqc_ssh_cmdline(cmdline)
+    if cl["kex"]:
+        kex = pqc_apply_kex(cl["kex"], default)
         v = pqc_ssh_client_verdict(kex)
         out.update(kex=kex[:40], status="pq-default" if v.get("verdict") == "pq" else v.get("verdict"),
-                   via="ssh -o KexAlgorithms on the command line", confidence="high")
+                   via="ssh -o KexAlgorithms on the command line",
+                   confidence="medium" if cl["doubts"] else "high")
+        if cl["doubts"]:
+            out["doubt"] = "; ".join(cl["doubts"])
         return out
+    custom = cl["custom"]
+    doubts += cl["doubts"]
     if custom:
         doubts.append("ssh was given another config file (-F)")
+    # the policy could only be read in part (a block past the cap, an unreadable or too-deep Include)
+    doubts += [x for x in eff.get("incomplete") or [] if x not in doubts]
+    # judged by the config as it is NOW: a change after the connection started may not be what it used
+    changed = max(int(eff.get("changed_at") or 0),
+                  int(((ssh_inv.get("client_config_mtime") or {}).get(home) or 0) if home else 0))
+    if since is not None and changed and changed >= since:
+        doubts.append("the ssh config changed after this connection started, so it may not be the one it used")
     gv = eff.get("verdict")
     kex_now = list(eff.get("kex") or out.get("kex") or [])
     live = [o for o in eff.get("overrides") or [] if not o.get("shadowed")]
@@ -16395,8 +16514,12 @@ def pqc_ssh_refine_for_pids(res, ssh_inv, exe, sessions, procs=None, past=None, 
                     who = p
                 elif start is not None and f is not None:
                     why = "the running process with this session's ID started after the connection (the ID was reused)"
+        since = None
+        if who is not None:
+            since = who.get("start") if who.get("start") is not None else (
+                f - PQC_SSH_CHANGE_SLACK if f is not None else None)
         r = pqc_ssh_client_refine(res, ssh_inv, user=(who or {}).get("user"), cmdline=(who or {}).get("cmdline"),
-                                  home_of=home_of)
+                                  home_of=home_of, since=since)
         if who is None:
             r = _pqc_unattributed(r, why or "the session that made this connection couldn't be identified "
                                             "(it has exited and wasn't recorded)")

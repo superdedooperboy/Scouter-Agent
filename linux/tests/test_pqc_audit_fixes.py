@@ -13,6 +13,9 @@ from redacted paths, and a bounded truncation notice. Round 3: an SSH connection
 INSTANCE that made it (time window / start time), and overlapping Pause / Resume requests are serialized.
 Round 4: every Host / Match policy that could apply is judged against the server, and a destination row
 never borrows 'verified' from part of its traffic (connections with no pid, sessions past the cap).
+Round 5: command lines are parsed the way OpenSSH's getopt does (the remote command's words are never
+ssh options, and what lost word boundaries could change is a doubt); a policy read only in part says so;
+a config changed after the connection started never yields 'verified'.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -62,8 +65,9 @@ class SshEffectiveConfig(unittest.TestCase):
         self.assertIn("own ssh config", r["doubt"])
 
     def test_command_line_kex_beats_every_config(self):
+        # (ps shows argv joined by spaces, never shell quoting: the space form is covered in round 5)
         for cmd in ("ssh -o KexAlgorithms=curve25519-sha256 host", "ssh -oKexAlgorithms=curve25519-sha256 host",
-                    "ssh -o 'KexAlgorithms curve25519-sha256' host", "scp -o kexalgorithms=curve25519-sha256 a b:"):
+                    "scp -o kexalgorithms=curve25519-sha256 a b:"):
             r = refine(user="alice", cmdline=cmd)
             self.assertEqual((r["status"], r["kex"], r["confidence"]), ("classical", ["curve25519-sha256"], "high"), cmd)
         r = refine(user="alice", cmdline="ssh -o KexAlgorithms=-mlkem* host")   # removal relative to the default
@@ -81,7 +85,7 @@ class SshEffectiveConfig(unittest.TestCase):
         self.assertEqual(r["confidence"], "medium")
         self.assertIn("Host or Match", r["doubt"])
         same = dict(SYSTEM, overrides=[{"verdict": "pq", "scope": "Host x", "source": "x:1"}])
-        self.assertEqual(refine(dict(SSH_INV, client=same), user="alice")["confidence"], "high")
+        self.assertEqual(refine(dict(SSH_INV, client=same), user="alice", cmdline="ssh x")["confidence"], "high")
 
     def test_shared_cache_entry_is_not_mutated(self):
         base = dict(BASE)
@@ -585,6 +589,187 @@ class TheRowCoversAllItsTraffic(unittest.TestCase):
                                           home_of=lambda u: "/Users/" + u)
         self.assertEqual(r["confidence"], "medium")
         self.assertIn("sessions were checked", r["doubt"])
+
+
+# ---------------------------------------------------------------------------- round 5
+CLASSICAL_SYS = {"verdict": "classical", "kex": ["curve25519-sha256"], "source": "/etc/ssh/ssh_config:1",
+                 "overrides": []}
+CLASSICAL_INV = dict(SSH_INV, client=CLASSICAL_SYS)
+
+
+def fake_run(argv, timeout=None):
+    if argv[:2] == ["ssh", "-V"]:
+        return 0, "", "OpenSSH_10.0p2, LibreSSL 3.3.6"
+    if argv[:2] == ["ssh", "-Q"]:
+        return 0, "mlkem768x25519-sha256\nsntrup761x25519-sha512\ncurve25519-sha256\n", ""
+    return 1, "", ""
+
+
+class CommandLinesAreReadLikeOpenSSH(unittest.TestCase):
+    """Round 5, P1: the parser scanned the whole command line, so a `-oKexAlgorithms=` in the REMOTE
+    command was taken as an ssh option (ssh -G kept the classical policy; both agents said protected,
+    high)."""
+
+    def test_an_option_in_the_remote_command_is_not_an_ssh_option(self):
+        """The auditor's fixture."""
+        r = refine(CLASSICAL_INV, user="alice",
+                   cmdline="ssh target.example echo -oKexAlgorithms=mlkem768x25519-sha256")
+        self.assertEqual((r["status"], r["kex"], r["confidence"]), ("classical", ["curve25519-sha256"], "medium"))
+        self.assertIn("after where ssh stops reading options", r["doubt"])
+        o = agent.pqc_outcome(ssh_dest(), SSH_SERVER, r)
+        self.assertEqual((o["outcome"], o["confidence"]), ("harvestable", "expected"))
+
+    def test_options_right_after_the_destination_still_apply(self):
+        """OpenSSH reads options again after the destination (`ssh host -oX=…`)."""
+        r = refine(user="alice", cmdline="ssh target.example -oKexAlgorithms=curve25519-sha256")
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
+        r = refine(user="alice", cmdline="ssh -- target.example -oKexAlgorithms=curve25519-sha256")
+        self.assertEqual((r["status"], r["confidence"]), ("pq-default", "medium"))   # after `--`: a command
+
+    def test_getopt_clusters_and_option_values(self):
+        for cmd in ("ssh -vvoKexAlgorithms=curve25519-sha256 host", "ssh -p 2222 -o KexAlgorithms=curve25519-sha256 h",
+                    "ssh -4Cp2222 -l alice -oKexAlgorithms=curve25519-sha256 h",
+                    "/usr/bin/ssh -i /k -J jump -oKexAlgorithms=curve25519-sha256 h ls -l"):
+            r = refine(user="alice", cmdline=cmd)
+            self.assertEqual((r["status"], r["confidence"]), ("classical", "high"), cmd)
+        r = refine(user="alice", cmdline="ssh -l -oKexAlgorithms=curve25519-sha256 h")   # that's -l's value
+        self.assertEqual(r["status"], "pq-default")
+
+    def test_lost_spaces_withhold_high(self):
+        r = refine(user="alice", cmdline="ssh -o KexAlgorithms curve25519-sha256 host")   # argv "KexAlgorithms x"
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "medium"))
+        self.assertIn("held spaces", r["doubt"])
+        r = refine(user="alice", cmdline="ssh -o ProxyCommand=ssh -oKexAlgorithms=curve25519-sha256 -W %h:%p "
+                                         "jump target")                # the inner ssh's option, or the outer's?
+        self.assertEqual(r["confidence"], "medium")
+
+    def test_an_unreadable_command_line_withholds_high(self):
+        for cmd in ("ssh: /Users/alice/.ssh/cm-alice@target:22 [mux]", "ssh -Z host", "", None):
+            r = refine(user="alice", cmdline=cmd)
+            self.assertEqual(r["confidence"], "medium", cmd)
+
+    def test_scp_and_sftp_stop_at_their_first_operand(self):
+        r = refine(user="alice", cmdline="scp -P 2222 -o KexAlgorithms=curve25519-sha256 a b:")
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
+        r = refine(user="alice", cmdline="scp a -oKexAlgorithms=curve25519-sha256 b:")
+        self.assertEqual((r["status"], r["confidence"]), ("pq-default", "medium"))
+        r = refine(user="alice", cmdline="sftp -b batch -oKexAlgorithms=curve25519-sha256 host")
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
+
+
+def _lines(text, path="/etc/ssh/ssh_config"):
+    out = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        k, _, v = raw.strip().partition(" ")
+        out.append((path, n, k.lower(), v.strip()))
+    return out
+
+
+class APolicyReadInPartSaysSo(unittest.TestCase):
+    """Round 5, P2: blocks past the 40-block cap were dropped silently. With the destination's classical
+    block 41st (before the global PQ value), both agents said protected / verified. Include limits and
+    unreadable files dropped policy the same way."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def _config(self, n_before, target_kex="curve25519-sha256"):
+        text = ""
+        for i in range(n_before):
+            text += "Host h%d\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n" % i
+        text += "Host target.example\nKexAlgorithms %s\n" % target_kex
+        text += "Host *\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"
+        return agent.pqc_ssh_effective(_lines(text), self.DEFAULT)
+
+    def test_the_41st_block_is_flagged_not_dropped_silently(self):
+        """The auditor's fixture."""
+        eff = self._config(40)
+        self.assertEqual(len(eff["overrides"]), 40)
+        self.assertIn("41 Host or Match blocks", eff["incomplete"][0])
+        client = refine(dict(SSH_INV, client=eff), user="alice", cmdline="ssh target.example")
+        o = agent.pqc_outcome(ssh_dest(), SSH_SERVER, client)
+        self.assertEqual((o["outcome"], o["confidence"]), ("protected", "expected"))
+        self.assertIn("only 40 were checked", o["note"])
+
+    def test_under_the_cap_the_block_is_judged(self):
+        eff = self._config(10)
+        self.assertNotIn("incomplete", eff)
+        client = refine(dict(SSH_INV, client=eff), user="alice", cmdline="ssh target.example")
+        self.assertIn("Host target.example block would negotiate curve25519-sha256",
+                      agent.pqc_outcome(ssh_dest(), SSH_SERVER, client)["note"])
+
+    def test_shadowed_blocks_dont_use_up_the_cap(self):
+        text = "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n" + "".join(
+            "Host h%d\nKexAlgorithms curve25519-sha256\n" % i for i in range(60))
+        eff = agent.pqc_ssh_effective(_lines(text), self.DEFAULT)
+        self.assertNotIn("incomplete", eff)
+
+    def test_includes_too_deep_unreadable_or_unexpandable_are_flagged(self):
+        d = tempfile.mkdtemp()
+        for i in range(5):                                            # config -> i0 -> i1 -> i2 -> i3 -> i4
+            with open(os.path.join(d, "i%d" % i), "w") as f:
+                f.write("Include i%d\n" % (i + 1) if i < 4 else "KexAlgorithms curve25519-sha256\n")
+        with open(os.path.join(d, "config"), "w") as f:
+            f.write("Include i0\n")
+        meta = {}
+        agent.pqc_ssh_config_lines(os.path.join(d, "config"), d, meta=meta)
+        self.assertIn("more than 3 deep", " ".join(meta["incomplete"]))
+        os.mkdir(os.path.join(d, "conf.d"))
+        with open(os.path.join(d, "config2"), "w") as f:
+            f.write("Include conf.d\nInclude ~/.ssh/%h.conf\n")
+        meta = {}
+        agent.pqc_ssh_config_lines(os.path.join(d, "config2"), d, meta=meta)
+        self.assertIn("couldn't be read (conf.d", " ".join(meta["incomplete"]))
+        self.assertIn("can't expand", " ".join(meta["incomplete"]))
+        self.assertGreater(meta["mtime"], 0)
+
+    def test_inventory_carries_it_to_the_users_config(self):
+        """A user whose config only Includes a file that can't be read now has an entry (it may set
+        KexAlgorithms), flagged incomplete."""
+        etc, home = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, ".ssh", "secret.d"))
+        with open(os.path.join(home, ".ssh", "config"), "w") as f:
+            f.write("Include secret.d\n")
+        inv = agent.pqc_ssh_inventory([home], run_cmd=fake_run, euid=501, etc=etc)
+        (u,) = inv["client_users"]
+        self.assertEqual(u["home"], home)
+        self.assertIn("couldn't be read", u["incomplete"][0])
+        self.assertIn(home, inv["client_config_mtime"])
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", cmdline="ssh host", home_of=lambda u: home)
+        self.assertEqual(r["confidence"], "medium")
+
+
+class AConfigChangedAfterTheConnection(unittest.TestCase):
+    """Round 5, found while checking: the client policy is the config as it is NOW. A connection that
+    started before an edit may have used other settings, so it is never 'verified'."""
+
+    def _judge(self, inv, start):
+        now = time.time()
+        procs = {200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": "ssh target.example", "start": start}}
+        return agent.pqc_ssh_refine_for_pids(dict(BASE), inv, "/usr/bin/ssh", [(200, now - 600, now - 60)], procs,
+                                             home_of=lambda u: "/Users/" + u)
+
+    def test_a_system_config_edited_after_the_session_started(self):
+        now = time.time()
+        r = self._judge(dict(SSH_INV, client=dict(SYSTEM, changed_at=int(now - 300))), now - 1200)
+        self.assertEqual(r["confidence"], "medium")
+        self.assertIn("changed after this connection started", r["doubt"])
+        r = self._judge(dict(SSH_INV, client=dict(SYSTEM, changed_at=int(now - 86400))), now - 1200)
+        self.assertEqual(r["confidence"], "high")
+
+    def test_the_users_own_config_edited_after_counts_even_without_kex_settings(self):
+        now = time.time()
+        inv = dict(SSH_INV, client_config_mtime={"/Users/alice": int(now - 120)})
+        self.assertEqual(self._judge(inv, now - 1200)["confidence"], "medium")
+        inv = dict(SSH_INV, client_config_mtime={"/Users/bob": int(now - 120)})       # someone else's
+        self.assertEqual(self._judge(inv, now - 1200)["confidence"], "high")
+
+    def test_a_command_line_kex_doesnt_depend_on_the_config(self):
+        now = time.time()
+        inv = dict(SSH_INV, client=dict(SYSTEM, changed_at=int(now)))
+        r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", since=now - 600,
+                                        cmdline="ssh -oKexAlgorithms=curve25519-sha256 h",
+                                        home_of=lambda u: "/Users/" + u)
+        self.assertEqual(r["confidence"], "high")
 
 
 if __name__ == "__main__":

@@ -15679,7 +15679,7 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
         except (OSError, TypeError, ValueError):
             pass
     if text is None:
-        if meta is not None and (depth or os.path.lexists(path)):
+        if meta is not None and (depth or pqc_path_state(path) != "absent"):
             _pqc_note(meta, "an ssh config file couldn't be read (%s: unreadable, not a regular file or over "
                             "1 MiB)" % os.path.basename(path))
         return out
@@ -15835,6 +15835,19 @@ def pqc_ssh_key_types(text):
     return out
 
 
+def pqc_path_state(path):
+    """Whether a file is there: "absent" only when the file, or a directory on the way to it, is
+    confirmed missing; "present" when it can be looked up; "unknown" otherwise (permission denied, an
+    I/O error), when Scouter can't tell, which must never be taken for "no file"."""
+    try:
+        os.stat(path)
+        return "present"
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except (OSError, TypeError, ValueError):
+        return "unknown"
+
+
 def _pqc_read_small(path, cap=1024 * 1024):
     f = pqc_open_regular(path, cap, "r")
     if f is None:
@@ -15863,12 +15876,20 @@ def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
     for home in homes or []:
         cfg = os.path.join(home, ".ssh", "config")
         fps[home] = pqc_ssh_fp([])                      # no config is a state too: creating one changes it
-        if os.path.exists(cfg):
-            umeta = {}
-            ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta, home=home, conf="user")
-            if umeta.get("mtime"):
-                mtimes[home] = int(umeta["mtime"])       # a change here matters even with no KexAlgorithms
-            fps[home] = pqc_ssh_fp(umeta.get("files") or [])
+        state = pqc_path_state(cfg)
+        if state != "absent":
+            umeta, ulines = {}, []
+            if state == "present":
+                ulines = pqc_ssh_config_lines(cfg, os.path.join(home, ".ssh"), meta=umeta, home=home, conf="user")
+                if umeta.get("mtime"):
+                    mtimes[home] = int(umeta["mtime"])   # a change here matters even with no KexAlgorithms
+                fps[home] = pqc_ssh_fp(umeta.get("files") or [])
+            else:
+                # permission denied or a lookup error on the way: there may be a config Scouter can't
+                # see, so this user's policy is read in part, never taken for "no config"
+                _pqc_note(umeta, "this user's ssh config couldn't be checked (permission denied or a lookup "
+                                 "error)")
+                fps[home] = pqc_ssh_fp([["unchecked", cfg]])
             # ssh reads the system config for every user, so an invalid one makes every policy invalid
             both = {"incomplete": (umeta.get("incomplete") or []) + (sysmeta.get("incomplete") or []),
                     "mtime": max(int(umeta.get("mtime") or 0), int(sysmeta.get("mtime") or 0)),
@@ -16029,7 +16050,7 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh", display=Tr
                 if line.lower().startswith("kexalgorithms "):
                     eff = [x for x in line.split(None, 1)[1].split(",") if x]
                     srv = dict(pqc_ssh_verdict(eff), kex=eff[:40], source="sshd -T", confidence="high")
-    if srv is None and os.path.exists(os.path.join(etc, "sshd_config")):
+    if srv is None and pqc_path_state(os.path.join(etc, "sshd_config")) != "absent":
         smeta = {}
         eff = pqc_ssh_effective(pqc_ssh_config_lines(os.path.join(etc, "sshd_config"), etc, meta=smeta,
                                                      conf="server"), default, client=False, meta=smeta)
@@ -17260,12 +17281,13 @@ def _pqc_pq_group(name):
     return "mlkem" in n or "kyber" in n or n == "default"
 
 
-def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None):
+def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None, openssl_unlisted=None):
     """What the downgrade watch compares: post-quantum algorithms present in each SSH/OpenSSL config and
     the SSH clients' verdicts. `openssl` maps a config path to its text (None when unreadable).
     st["unchecked"] lists the targets this pass couldn't judge: a policy read only in part (its value
     would be a guess, usually OpenSSH's defaults), an invalid one, an unreadable OpenSSL config.
-    st["ssh_homes"] lists the homes whose SSH config was read (see pqc_watch_settle)."""
+    st["ssh_homes"] lists the homes whose SSH config was read (see pqc_watch_settle). `openssl_unlisted`
+    lists directories an OpenSSL config pattern couldn't search: what was found there before is unchecked."""
     unchecked = []
 
     def side(x, target):
@@ -17291,6 +17313,8 @@ def pqc_watch_state(ssh=None, openssl=None, tls_fallback=None):
             s["inherits"] = "system"         # their global value is the system's: reported through it
         if s or t in unchecked:
             st["ssh_users"][u["home"]] = s
+    for d in openssl_unlisted or []:
+        unchecked.append("openssl_dir:" + d)
     for path, text in (openssl or {}).items():
         if text is None:
             unchecked.append("openssl:" + path)
@@ -17349,27 +17373,57 @@ def pqc_watch_diff(target, before, now):
             "verdict_now": now.get("verdict"), "source": now.get("source")}
 
 
-def pqc_watch_settle(base, cur):
+PQC_WATCH_ABSENT_KEEP = 30 * 86400      # a home missing this long is dropped (as resolved alerts are)
+
+
+def pqc_watch_settle(base, cur, now=None):
     """`cur` completed against the previous baseline `base`, as it is compared and then kept:
     - a user who had a policy of their own in `base`, whose home is still read and who now has none,
       uses the system policy (marked `inherits`), so removing a post-quantum setting is a downgrade;
+    - a user whose home isn't in this pass at all (not listed, unmounted, briefly gone) keeps their
+      last value, unchecked, for up to PQC_WATCH_ABSENT_KEEP (st["ssh_absent"]: {home: missing since}),
+      so a change made meanwhile is seen when the home is back;
+    - what was found under an OpenSSL directory that couldn't be searched is unchecked;
+    - the TLS fallback switch stays on while a file that had it on couldn't be looked at this pass;
     - a target this pass couldn't judge keeps its last reliable value, so a downgrade seen once it can
       be read again is measured against what was really there.
-    st["ssh_homes"] is only needed here and isn't kept."""
+    st["ssh_homes"] and tls_fallback["checked"] are only needed here and aren't kept."""
+    now = int(time.time() if now is None else now)
     out = dict(cur, ssh_users=dict(cur.get("ssh_users") or {}), openssl=dict(cur.get("openssl") or {}))
     homes = set(out.pop("ssh_homes", None) or [])
+    fb = dict(out.get("tls_fallback") or {"on": False, "where": []})
+    checked = fb.pop("checked", None)
+    out["tls_fallback"] = fb
     unchecked = list(cur.get("unchecked") or [])
+    absent = {}
     if not base:
-        return dict(out, unchecked=unchecked)
+        return dict(out, unchecked=unchecked, ssh_absent=absent)
     bu, bo = base.get("ssh_users") or {}, base.get("openssl") or {}
+    was_absent = base.get("ssh_absent") or {}
     for home in bu:
-        if home in out["ssh_users"] or home not in homes:
+        if home in out["ssh_users"]:
+            continue
+        if home not in homes:
+            since = int(was_absent.get(home) or now)
+            if now - since < PQC_WATCH_ABSENT_KEEP:
+                absent[home] = since
+                unchecked.append("ssh_user:" + home)
             continue
         if "ssh_client" in unchecked:
             out["ssh_users"][home] = None
             unchecked.append("ssh_user:" + home)
         elif cur.get("ssh_client"):
             out["ssh_users"][home] = dict(cur["ssh_client"], inherits="system")
+    for t in list(unchecked):
+        if t.startswith("openssl_dir:"):
+            d = t[12:].rstrip("/") + "/"
+            unchecked += ["openssl:" + p for p in bo if p.startswith(d) and p not in out["openssl"]]
+    bfb = base.get("tls_fallback") or {}
+    if bfb.get("on") and checked is not None:
+        lost = [f for f in bfb.get("where") or [] if f not in checked]
+        if lost:
+            out["tls_fallback"] = dict(fb, on=True, where=sorted(set((fb.get("where") or []) + lost)))
+            unchecked.append("tls_fallback")
     for t in unchecked:
         if t in ("ssh_client", "ssh_server"):
             if t in base:
@@ -17381,6 +17435,7 @@ def pqc_watch_settle(base, cur):
             if t[8:] in bo:
                 out["openssl"][t[8:]] = bo[t[8:]]
     out["unchecked"] = unchecked
+    out["ssh_absent"] = absent
     return out
 
 
@@ -17426,12 +17481,48 @@ def pqc_downgrade_node(ev):
                                       "builtin": True, "explanation": PQC_DOWNGRADE_EXPLAIN}]}}
 
 
-def pqc_openssl_cnf_texts(candidates):
-    """{path: text} for the OpenSSL config files that exist among `candidates` (globs allowed), one entry
-    per real file. Text is None when the file can't be read."""
+def _pqc_glob_checked(pat, unlisted):
+    """glob.glob(pat) that doesn't drop what it can't look up: a file under a directory the pattern
+    matched is returned for the caller to check itself, and a directory that couldn't be listed is
+    appended to `unlisted`."""
+    parts = pat.split("/")
+    i = next((k for k, s in enumerate(parts) if any(ch in s for ch in "*?[")), None)
+    if i is None:
+        return [pat]
+    base = "/".join(parts[:i]) or "/"
+    try:
+        os.listdir(base)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError:
+        unlisted.append(base)
+        return []
+    if i == len(parts) - 1:
+        return sorted(glob.glob(pat))
+    rest, out = "/".join(parts[i + 1:]), []
+    for d in sorted(glob.glob("/".join(parts[:i + 1]))):
+        if any(ch in rest for ch in "*?["):
+            out += _pqc_glob_checked(glob.escape(d) + "/" + rest, unlisted)
+        else:
+            out.append(os.path.join(d, rest))
+    return out
+
+
+def pqc_openssl_cnf_texts(candidates, unlisted=None):
+    """{path: text} for the OpenSSL config files among `candidates` (globs allowed), one entry per real
+    file. Text is None when the file can't be read, or when Scouter can't tell whether it is there
+    (permission denied on the way): only a confirmed absence leaves a file out. Directories a pattern
+    couldn't search are appended to `unlisted`."""
     out, seen = {}, set()
+    unlisted = unlisted if unlisted is not None else []
     for pat in candidates:
-        for p in (sorted(glob.glob(pat)) if any(ch in pat for ch in "*?[") else [pat]):
+        for p in _pqc_glob_checked(pat, unlisted):
+            state = pqc_path_state(p)
+            if state == "absent":
+                continue
+            if state == "unknown":
+                out[p] = None
+                continue
             rp = os.path.realpath(p)
             if rp in seen or not os.path.isfile(rp):
                 continue
@@ -18041,7 +18132,7 @@ class PQCCollector:
     def _default_watch(self, collector):
         w = pqc_platform_watch()
         ssh = collector._cycle_ssh or pqc_ssh_inventory(w.get("ssh_homes") or [], display=False)
-        return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"))
+        return pqc_watch_state(ssh, w.get("openssl") or {}, w.get("tls_fallback"), w.get("openssl_unlisted"))
 
     def check_watch(self):
         """Compare the downgrade-watch state with the last one seen. The first check only records the
@@ -18504,8 +18595,10 @@ PQC_LINUX_OPENSSL_CNF = ("/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/e
 def pqc_platform_watch():
     """Linux inputs for the downgrade watch: SSH homes and OpenSSL configs (including the RHEL
     crypto-policies back end). There is no system-wide PQ fallback switch to check."""
+    unlisted = []
     return {"ssh_homes": RemoteAccessCollector._ssh_homes(),
-            "openssl": pqc_openssl_cnf_texts(PQC_LINUX_OPENSSL_CNF), "tls_fallback": None}
+            "openssl": pqc_openssl_cnf_texts(PQC_LINUX_OPENSSL_CNF, unlisted), "openssl_unlisted": unlisted,
+            "tls_fallback": None}
 
 PQC_MAPPED_LIBS = (("libssl", "openssl"), ("libcrypto", "openssl"), ("libgnutls", "gnutls"), ("libnss3", "nss"))
 PQC_PROC_ROOT = "/proc"

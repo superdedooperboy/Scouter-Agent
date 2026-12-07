@@ -31,6 +31,7 @@ Pure stdlib; the same file runs in both agents' test folders.
 """
 import json
 import os
+import plistlib
 import sys
 import tempfile
 import time
@@ -1575,6 +1576,212 @@ class RemovingAUsersSettingAlerts(_WatchFixture):
         self.events()
         self.homes = []
         self.assertEqual(self.events("ssh_user:" + self.home), [])
+
+
+AS_ROOT = os.geteuid() == 0                  # root ignores permissions, so these can't be set up
+
+
+def _lock(test, path):
+    """chmod 000 `path` for the rest of the test (restored on cleanup)."""
+    os.chmod(path, 0)
+    test.addCleanup(os.chmod, path, 0o700)
+
+
+@unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+class PermissionDeniedIsNotAbsence(_WatchFixture):
+    """Round 11, P2: the existence check took EACCES for a missing file, so a user whose .ssh couldn't be
+    looked into was given the post-quantum system policy and their downgrade alert cleared."""
+
+    def test_an_unreadable_ssh_dir_keeps_the_alert(self):
+        """The auditor's fixture."""
+        self.system(self.PQ)
+        self.user(self.PQ)
+        self.events()
+        self.user(self.CLASSICAL)
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+        _lock(self, os.path.join(self.home, ".ssh"))                         # config intact, can't be seen
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+        self.assertIn("ssh_user:" + self.home, self.c.watch["unchecked"])
+        os.chmod(os.path.join(self.home, ".ssh"), 0o700)
+        (ev,) = self.events("ssh_user:" + self.home)                         # still classical
+        self.assertTrue(ev["active"])
+        self.user(self.PQ)
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertFalse(ev["active"])
+
+    def test_the_policy_says_it_couldnt_check(self):
+        self.system(self.PQ)
+        absent = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        self.user(self.CLASSICAL)
+        _lock(self, os.path.join(self.home, ".ssh"))
+        pol = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        (u,) = pol["client_users"]
+        self.assertTrue(u["partly_read"])
+        self.assertIn("couldn't be checked", " ".join(u["incomplete"]))
+        self.assertNotEqual(pol["client_policy_fp"][self.home], absent["client_policy_fp"][self.home])
+
+    def test_an_unreadable_etc_ssh_is_not_no_config(self):
+        """Found while checking: the top-level ssh_config and sshd_config made the same mistake."""
+        self.system(self.CLASSICAL)
+        with open(os.path.join(self.etc, "sshd_config"), "w") as f:
+            f.write(self.CLASSICAL)
+        _lock(self, self.etc)
+        pol = agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+        self.assertTrue(pol["client"].get("partly_read"))
+        inv = agent.pqc_ssh_inventory([], run_cmd=fake_run, euid=501, etc=self.etc)
+        self.assertIsNotNone(inv["server"])
+        self.assertEqual(inv["server"]["confidence"], "low")
+
+    def test_a_missing_config_is_still_no_config(self):
+        self.assertEqual(agent.pqc_path_state(os.path.join(self.home, ".ssh", "config")), "absent")
+        self.assertEqual(agent.pqc_path_state(os.path.join(self.home, "file", "below-a-file")), "absent")
+        self.user(self.PQ)
+        _lock(self, os.path.join(self.home, ".ssh"))
+        self.assertEqual(agent.pqc_path_state(os.path.join(self.home, ".ssh", "config")), "unknown")
+
+
+class AMissingHomeKeepsItsBaseline(_WatchFixture):
+    """Round 11, P2: a home left out of one pass lost its last reliable value, so a downgrade made while
+    it was missing went unseen when it came back."""
+
+    def test_a_downgrade_made_while_the_home_was_missing_alerts(self):
+        """The auditor's fixture."""
+        self.system(self.PQ)
+        self.user(self.PQ)
+        self.events()
+        self.homes = []                                                      # omitted for one pass
+        self.assertEqual(self.events("ssh_user:" + self.home), [])
+        self.assertIn("ssh_user:" + self.home, self.c.watch["unchecked"])
+        self.user(self.CLASSICAL)
+        self.homes = [self.home]
+        (ev,) = self.events("ssh_user:" + self.home)
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["removed"], ["mlkem768x25519-sha256"])
+
+    def test_a_home_missing_for_30_days_is_dropped(self):
+        pq = {"pq": ["mlkem768x25519-sha256"], "verdict": "pq", "source": "x"}
+        base = {"ssh_users": {"/home/a": pq}, "ssh_absent": {"/home/a": 1000}}
+        cur = {"ssh_users": {}, "ssh_homes": [], "unchecked": []}
+        kept = agent.pqc_watch_settle(base, cur, now=1000 + 29 * 86400)
+        self.assertEqual(kept["ssh_users"]["/home/a"], pq)
+        self.assertEqual(kept["ssh_absent"], {"/home/a": 1000})
+        self.assertIn("ssh_user:/home/a", kept["unchecked"])
+        gone = agent.pqc_watch_settle(base, cur, now=1000 + 31 * 86400)
+        self.assertNotIn("/home/a", gone["ssh_users"])
+        self.assertEqual(gone["ssh_absent"], {})
+
+    def test_a_returning_home_clears_its_absence(self):
+        self.system(self.PQ)
+        self.user(self.PQ)
+        self.events()
+        self.homes = []
+        self.events()
+        self.assertIn(self.home, self.c.watch_baseline["ssh_absent"])
+        self.homes = [self.home]
+        self.events()
+        self.assertEqual(self.c.watch_baseline["ssh_absent"], {})
+
+
+@unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+class OpenSslConfigsThatCantBeChecked(unittest.TestCase):
+    """Round 11, found while checking: an OpenSSL config in a directory Scouter can't look into read as
+    deleted, so the watch forgot its groups."""
+
+    PQ2 = "Groups = X25519MLKEM768:SecP256r1MLKEM768:X25519\n"
+    PQ1 = "Groups = X25519MLKEM768:X25519\n"
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.sub = os.path.join(self.d, "openssl@3")
+        os.makedirs(self.sub)
+        self.cnf = os.path.join(self.sub, "openssl.cnf")
+        self.write(self.PQ2)
+
+    def write(self, text):
+        with open(self.cnf, "w") as f:
+            f.write(text)
+
+    def test_an_unreadable_directory_is_unreadable_not_deleted(self):
+        _lock(self, self.sub)
+        self.assertEqual(agent.pqc_openssl_cnf_texts([self.cnf]), {self.cnf: None})
+        self.assertEqual(agent.pqc_openssl_cnf_texts([os.path.join(self.d, "openssl*", "openssl.cnf")]),
+                         {self.cnf: None})
+
+    def test_a_directory_a_pattern_cant_search_is_reported(self):
+        _lock(self, self.d)
+        unlisted = []
+        self.assertEqual(agent.pqc_openssl_cnf_texts([os.path.join(self.d, "openssl*", "openssl.cnf")], unlisted), {})
+        self.assertEqual(unlisted, [self.d])
+
+    def test_groups_removed_while_unreadable_alert(self):
+        pat = os.path.join(self.d, "openssl*", "openssl.cnf")
+
+        def state(col):
+            unl = []
+            return agent.pqc_watch_state(None, agent.pqc_openssl_cnf_texts([pat], unl), None, unl)
+        c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None, watch_fn=state)
+        c.check_watch()                                                      # baseline: two PQ groups
+        os.chmod(self.d, 0)
+        self.addCleanup(os.chmod, self.d, 0o700)
+        c.check_watch()                                                      # can't search the directory
+        self.assertEqual(c.downgrades, [])
+        os.chmod(self.d, 0o700)
+        self.write(self.PQ1)                                                 # one PQ group removed meanwhile
+        c.check_watch()
+        (ev,) = c.downgrades
+        self.assertEqual(ev["removed"], ["SecP256r1MLKEM768"])
+
+
+@unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+@unittest.skipUnless(hasattr(agent, "_pqc_mac_tls_fallback"), "macOS agent only")
+class TheFallbackSwitchStaysOnUntilSeenOff(unittest.TestCase):
+    """Round 11, found while checking: a plist that couldn't be read (or a home missing for a pass) read
+    as "switch off" and resolved an active fallback alert."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.prefs = os.path.join(self.home, "Library", "Preferences")
+        os.makedirs(self.prefs)
+        self.homes = [self.home]
+        p = mock.patch.object(agent, "PQC_MAC_TLS_SYSTEM_PREFS", os.path.join(self.home, "no-such.plist"),
+                              create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None,
+                                    watch_fn=lambda col: agent.pqc_watch_state(
+                                        None, {}, agent._pqc_mac_tls_fallback(self.homes)))
+
+    def switch(self, on):
+        with open(os.path.join(self.prefs, "com.apple.network.tls.plist"), "wb") as f:
+            plistlib.dump({"AllowPQTLSFallback": on}, f)
+
+    def alert(self):
+        self.c.check_watch()
+        (ev,) = [d for d in self.c.downgrades if d["target"] == "tls_fallback"]
+        return ev
+
+    def test_an_unreadable_plist_keeps_the_alert(self):
+        self.switch(False)
+        self.c.check_watch()
+        self.switch(True)
+        self.assertTrue(self.alert()["active"])
+        _lock(self, self.prefs)
+        self.assertTrue(self.alert()["active"])
+        os.chmod(self.prefs, 0o700)
+        self.assertTrue(self.alert()["active"])
+        self.switch(False)
+        self.assertFalse(self.alert()["active"])
+
+    def test_a_missing_home_keeps_the_alert(self):
+        self.switch(False)
+        self.c.check_watch()
+        self.switch(True)
+        self.alert()
+        self.homes = []
+        self.assertTrue(self.alert()["active"])
+        self.assertTrue(self.c.watch_baseline["tls_fallback"]["on"])
 
 
 if __name__ == "__main__":

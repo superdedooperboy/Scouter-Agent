@@ -392,7 +392,7 @@ class Wiring(unittest.TestCase):
 
     def test_platform_watch_shape(self):
         w = agent.pqc_platform_watch()
-        self.assertEqual(set(w), {"ssh_homes", "openssl", "tls_fallback"})
+        self.assertEqual(set(w), {"ssh_homes", "openssl", "openssl_unlisted", "tls_fallback"})
         st = agent.pqc_watch_state(None, w["openssl"], w["tls_fallback"])
         json.dumps(st)
 

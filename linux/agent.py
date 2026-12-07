@@ -15700,8 +15700,9 @@ def pqc_ssh_effective(lines, default, client=True):
                     glob_val, glob_src = val, "%s:%d" % (path, n)
             else:
                 eff = pqc_apply_kex(val, default)
+                # ssh uses the first value it reads: a block after the global value never takes effect
                 overrides.append(dict(judge(eff), scope=scope[:160], source="%s:%d" % (path, n),
-                                      value=val[:400]))
+                                      value=val[:400], kex=eff[:40], shadowed=glob_val is not None))
     eff = pqc_apply_kex(glob_val, default) if glob_val is not None else list(default)
     return dict(judge(eff), kex=eff[:40], configured=glob_val, source=glob_src or "OpenSSH default",
                 overrides=overrides[:40])
@@ -16146,8 +16147,10 @@ def pqc_destinations(rows, names=None):
         d = out.setdefault(key, {"exe": exe, "process": r.get("proc_name") or os.path.basename(exe), "ip": ip,
                                  "port": port, "proto": proto, "name": names.get(ip),
                                  "internal": _pqc_is_private(ip), "volume": 0, "last_seen": 0, "pids": [],
-                                 "sessions": {}})
+                                 "sessions": {}, "unattributed": 0})
         d["volume"] += int(r.get("times_seen") or 1)
+        if not r.get("pid"):
+            d["unattributed"] += int(r.get("times_seen") or 1)   # can't be tied to any session
         d["last_seen"] = max(d["last_seen"], int(r.get("last_seen") or 0))
         if r.get("pid") and r["pid"] not in d["pids"]:
             d["pids"].append(r["pid"])
@@ -16298,8 +16301,18 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None):
     if custom:
         doubts.append("ssh was given another config file (-F)")
     gv = eff.get("verdict")
-    if any(o.get("verdict") != gv for o in eff.get("overrides") or []):
+    kex_now = list(eff.get("kex") or out.get("kex") or [])
+    live = [o for o in eff.get("overrides") or [] if not o.get("shadowed")]
+    # each Host / Match block that could apply, with its own ordered list: pqc_outcome judges every one
+    # against the server, so a block only costs 'verified' when it would negotiate something else
+    alts = [{"scope": o.get("scope"), "kex": list(o["kex"])} for o in live
+            if isinstance(o.get("kex"), list) and list(o["kex"]) != kex_now]
+    if any(not isinstance(o.get("kex"), list) and o.get("verdict") != gv for o in live):
         doubts.append("a Host or Match block sets a different key exchange for some hosts")
+    if alts:
+        out["alternatives"] = alts[:40]
+    else:
+        out.pop("alternatives", None)
     out.update(kex=eff.get("kex") or out.get("kex") or [],
                status="pq-default" if gv == "pq" else (gv or out.get("status") or "unknown"),
                via="%s (%s)" % (via, eff.get("source") or "default"),
@@ -16362,6 +16375,7 @@ def pqc_ssh_refine_for_pids(res, ssh_inv, exe, sessions, procs=None, past=None, 
         if last is not None:
             w[1] = last if w[1] is None else max(w[1], last)
     results = []
+    skipped = max(0, len(windows) - PQC_SSH_PIDS_CAP)
     for pid, (f, last) in list(windows.items())[-PQC_SSH_PIDS_CAP:]:
         who, why = None, None
         if past is not None and f is not None:
@@ -16392,7 +16406,17 @@ def pqc_ssh_refine_for_pids(res, ssh_inv, exe, sessions, procs=None, past=None, 
                                  "no process was recorded for this connection, so its session's settings are unknown")
     kinds = {(r.get("status"), tuple(r.get("kex") or [])) for r in results}
     if len(kinds) == 1:
-        return min(results, key=lambda r: PQC_CONF_RANK.get(r.get("confidence"), 0))
+        best = dict(min(results, key=lambda r: PQC_CONF_RANK.get(r.get("confidence"), 0)))
+        alts = {}
+        for r in results:
+            for a in r.get("alternatives") or []:
+                alts.setdefault((a.get("scope"), tuple(a.get("kex") or [])), a)
+        if alts:
+            best["alternatives"] = list(alts.values())[:40]
+        if skipped:
+            best = _pqc_unattributed(best, "only the latest %d of %d sessions were checked"
+                                     % (len(results), len(results) + skipped))
+        return best
     statuses = sorted({str(r.get("status")) for r in results})
     out = dict(res)
     out.update(status="mixed", kex=[], confidence="low", via="%d SSH sessions" % len(results),
@@ -16430,6 +16454,18 @@ def pqc_outcome(dest, server, client):
         # connection, not a guess from the system file — see pqc_ssh_client_refine)
         conf = "verified" if client.get("confidence") == "high" else "expected"
         why = ("; " + client["doubt"]) if client.get("doubt") else ""
+        # a Host / Match block that may apply to this destination and would negotiate something else
+        differ = []
+        for a in client.get("alternatives") or []:
+            an = pqc_negotiated_ssh(a.get("kex"), server["kex"])
+            if an != neg:
+                differ.append("the %s block would %s" % (a.get("scope") or "Host",
+                                                        ("negotiate %s" % an) if an else
+                                                        "have no key exchange in common with this server"))
+        if differ:
+            conf = "expected"
+            why += "; if it applies to this destination, %s%s" % (
+                "; ".join(differ[:2]), " (and %d more)" % (len(differ) - 2) if len(differ) > 2 else "")
         if neg is None:
             return {"outcome": "unknown", "confidence": "low", "negotiated": None,
                     "note": "the client's and the server's key exchange lists have nothing in common, so this "
@@ -16514,6 +16550,17 @@ def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_
             # another running process of the same program (pqc_ssh_refine_for_pids)
             sessions = [(p,) + tuple((d.get("sessions") or {}).get(p) or (None, None)) for p in recorded]
             client = ssh_refine(client, d["exe"], sessions) or client
+        if client.get("stack") == "openssh" and recorded:
+            # The row covers ALL its traffic: connections with no recorded pid, and sessions past the
+            # cap, weren't judged, so one identified session can't make the whole row 'verified'.
+            gaps = []
+            if d.get("unattributed"):
+                gaps.append("%d of %d connections seen to this destination weren't tied to a process"
+                            % (d["unattributed"], d["volume"]))
+            if len(d["pids"]) > len(recorded):
+                gaps.append("only the latest %d of its %d sessions were checked" % (len(recorded), len(d["pids"])))
+            if gaps:
+                client = _pqc_unattributed(client, "; ".join(gaps))
         o = pqc_outcome(d, server, client)
         row = {"process": d["process"], "exe": d["exe"], "dest": d.get("name") or d["ip"], "ip": d["ip"],
                "name_source": (server or {}).get("name_source") or ("dns" if d.get("name") else None),

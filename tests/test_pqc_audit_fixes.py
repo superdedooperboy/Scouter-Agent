@@ -11,6 +11,8 @@
 Round 2 (below): the recorded SSH session decides, an unsaved or mid-lookup pause, CBOM references built
 from redacted paths, and a bounded truncation notice. Round 3: an SSH connection is tied to the process
 INSTANCE that made it (time window / start time), and overlapping Pause / Resume requests are serialized.
+Round 4: every Host / Match policy that could apply is judged against the server, and a destination row
+never borrows 'verified' from part of its traffic (connections with no pid, sessions past the cap).
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -482,6 +484,107 @@ class TruncationNoticeIsBounded(unittest.TestCase):
     def test_long_nested_keys_are_cut(self):
         ev = agent.alert_evidence({"detail": {"env": {"K" * 5000: "v"}}})
         self.assertEqual([len(k) for k in ev["env"]], [agent.ALERT_EVIDENCE_KEY_CAP])
+
+
+# ---------------------------------------------------------------------------- round 4
+LEGACY_PQ = ["sntrup761x25519-sha512", "curve25519-sha256"]      # also 'pq', but not what the server offers
+
+
+def ssh_dest():
+    return {"kind": "ssh", "ip": "203.0.113.5", "port": 22}
+
+
+class EveryHostPolicyIsJudgedAgainstTheServer(unittest.TestCase):
+    """Round 4, P1a: the check compared policy LABELS. A Host block that is also 'pq' but shares only a
+    classical algorithm with the server went unnoticed, and the row read 'protected / verified'."""
+
+    def _judge(self, overrides):
+        inv = dict(SSH_INV, client=dict(SYSTEM, overrides=overrides))
+        client = refine(inv, user="alice", cmdline="ssh target.example")
+        return client, agent.pqc_outcome(ssh_dest(), SSH_SERVER, client)
+
+    def test_a_same_label_override_that_negotiates_classical_withholds_verified(self):
+        """The auditor's fixture: both policies count as 'pq'; only the global one shares a PQ algorithm
+        with the server, the Host block would pick X25519."""
+        ov = {"verdict": "pq", "scope": "Host legacy", "source": "/etc/ssh/ssh_config:9", "kex": LEGACY_PQ}
+        client, o = self._judge([ov])
+        self.assertEqual((o["outcome"], o["confidence"]), ("protected", "expected"))
+        self.assertIn("Host legacy block would negotiate curve25519-sha256", o["note"])
+
+    def test_an_override_with_no_common_algorithm_is_named(self):
+        ov = {"verdict": "pq", "scope": "Match host *.lab", "source": "x:2", "kex": ["sntrup761x25519-sha512"]}
+        _, o = self._judge([ov])
+        self.assertEqual(o["confidence"], "expected")
+        self.assertIn("no key exchange in common", o["note"])
+
+    def test_a_different_list_that_negotiates_the_same_keeps_verified(self):
+        """Precision: a block that differs on paper but lands on the same algorithm with THIS server
+        can't change the answer, so it doesn't cost 'verified' (the old label check would have, had the
+        labels differed)."""
+        ov = {"verdict": "classical-preferred", "scope": "Host x", "source": "x:3",
+              "kex": ["mlkem768x25519-sha256"]}
+        _, o = self._judge([ov])
+        self.assertEqual((o["outcome"], o["confidence"]), ("protected", "verified"))
+
+    def test_a_block_after_the_global_value_is_shadowed(self):
+        """ssh keeps the first value it reads, so a Host block AFTER a global KexAlgorithms never applies;
+        one BEFORE it does."""
+        glob = ("/etc/ssh/ssh_config", 1, "kexalgorithms", "mlkem768x25519-sha256,curve25519-sha256")
+        host = [("/etc/ssh/ssh_config", 5, "host", "legacy"),
+                ("/etc/ssh/ssh_config", 6, "kexalgorithms", ",".join(LEGACY_PQ))]
+        default = agent.pqc_ssh_default_kex("10.0")
+        after = agent.pqc_ssh_effective([glob] + host, default)
+        self.assertTrue(after["overrides"][0]["shadowed"])
+        self.assertEqual(after["overrides"][0]["kex"], LEGACY_PQ)
+        _, o = self._judge(after["overrides"])
+        self.assertEqual(o["confidence"], "verified")
+        before = agent.pqc_ssh_effective(host + [("/etc/ssh/ssh_config", 8, "host", "*"),
+                                                 ("/etc/ssh/ssh_config", 9) + glob[2:]], default)
+        self.assertFalse(before["overrides"][0]["shadowed"])
+        _, o = self._judge(before["overrides"])
+        self.assertEqual(o["confidence"], "expected")
+
+    def test_a_command_line_kex_still_beats_every_block(self):
+        ov = {"verdict": "pq", "scope": "Host legacy", "source": "x:1", "kex": LEGACY_PQ}
+        inv = dict(SSH_INV, client=dict(SYSTEM, overrides=[ov]))
+        client = refine(inv, user="alice", cmdline="ssh -o KexAlgorithms=mlkem768x25519-sha256 legacy")
+        self.assertNotIn("alternatives", client)
+        self.assertEqual(agent.pqc_outcome(ssh_dest(), SSH_SERVER, client)["confidence"], "verified")
+
+
+class TheRowCoversAllItsTraffic(unittest.TestCase):
+    """Round 4, P1b: rows with no pid counted toward the destination's traffic but not its attribution,
+    so 1 identified session made all 81 observations 'protected / verified'. Sessions past the 20-session
+    cap were dropped the same way."""
+
+    _exposure = SshJudgesTheRecordedSession._exposure                  # same fixtures, without re-running
+    _row = staticmethod(SshJudgesTheRecordedSession._row)               # the round-3 tests
+    _proc = staticmethod(SshJudgesTheRecordedSession._proc)
+
+    def test_unattributed_observations_withhold_verified(self):
+        """The auditor's fixture: 1 attributed observation, 80 with no pid."""
+        rows = [self._row(200), dict(self._row(None), times_seen=80)]
+        (r,) = self._exposure(rows, {200: self._proc(PQ_CMD)})
+        self.assertEqual(r["volume"], 81)
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "expected"))
+        self.assertIn("80 of 81 connections", r["note"])
+
+    def test_every_observation_attributed_stays_verified(self):
+        (r,) = self._exposure([self._row(200)], {200: self._proc(PQ_CMD)})
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "verified"))
+
+    def test_sessions_past_the_cap_withhold_verified(self):
+        pids = list(range(1000, 1000 + agent.PQC_SSH_PIDS_CAP + 5))
+        procs = {p: self._proc(PQ_CMD) for p in pids}
+        (r,) = self._exposure([self._row(p) for p in pids], procs)
+        self.assertEqual(r["confidence"], "expected")
+        self.assertIn("only the latest %d of its %d sessions" % (agent.PQC_SSH_PIDS_CAP, len(pids)), r["note"])
+        r = agent.pqc_ssh_refine_for_pids(dict(BASE), SSH_INV, "/usr/bin/ssh",
+                                          [(p, time.time() - 600, time.time() - 60) for p in pids],
+                                          {p: dict(v, start=time.time() - 1200) for p, v in procs.items()},
+                                          home_of=lambda u: "/Users/" + u)
+        self.assertEqual(r["confidence"], "medium")
+        self.assertIn("sessions were checked", r["doubt"])
 
 
 if __name__ == "__main__":

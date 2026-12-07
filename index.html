@@ -464,6 +464,22 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .tsub button.on{color:var(--txt);background:var(--chip);border-color:var(--accent)}
   .tabs button:focus-visible,.tsub button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   @media (prefers-reduced-motion:reduce){.tabs button .tgcaret{transition:none}}
+  /* Tab bar in the phone's style (the phone layout overrides all of this under html.phone): each group
+     and standalone tab shows the same icon as the phone's bottom bar or More sheet, the open one is
+     marked by an accent bar beneath it, and the tabs inside a group are pills, as on the phone. */
+  .tabs{gap:2px}
+  .tabs button{display:inline-flex;align-items:center;gap:7px;position:relative;background:transparent;
+    border:1px solid transparent;color:var(--muted);padding:6px 11px 7px;border-radius:9px;font-weight:650}
+  .tabs button:hover{color:var(--txt);background:var(--lift)}
+  .tabs button .tico{width:17px;height:17px;flex:0 0 auto}
+  .tabs button.on{background:var(--chip);color:var(--accent);border-color:var(--line)}
+  .tabs button.on::after{content:"";position:absolute;left:20%;right:20%;bottom:-1px;height:3px;
+    border-radius:3px 3px 0 0;background:var(--accent)}
+  .tabs button .tabbadge{margin-left:0}
+  .tsub{gap:6px;padding:0;border:none;background:none}
+  .tsub button{padding:4px 13px;border-radius:16px;background:var(--chip);border:1px solid var(--line);color:var(--muted)}
+  .tsub button:hover{color:var(--txt);background:var(--chip);border-color:var(--muted)}
+  .tsub button.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
   .btn{background:var(--chip);color:var(--txt);border:1px solid var(--line);border-radius:7px;
     padding:6px 11px;cursor:pointer;font-size:12px;font-weight:600}
   .btn:hover{border-color:var(--accent)}
@@ -527,6 +543,10 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   /* details panel */
   #detail .empty{color:var(--muted);font-size:12.5px;margin-top:20px;text-align:center}
   .dhead{display:flex;align-items:center;gap:9px;margin-bottom:4px}
+  .dsubj{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--muted);margin:-2px 0 3px;word-break:break-all}
+  .atbl .ahead{font-weight:650;line-height:1.3;min-width:200px}
+  .atbl .asubj{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+    font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all;margin:1px 0 2px}
   .dhead .dt{flex:1;overflow:hidden;text-overflow:ellipsis}
   .dclose{flex:0 0 auto;background:var(--chip);border:1px solid var(--line);color:var(--muted);
     border-radius:6px;width:24px;height:24px;cursor:pointer;font-size:13px;line-height:1}
@@ -811,6 +831,10 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .lrow .lsev{margin-left:auto;font-size:9.5px;text-transform:uppercase;letter-spacing:.3px;flex:0 0 auto}
   .lrow .lcmd{font-family:ui-monospace,Menlo,monospace;font-size:10px;color:var(--muted);
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+  .lcx.more{cursor:pointer}
+  .lcx.more::before{content:"\25B8\00a0";color:var(--accent)}
+  .lcx.open{white-space:pre-wrap!important;word-break:break-all;overflow:visible!important;text-overflow:clip!important}
+  .lcx.open::before{content:"\25BE\00a0"}
   .lrow.gone{opacity:.5;cursor:default;font-style:italic}
   .lrow.gone .lname{font-style:italic}
   /* ATT&CK coverage matrix */
@@ -1033,6 +1057,7 @@ html.phone .atoolbar{gap:6px 14px}
 html.phone .atoolbar .hint{display:none}
 html.phone #alerts .atbl,html.phone .atbl tbody{display:block;width:100%;min-width:0}
 html.phone .atbl thead{display:none}
+html.phone .atbl .ahead{min-width:0}
 html.phone .atbl tr.arow{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:7px 10px;
   padding:11px 12px;margin:0 0 9px;border:1px solid var(--line);border-left:4px solid var(--line);border-radius:12px;background:var(--panel)}
 html.phone .atbl tr.arow[data-sev=critical]{border-left-color:var(--sev-critical)}
@@ -1137,12 +1162,12 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
     <div class="grow"></div>
     <nav class="tabnav" aria-label="Views">
     <div class="tabs" role="tablist">
-      <button id="tgDR" class="tgroup on" onclick="showGroup('dr')" aria-controls="tsubDR">Detection &amp; Response<span id="tgBadgeDR" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
-      <button id="tgDETH" class="tgroup" onclick="showGroup('deth')" aria-controls="tsubDETH" title="Detection Engineering &amp; Threat Hunting">DE&amp;TH<span id="tgBadgeDETH" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
-      <button id="tgEXP" class="tgroup" onclick="showGroup('exp')" aria-controls="tsubEXP">Exposure Management<span id="tgBadgeEXP" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
-      <button id="tgTI" class="tgroup" onclick="showGroup('ti')" aria-controls="tsubTI">Threat Intelligence<span id="tgBadgeTI" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
-      <button id="tabSensors" onclick="showTab('sensors')">Sensor Health<span id="senBadge" class="tabbadge" style="display:none"></span></button>
-      <button id="tabMetrics" onclick="showTab('metrics')">Metrics</button>
+      <button id="tgDR" class="tgroup on" onclick="showGroup('dr')" aria-controls="tsubDR"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="M12 8v5"/><circle cx="12" cy="16" r=".6" fill="currentColor"/></svg>Detection &amp; Response<span id="tgBadgeDR" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgDETH" class="tgroup" onclick="showGroup('deth')" aria-controls="tsubDETH" title="Detection Engineering &amp; Threat Hunting"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>DE&amp;TH<span id="tgBadgeDETH" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgEXP" class="tgroup" onclick="showGroup('exp')" aria-controls="tsubEXP"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 12L19 5"/><path d="M20.5 12A8.5 8.5 0 1 1 12 3.5"/><path d="M16.2 12A4.2 4.2 0 1 1 12 7.8"/></svg>Exposure Management<span id="tgBadgeEXP" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tgTI" class="tgroup" onclick="showGroup('ti')" aria-controls="tsubTI"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"/></svg>Threat Intelligence<span id="tgBadgeTI" class="tabbadge" style="display:none"></span><span class="tgcaret">▾</span></button>
+      <button id="tabSensors" onclick="showTab('sensors')"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg>Sensor Health<span id="senBadge" class="tabbadge" style="display:none"></span></button>
+      <button id="tabMetrics" onclick="showTab('metrics')"><svg class="tico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Metrics</button>
     </div>
     <!-- Constituent tabs of the selected group; standalone tabs (Sensor Health, Metrics) have none. -->
     <div class="subtabs" id="subtabs">
@@ -1451,7 +1476,7 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
       </div>
       <div id="huntResults"><div class="hint">Pick a canned hunt above, or write a SELECT against the history tables, then Run (⌘/Ctrl+Enter).</div></div>
     </div>
-    <div id="detections"></div>
+    <div id="detections"><div id="detInsights"></div><div id="detRules"></div></div>
     <div id="response"></div>
     <div id="sensors"></div>
     <div id="timeline"></div>
@@ -2154,6 +2179,26 @@ function anchorPidFor(id,n,det){
   }
   return null;
 }
+// Command lines in a lineage view: one line, cut with an ellipsis (hover shows it all). A cut one gets a
+// ▸ and clicking it shows the whole command line, wrapped; clicking again folds it. Kept across live
+// refreshes, and a click on it never opens the row's process.
+const lcxOpen=new Set();
+function lcxHTML(cmd, pid, cls, style){
+  const k=(pid!=null?pid:'')+'|'+cmd.length+'|'+cmd.slice(0,80), open=lcxOpen.has(k);
+  return `<div class="${cls||''} lcx${open?' more open':''}"${style?` style="${style}"`:''} title="${esc(cmd)}" data-k="${esc(k)}" onclick="lcxToggle(event,this)">${esc(cmd)}</div>`;
+}
+function lcxToggle(ev, el){
+  if(!el.classList.contains('more')) return;          // nothing cut off: the row's own click applies
+  ev.stopPropagation();
+  const k=el.dataset.k;
+  if(lcxOpen.has(k)) lcxOpen.delete(k); else lcxOpen.add(k);
+  el.classList.toggle('open', lcxOpen.has(k));
+}
+function lcxMark(root){
+  (root||document).querySelectorAll('.lcx').forEach(el=>{
+    if(el.classList.contains('open') || el.scrollWidth>el.clientWidth+1) el.classList.add('more');
+  });
+}
 function lineageRow(r, depth, opts){
   opts=opts||{};
   const d=r.data, det=d.detail||{}, col=SEV_COLOR[d.severity]||SEV_COLOR.info;
@@ -2166,7 +2211,7 @@ function lineageRow(r, depth, opts){
     <div class="lbody">
       <div class="lline1"><span class="lname">${esc(d.label)}</span><span class="lpid">${esc(pid)}</span>
         ${d.severity&&d.severity!=='info'?`<span class="lsev" style="color:${col}">${esc(d.severity)}</span>`:''}</div>
-      ${cmd?`<div class="lcmd" title="${esc(cmd).replace(/"/g,'&quot;')}">${esc(cmd)}</div>`:''}
+      ${cmd?lcxHTML(cmd, det.pid, 'lcmd'):''}
     </div></div>`;
 }
 function lineageGoneRow(ppid, name, depth){
@@ -2226,7 +2271,7 @@ function lineagePersistedSection(n, det){
       <div class="lbody">
         <div class="lline1"><span class="lname">${esc(r.name)}</span><span class="lpid">${esc(pid)}</span>
           ${r.sev&&r.sev!=='info'?`<span class="lsev" style="color:${col}">${esc(r.sev)}</span>`:''}</div>
-        ${cmd?`<div class="lcmd" title="${esc(cmd).replace(/"/g,'&quot;')}">${esc(cmd)}</div>`:''}
+        ${cmd?lcxHTML(cmd, r.pid, 'lcmd'):''}
       </div></div>`;
   });
   const note = (n.type!=='process')
@@ -2269,6 +2314,7 @@ function renderDetail(id){
   let n,d,det,trv,historical=false,lastSeen=null,fromCase=false;
   if(liveN){
     n={type:liveN.type,sev:liveN.sev,label:liveN.label,score:liveN.score,
+       headline:(liveN.data&&liveN.data.headline)||null,
        suppressed:!!(liveN.data&&liveN.data.suppressed),
        base_severity:(liveN.data&&liveN.data.base_severity)||null,
        effSev:(liveN.data&&liveN.data.effective_severity)||null,
@@ -2288,13 +2334,14 @@ function renderDetail(id){
     }
     const src=a||cap;
     n={type:src.type,sev:src.severity,label:src.label,score:src.score,
+       headline:headlineOf(src.headline, src.label, src.detail),
        suppressed:!!src.suppressed, base_severity:src.base_severity||null, suppression:src.suppression||null};
     d={reasons:src.reasons||[]}; det=src.detail||{};
     trv={status:src.triage_status||'open',substatus:src.triage_substatus,note:src.triage_note};
     historical=true; lastSeen=src.last_seen; fromCase=!a;
   }
-  let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.label)}">${esc(n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert(${jsq(id)})">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
-            <div class="dtype">${esc(n.type)} · score ${n.score}${historical?` · <span style="color:var(--muted)">${fromCase?'from the investigation record':'historical'} · last seen ${esc(timeAgo(lastSeen))}</span>`:''}</div>`;
+  let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.headline||n.label)}">${esc(n.headline||n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert(${jsq(id)})">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
+            ${(n.headline&&n.headline!==n.label)?`<div class="dsubj" title="${esc(n.label)}">${esc(n.label)}</div>`:''}<div class="dtype">${esc(n.type)} · score ${n.score}${historical?` · <span style="color:var(--muted)">${fromCase?'from the investigation record':'historical'} · last seen ${esc(timeAgo(lastSeen))}</span>`:''}</div>`;
   if(fromCase) html+='<div class="hint" style="margin:4px 0">\ud83d\uddc2 This alert is no longer live and has aged out of the alert store. '+
     'Shown from the snapshot the investigation kept when it was added.</div>';
   if(n.suppressed){
@@ -2530,6 +2577,7 @@ function renderDetail(id){
   html+='<div id="alLife"></div>';   // per-alert metrics + action audit log (filled async)
   host.innerHTML=html;
   decorateCopy(host);
+  lcxMark(host);
   if(_respTgts.length) respLoadStatus(_respTgts);
   alLoadHistory(id);
 }
@@ -2929,6 +2977,13 @@ function timeAgo(sec){
   if(s<60)return s+'s ago'; if(s<3600)return Math.floor(s/60)+'m ago';
   if(s<86400)return Math.floor(s/3600)+'h ago'; return Math.floor(s/86400)+'d ago';
 }
+// What an alert is about. The agent sends `headline` (from the alert's rule, reasons and ATT&CK
+// technique); the label stays as the subject it fired on. Fallback for records without one.
+function headlineOf(h, label, detail){
+  if(h) return h;
+  const hits=(detail&&detail.rule_hits)||[];
+  return (hits[0]&&hits[0].name)||label||'';
+}
 function alertItems(){
   // normalize live (current snapshot) + historical (DB) into one shape, live wins on id.
   // Historical alerts are ALWAYS included now — an open/investigating alert persists in the
@@ -2939,7 +2994,7 @@ function alertItems(){
   const live=[...R.values()].filter(n=>n.sev!=='info' || (n.data&&n.data.suppressed)).map(n=>{
     const sup=!!(n.data&&n.data.suppressed);
     return {id:n.id, sev: sup ? (n.data.base_severity||'low') : n.sev, score:n.score, type:n.type,
-      label:n.label, reasons:n.data.reasons||[], triage:triageOf(n), historical:false,
+      label:n.label, headline:headlineOf(n.data&&n.data.headline, n.label, n.data&&n.data.detail), reasons:n.data.reasons||[], triage:triageOf(n), historical:false,
       firstSeen:fsMap.get(n.id), suppressed:sup, suppression:(n.data&&n.data.suppression)||null,
       effSev: (n.data&&!sup) ? (n.data.effective_severity||null) : null,
       vuln: (n.data&&n.data.detail&&n.data.detail.vuln_context)||null};
@@ -2947,6 +3002,7 @@ function alertItems(){
   const liveIds=new Set(live.map(i=>i.id));
   const hist=(histAlerts||[]).filter(a=>!liveIds.has(a.node_id)).map(a=>({
     id:a.node_id, sev:a.severity, score:a.score, type:a.type, label:a.label,
+    headline:headlineOf(a.headline, a.label, a.detail),
     reasons:a.reasons||[],
     triage:{status:a.triage_status||'open', substatus:a.triage_substatus, note:a.triage_note},
     historical:true, lastSeen:a.last_seen, firstSeen:a.first_seen,
@@ -3019,7 +3075,7 @@ function renderAlerts(){
     else if(key==='sev'){av=SEVS.indexOf(a.effSev||a.sev);bv=SEVS.indexOf(b.effSev||b.sev);}
     else if(key==='type'){av=a.type;bv=b.type;}
     else if(key==='time'){av=a.firstSeen||0;bv=b.firstSeen||0;}
-    else {av=a.label.toLowerCase();bv=b.label.toLowerCase();}
+    else {av=(a.headline||a.label).toLowerCase();bv=(b.headline||b.label).toLowerCase();}
     return av<bv?-1*sortDir:av>bv?1*sortDir:0;
   });
   lastAlertRowIds=rows.map(i=>i.id);
@@ -3027,7 +3083,7 @@ function renderAlerts(){
   const th=(k,l)=>`<th onclick="setSort(${jsq(k)})">${l}${sortKey===k?(sortDir<0?' ▾':' ▴'):''}</th>`;
   let h=toolbar+'<table class="atbl"><thead><tr>'+
     `<th class="cbcol"><input type="checkbox" title="Select all" ${allSel?'checked':''} onchange="toggleAlertSelAll(this.checked)"></th>`+
-    th('sev','Sev')+th('score','Score')+th('type','Type')+th('label','Item')+th('time','Generated (UTC)')+'<th>Why (top reasons · MITRE)</th><th>Status / action</th></tr></thead><tbody>';
+    th('sev','Sev')+th('score','Score')+th('type','Type')+th('label','Alert')+th('time','Generated (UTC)')+'<th>Why (top reasons · MITRE)</th><th>Status / action</th></tr></thead><tbody>';
   for(const i of rows.slice(0, alertShowN)){
     const reasons=(i.reasons||[]).slice(0,3).map(r=>(r.mitre?`<b style="color:var(--accent)">${esc(r.mitre)}</b> `:'')+esc(r.text)).join('<br>');
     const histBadge = i.historical ? `<span class="tbadge gone" title="This node is no longer live — last seen ${esc(timeAgo(i.lastSeen))}">⊘ inactive · ${esc(timeAgo(i.lastSeen))}</span>` : '';
@@ -3036,7 +3092,7 @@ function renderAlerts(){
       <td>${sevCell(i)}</td>
       <td class="val">${i.score}</td>
       <td class="typetag">${esc(i.type)}</td>
-      <td>${esc(i.label)} ${triageBadge(i.triage)}${histBadge}${i.suppressed?suppressBadgeHTML(i):''}</td>
+      <td><div class="ahead">${esc(i.headline||i.label)}</div>${(i.headline&&i.headline!==i.label)?`<span class="asubj" title="${esc(i.label)}">${esc(i.label)}</span>`:''}${triageBadge(i.triage)}${histBadge}${i.suppressed?suppressBadgeHTML(i):''}</td>
       <td class="val" style="white-space:nowrap;color:var(--muted)">${esc(fmtUTC(i.firstSeen))}</td>
       <td>${reasons||'<span class="typetag">—</span>'}</td>
       <td>${i.suppressed
@@ -3491,7 +3547,7 @@ function showTab(t){
   if(t==='alerts'){ alertShowN=100; renderAlerts(); fetchHistAlerts(); }   // refresh persisted alert states/counts
   if(t==='tree') renderTree();
   if(t==='hunt'){ openHunt(); aiHuntBarSync(); if(huntSelIdx!=null) renderHuntDetail(huntSelIdx); else renderDetailPlaceholder(); }
-  if(t==='detections'){ detSel=null; openDetections(); detRulePlaceholder(); }
+  if(t==='detections'){ detSel=null; openDetections(); detRulePlaceholder(); renderDetInsights(); }
   if(t==='response') openResponsePlaybook();
   if(t==='sensors') renderSensors();
   if(t==='timeline') openTimeline();
@@ -4458,12 +4514,12 @@ function renderMetrics(){
         `</div></div>`;
     }).join('')+'</div>';
     if(!d.alerts) h+='<div class="hint" style="margin-top:8px">No alerts with lifecycle data yet. Metrics populate as alerts are generated, triaged, and acted on.</div>';
-    h+=`<div id="metFidelityWrap" style="margin-top:24px"></div>`;
+    h+=`<div data-ins="fid" style="margin-top:24px"></div>`;
     if(Array.isArray(d.flows)&&d.flows.length){
       h+=`<h2 style="margin-top:22px">Detection flow</h2>`+
-         `<div id="metFlowCtl" style="margin-bottom:8px"></div>`+
-         `<div id="metFlowDesc" class="hint" style="margin-bottom:10px"></div>`+
-         `<div id="metFlow" style="width:100%"></div>`;
+         `<div data-ins="flowctl" style="margin-bottom:8px"></div>`+
+         `<div data-ins="flowdesc" class="hint" style="margin-bottom:10px"></div>`+
+         `<div data-ins="flow" style="width:100%"></div>`;
     }
     box.innerHTML=h;
     renderFidelity();
@@ -4471,6 +4527,36 @@ function renderMetrics(){
   }).catch(e=>{ box.innerHTML='<div class="empty-big">Error loading metrics: '+esc(''+e)+'</div>'; });
 }
 
+// The Detections tab opens with the same detection-quality views as Metrics (Noisy detections, then
+// Detection flow), above the rules. Both tabs draw them through insEl(), which looks inside whichever
+// of the two is open, so one set of drawing code serves both. Collapsible; the choice is remembered.
+function insEl(k){
+  const root=document.getElementById(currentTab==='detections'?'detInsights':'metrics');
+  return root?root.querySelector('[data-ins="'+k+'"]'):null;
+}
+let detInsOpen=true; try{ detInsOpen=localStorage.getItem('detInsightsOpen')!=='0'; }catch(e){}
+function detInsToggle(){ detInsOpen=!detInsOpen; try{ localStorage.setItem('detInsightsOpen',detInsOpen?'1':'0'); }catch(e){} renderDetInsights(); }
+function renderDetInsights(){
+  const box=document.getElementById('detInsights'); if(!box) return;
+  const head='<div class="drsec"><h3 style="cursor:pointer;user-select:none" onclick="detInsToggle()">'+(detInsOpen?'▾':'▸')+
+    ' Detection quality <span style="text-transform:none;font-weight:400">— noisy detections and detection flow, also on Metrics</span></h3>';
+  if(!detInsOpen){ box.innerHTML=head+'</div>'; return; }
+  box.innerHTML=head+'<div data-ins="fid"><div class="hint">Loading…</div></div><div data-ins="flowwrap"></div></div>';
+  renderFidelity();
+  fetch('/api/metrics').then(r=>r.json()).then(d=>{
+    const w=insEl('flowwrap'); if(!w||currentTab!=='detections') return;
+    if(Array.isArray(d.flows)&&d.flows.length){
+      w.innerHTML='<h2 style="margin-top:22px">Detection flow</h2><div data-ins="flowctl" style="margin-bottom:8px"></div>'+
+        '<div data-ins="flowdesc" class="hint" style="margin-bottom:10px"></div><div data-ins="flow" style="width:100%"></div>';
+      metFlows=d.flows; metFlowRender();
+    } else w.innerHTML='';
+  }).catch(()=>{});
+}
+// Bring the rules (and an editor opened at their top) into view, below the detection-quality views.
+function detScrollRules(){
+  const c=document.getElementById('detections'), r=document.getElementById('detRules'); if(!c) return;
+  c.scrollTop = r ? Math.max(0, c.scrollTop + r.getBoundingClientRect().top - c.getBoundingClientRect().top) : 0;
+}
 // ---- Noisy-detection (fidelity) view: rank detections by benign/FP noise over day/week/month ----
 let fidWindow='week';
 const FID_CONF={1:'weak',2:'probable',3:'strong',4:'certain'};
@@ -4479,12 +4565,12 @@ const FID_SRC={'threat-intel':'threat-intel','live-rule':'built-in rule','custom
 const FID_SPANLBL={day:'in the last 24 hours',week:'in the last 7 days',month:'in the last 30 days'};
 function renderFidelity(win){
   if(win) fidWindow=win;
-  const wrap=document.getElementById('metFidelityWrap'); if(!wrap) return;
+  const wrap=insEl('fid'); if(!wrap) return;
   fetch('/api/detection-fidelity?window='+encodeURIComponent(fidWindow)).then(r=>r.json()).then(fidDraw)
     .catch(()=>{ wrap.innerHTML='<h2 style="margin:0 0 6px">Noisy detections</h2><div class="hint">Could not load detection fidelity.</div>'; });
 }
 function fidDraw(d){
-  const wrap=document.getElementById('metFidelityWrap'); if(!wrap) return;
+  const wrap=insEl('fid'); if(!wrap) return;
   const dets=(d&&d.detections)||[];
   const tabs=['day','week','month'].map(w=>`<button class="btn${w===fidWindow?' pri':''}" onclick="renderFidelity(${jsq(w)})">${w[0].toUpperCase()+w.slice(1)}</button>`).join('');
   let h=`<h2 style="margin:0 0 4px">Noisy detections</h2>`+
@@ -4666,8 +4752,8 @@ function metFlowPlaceholder(title,msg){
 }
 function metFlowPick(id){ metFlowSel=id; try{localStorage.setItem('metFlowSel',id);}catch(e){} metFlowRender(); }
 function metFlowRender(){
-  const ctl=document.getElementById('metFlowCtl'), desc=document.getElementById('metFlowDesc'),
-        host=document.getElementById('metFlow');
+  const ctl=insEl('flowctl'), desc=insEl('flowdesc'),
+        host=insEl('flow');
   if(!host) return;
   const byId={}; metFlows.forEach(f=>{byId[f.id]=f;});
   const defs=FLOW_DEFS.filter(fd=>byId[fd.id]);
@@ -4689,7 +4775,7 @@ function metFlowRender(){
   drawMetricFlow(byId[sel],def);
 }
 function drawMetricFlow(fl,def){
-  const host=document.getElementById('metFlow'); if(!host) return;
+  const host=insEl('flow'); if(!host) return;
   const cols=fl.columns||[], links=fl.links||[], total=fl.total||0, meta=fl.meta||null;
   if(!total||!cols.length){ host.innerHTML=metFlowPlaceholder('Nothing to chart here',def.empty); return; }
   const W=880,H=400,T=44,B=16,NW=14,GAP=9,plot=H-T-B;
@@ -5203,7 +5289,7 @@ function obEnsureAttack(){
 }
 function obAfter(cond, fn, tries){ tries=(tries==null)?25:tries; if(cond()){fn();return;} if(tries<=0)return; setTimeout(()=>obAfter(cond,fn,tries-1),60); }
 function obNodeText(n){ const d=n.detail||{};
-  return [n.label,n.id,d.exe,d.cmdline,d.raddr,d.rport,d.path,d.program,d.user,d.label,d.name].filter(Boolean).join(' ').toLowerCase(); }
+  return [n.headline,n.label,n.id,d.exe,d.cmdline,d.raddr,d.rport,d.path,d.program,d.user,d.label,d.name].filter(Boolean).join(' ').toLowerCase(); }
 // rank: 0 = prefix hit, 1 = word-boundary hit, 2 = substring, -1 = miss
 function obRank(text, q){ const i=text.indexOf(q); if(i<0) return -1; if(i===0) return 0; return /[\s:/._\-]/.test(text[i-1])?1:2; }
 function obOnInput(){
@@ -5220,9 +5306,9 @@ function obOnInput(){
     const liveIds=new Set((raw.nodes||[]).map(n=>n.id));
     const al=[];
     for(const a of (histAlerts||[])){ if(liveIds.has(a.node_id)) continue;
-      const r=obRank((String(a.label||'')+' '+String(a.node_id||'')).toLowerCase(), q); if(r>=0) al.push([r,a]); }
+      const r=obRank((String(a.headline||'')+' '+String(a.label||'')+' '+String(a.node_id||'')).toLowerCase(), q); if(r>=0) al.push([r,a]); }
     al.sort((a,b)=>a[0]-b[0]).slice(0,6).forEach(([,a])=>items.push({group:'Alerts',
-      tag:(a.node_id||'').split(':')[0]||'alert', sev:a.severity, title:a.label||a.node_id,
+      tag:(a.node_id||'').split(':')[0]||'alert', sev:a.severity, title:a.headline||a.label||a.node_id,
       sub:'historical · '+(a.triage_status||'open'), act:()=>{ obClose(); showTab('alerts'); selectAlert(a.node_id); }}));
     // 3) ATT&CK techniques
     if(attackData){ const tq=[];
@@ -5753,7 +5839,7 @@ const DET_TYPES=['any','process','remote','listen','job','download','file','auth
 function openDetections(){ detLoad(); pbEnsureLoaded(()=>{ if(currentTab==='detections' && detSel) detViewRule(detSel.source, detSel.idx); }); }
 function detLoad(cb){
   fetch('/api/rules').then(r=>r.json()).then(d=>{ detData=Object.assign({node_rules:[],sql_rules:[],sql_status:{},fields:{},ops:[]},d); applyRuleExpl(d); renderDetections(); if(typeof cb==='function') cb(); })
-    .catch(()=>{ document.getElementById('detections').innerHTML='<div class="empty-big">Could not load rules.</div>'; });
+    .catch(()=>{ document.getElementById('detRules').innerHTML='<div class="empty-big">Could not load rules.</div>'; });
 }
 function detPersist(){
   return fetch('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -5815,11 +5901,11 @@ function aiDetGenerate(){
     if(!parsed){ aiDetState={msg:'✕ could not parse the AI output as a detection — try rephrasing',col:'var(--sev-high)'}; renderDetections(); return; }
     detSel=null; detEdit={kind:parsed.kind,idx:-1,rule:parsed.rule};
     aiDetState={msg:'✓ drafted a '+(parsed.kind==='sql'?'SQL detection':'live rule')+(res.model_label?' · '+res.model_label:'')+' — review, Test, then Save (nothing is live until you Save)',col:'var(--good)'};
-    renderDetections(); document.getElementById('detections').scrollTop=0;
+    renderDetections(); detScrollRules();
   });
 }
 function renderDetections(){
-  const host=document.getElementById('detections');
+  const host=document.getElementById('detRules');
   let h='<div style="display:flex;justify-content:flex-end;margin-bottom:6px"><button class="btn" style="padding:3px 11px;font-size:11px" onclick="suppressOpenManage()">🔕 Suppressions</button></div>';
   h+='<div class="hint" style="margin:2px 0 10px"><b>Live rules</b> match each snapshot node and flag it with your severity + MITRE. <b>SQL detections</b> run a read-only query over the history DB and fire when it returns rows. <b>Suppressions</b> (🔕) silence alerts matching key/value patterns. Changes apply on the next snapshot.</div>';
   if(aiAvailable()){
@@ -5991,7 +6077,7 @@ function detDuplicateFrom(source, idx){
   const kind = (source==='sql'||source==='meshsql') ? 'sql' : 'node';
   if(kind==='node' && !(copy.conditions&&copy.conditions.length)) copy.conditions=[{field:'',op:'eq',value:''}];
   detSel=null; detEdit={kind, idx:-1, rule:copy};
-  renderDetections(); detRulePlaceholder(); document.getElementById('detections').scrollTop=0;
+  renderDetections(); detRulePlaceholder(); detScrollRules();
 }
 function detNew(kind,idx){
   detSel=null;
@@ -5999,7 +6085,7 @@ function detNew(kind,idx){
   else { const src=(kind==='node'?detData.node_rules:detData.sql_rules)[idx];
     detEdit={kind,idx,rule:JSON.parse(JSON.stringify(src))};
     if(kind==='node'&&!(detEdit.rule.conditions||[]).length) detEdit.rule.conditions=[{field:'',op:'eq',value:''}]; }
-  renderDetections(); document.getElementById('detections').scrollTop=0;
+  renderDetections(); detScrollRules();
 }
 function detEditorHTML(){
   const r=detEdit.rule, kind=detEdit.kind;
@@ -6351,8 +6437,10 @@ function incidentCard(c){
   const pinned=new Set(c.manual_members||[]);
   const members=(c.members||[]).map(mid=>{
     const lbl=(c.member_labels&&c.member_labels[mid])||mid;
+    const _ln=R.get(mid), _ha=histIndex.get(mid);
+    const hl=(_ln&&_ln.data&&_ln.data.headline)||(_ha&&_ha.headline)||'';
     const pin=pinned.has(mid)?' <span class="incpin" title="Manually pinned to this investigation">\ud83d\udccc</span>':'';
-    return `<div class="incmem"><span style="cursor:pointer;flex:1" onclick="event.stopPropagation();selectAlert(${jsq(mid)})"><span class="typetag">${esc(String(mid).split(':')[0])}</span> ${esc(lbl)}${pin}</span>`+
+    return `<div class="incmem"><span style="cursor:pointer;flex:1" onclick="event.stopPropagation();selectAlert(${jsq(mid)})"><span class="typetag">${esc(String(mid).split(':')[0])}</span> ${hl&&hl!==lbl?`<b>${esc(hl)}</b> · `:''}${esc(lbl)}${pin}</span>`+
       `<span class="incx" title="Remove from case" onclick="event.stopPropagation();incRemoveMember(${jsq(c.id)},${jsq(mid)})">\u2715</span></div>`;
   }).join('') || '<span class="hint">no active members</span>';
   const titleTxt=c.title?esc(c.title):'';

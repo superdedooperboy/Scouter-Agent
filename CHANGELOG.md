@@ -136,9 +136,37 @@ agents, versioned independently.
     Linux) and runs the service on it. Each candidate passes the existing root-ownership check before
     it is ever run, so a user-writable Python is never executed as root. The installer says which
     Python it chose and why. `--keep-python` keeps the current one.
+- **Alert headlines.** Both agents and the Mesh. An alert's title now says what fired, in plain
+  English, with the process, address or job it fired on underneath. It used to show only that name,
+  so an alert read "Claude Helper (Renderer)" or "44.232.228.214:9243" and you had to open it to learn
+  why. Now it reads "Process name doesn't match its executable" or "Outbound connection on an uncommon
+  port".
+  - **Where the headline comes from:** a detection-library match uses the rule's name. Otherwise it
+    is the title of the alert's main reason (a threat-intel match first, else the strongest), then
+    the reason's ATT&CK technique name, then a general title for the kind of alert. It is never just
+    the bare name. Alerts whose names already describe the finding (AI-surface findings, DNS lookups,
+    host checks) keep them.
+  - It applies to alerts already in history, because it is worked out from each alert's own evidence.
+  - **Shown in:** the alert queue (sortable), the detail panel, investigation member lists and search.
+  - **Notifications:** Slack, Discord and the other chat targets lead with the headline. SIEM and
+    webhook records gain a `headline` field; `label` is unchanged.
+  - **Mesh:** agents send the headline with each alert. For an older agent, the Mesh works one out
+    from the first reason and technique it does send. The fleet alert tables, alert detail, search
+    and every notification target use it.
+- **Detection quality on the Detections tab.** Both agents and the Mesh. The Detections tab now opens
+  with the Noisy detections table and the Detection flow chart from Metrics, above the rules. Metrics
+  keeps them too. The section folds away, and the console remembers whether you folded it. Opening a
+  rule for editing scrolls to the rules, not to the top of the tab.
+- **Click to expand a command line in a process lineage.** Both agents and the Mesh. A command line
+  that doesn't fit shows a ▸; clicking it shows the whole command line, wrapped, and clicking again
+  folds it. Hovering still shows it in full. A click on it doesn't open that row's process, and an
+  expanded line stays expanded while the view refreshes.
 
 ### Changed
 
+- **The desktop tab bar looks like the phone's.** Both agents and the Mesh. Each tab group, Sensor Health
+  and Metrics show the same icon as on the phone, an accent bar marks the open one, and the tabs inside
+  a group are rounded pills. The phone layout is unchanged.
 - **Grouped console tabs.** Both agents. The tab bar had grown to 15 tabs, so they now sit in groups.
   Pick a group in the top row and its tabs open in a row underneath.
   - **Detection & Response:** Alerts, Investigations, Event Timeline, Process Tree, Authentications,
@@ -174,6 +202,10 @@ agents, versioned independently.
 
 ### Fixed
 
+- **A helper app whose path contains spaces was flagged as masquerading.** Both agents. Present in
+  earlier releases. The process-name check cut the command line at its first space, so a path such as
+  ".../Google Chrome Helper (Renderer)" was read as "Google" and flagged (T1036) whenever its signature
+  couldn't be confirmed. A command line that starts with the executable's full path now matches it.
 - **Security: Host data could break out of the console's HTML attributes.** Both agents. Present in
   earlier releases. The console's HTML escaper did not escape quotes, and about 100 inline handlers
   passed host data (alert and node ids, file paths, hashes, rule ids) inside JavaScript strings.

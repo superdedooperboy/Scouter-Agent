@@ -7441,7 +7441,7 @@ class AuthCollector:
                 reasons.append((f"Successful auth after {n} recent failures — possible brute-force",
                                 "T1110", 85))
         score = min(sum(w for _, _, w in reasons), 100)
-        return score, [{"text": t, "mitre": m} for t, m, _ in reasons]
+        return score, [{"text": t, "mitre": m, "weight": w} for t, m, w in reasons]
 
     # ---- main collection pass ----
     def _collect(self):
@@ -20813,6 +20813,7 @@ class HistoryDB:
                     d["detail"] = json.loads(d.get("detail") or "{}")
                 except ValueError:
                     d["detail"] = {}
+                d["headline"] = alert_headline(d.get("type"), d.get("label"), d["reasons"], d["detail"])
                 out.append(d)
             return out
         except Exception:  # noqa: BLE001
@@ -21170,6 +21171,205 @@ def reason(text, mitre=None, weight=0):
     return {"text": text, "mitre": mitre, "weight": weight}
 
 
+# >>> alert headline (shared: byte-identical in both agents, tests/test_alert_headline.py enforces it)
+# An alert's headline says WHAT fired, in plain English; its label stays as the subject it fired on (a
+# process name, an address, a job label). Worked out from the alert's own evidence, so it also applies to
+# alerts already stored in history:
+#   1. a detection-library match: the most severe rule's name
+#   2. a type whose label already states the finding (an AI-access finding, a DNS lookup, a config check)
+#   3. the lead reason's title from ALERT_REASON_TITLES: a threat-intel match first, else the heaviest
+#   4. the ATT&CK technique name of the lead reason
+#   5. a generic title for the node type, never the bare label
+# Each entry: (pattern matched at the start of a reason's text, title, flags). A title may use the
+# pattern's named group "x". Flags: "intel" leads over heavier reasons; "skip" is a note about a response
+# or suppression and never leads.
+ALERT_REASON_TITLES = [
+    # detection library and decoded payloads
+    (r"Detection: (?P<x>.+?)(?: \(|$)", "{x}", ""),
+    (r"Custom detection: (?P<x>.+?)(?: \(|$)", "{x}", ""),
+    (r"Decoded \S+ payload matches", "Obfuscated payload matches a detection", ""),
+    # threat intel
+    (r"Threat-intel match — listed on (?P<x>.+)", "Threat-intel match: {x}", "intel"),
+    (r"Destination \S+ is on threat-intel feed", "Connection to a host on a threat-intel feed", "intel"),
+    (r"VirusTotal: \d+ vendors flag this .+ as malicious", "VirusTotal flags this as malicious", "intel"),
+    (r"VirusTotal: \d+ vendors flag this file, mostly PUA/PUP", "VirusTotal flags this as unwanted software", ""),
+    (r"VirusTotal: \d+ vendor\(s\) flagged", "A few VirusTotal vendors flag this", ""),
+    # processes
+    (r"Executable runs from an unusual location", "Process running from a hidden or temporary location", ""),
+    (r"Backing executable was deleted from disk", "Process running from a deleted executable", ""),
+    (r"Executable is unsigned", "Unsigned process", ""),
+    (r"Executable is ad-hoc signed", "Ad-hoc signed process (no developer identity)", ""),
+    (r"Code signature failed verification", "Process with a broken code signature", ""),
+    (r"Executable path does not exist on disk", "Process whose executable is missing from disk", ""),
+    (r"Executable is not part of any installed package", "Process not from any installed package", ""),
+    (r"Packaged binary modified since install", "Packaged binary modified since install", ""),
+    (r"Process name '.*' differs from executable", "Process name doesn't match its executable", ""),
+    (r"Interpreter \(.*\) has an outbound network connection", "Script interpreter with an outbound connection", ""),
+    (r"Network tool \(.*\) is talking to a remote host", "Network tool talking to a remote host", ""),
+    (r"Recently added/modified", "Recently added or changed scheduled job", ""),
+    (r"Runs vulnerable software on this host", "Process running vulnerable software", ""),
+    (r"Driven by an autonomous offensive AI framework", "Action driven by an offensive AI framework", ""),
+    (r"Driven by an AI agent", "Action driven by an AI agent", ""),
+    (r"AI-orchestrated offensive toolchain", "AI-orchestrated offensive toolchain", ""),
+    # connections and listeners
+    (r"Outbound connection to public host .* on an uncommon port", "Outbound connection on an uncommon port", ""),
+    (r"Outbound connection to ", "Outbound connection", ""),
+    (r"Connection initiated by (?P<x>.+)", "Outbound connection from {x}", ""),
+    (r"Listening on loopback", "Local-only network listener", ""),
+    (r"Listening on .* ephemeral/dynamic port", "Listener on an ephemeral port", ""),
+    (r"Listening on .* reachable from the network", "Listener reachable from the network", ""),
+    (r"Listening \S+ :\S+ on .* informational", "Network listener (informational)", ""),
+    # persistence
+    (r"Job runs a program from an unusual location", "Scheduled job runs a program from an unusual location", ""),
+    (r"Pipes (curl|wget) output into a shell", "Scheduled job pipes a download into a shell", ""),
+    (r"Decodes base64 at runtime", "Scheduled job decodes base64 at runtime", ""),
+    (r"Runs AppleScript", "Scheduled job runs AppleScript", ""),
+    (r"Inline (interpreter|Python) one-liner", "Scheduled job runs an inline script", ""),
+    (r"Uses eval", "Scheduled job uses eval", ""),
+    (r"(Opens a listener with netcat|netcat listener)", "Scheduled job opens a netcat listener", ""),
+    (r"Bash /dev/tcp network redirection", "Scheduled job opens a raw network connection", ""),
+    (r"Tampers with the dynamic linker", "Scheduled job tampers with the dynamic linker", ""),
+    (r"Mimics an Apple label but lives outside /System", "Launch item imitating an Apple label", ""),
+    (r"BTM item executes from a suspicious path", "Login item runs from a suspicious path", ""),
+    (r"New .+ registered via Background Task Management", "New login item or background task", ""),
+    (r"New launch item appeared", "New launch item", ""),
+    (r"New persistence item appeared", "New persistence item", ""),
+    (r"Autostart program runs from a suspicious path", "Autostart program runs from a suspicious path", ""),
+    (r"New XDG autostart entry", "New login autostart entry", ""),
+    (r"User-level systemd unit", "User-level systemd unit", ""),
+    (r"Library force-loaded into every process", "Library preloaded into every process", ""),
+    (r"New third-party kernel extension loaded", "New third-party kernel extension", ""),
+    (r"New configuration profile installed", "New configuration profile", ""),
+    (r"New Endpoint Security system extension", "New Endpoint Security system extension", ""),
+    (r"New network system extension", "New network system extension", ""),
+    (r"New system extension", "New system extension", ""),
+    # downloads, files and packages
+    (r"Executable/archive downloaded from a raw-code", "Executable downloaded from a paste site or bare IP", ""),
+    (r"Download from a raw-code / paste / IP source", "Download from a paste site or bare IP", ""),
+    (r"File downloaded by a non-browser process", "File downloaded by a non-browser process", ""),
+    (r"Downloaded file is an executable / installer / archive", "Downloaded executable or installer", ""),
+    (r"Downloaded installer / executable bundle", "Downloaded installer", ""),
+    (r"Downloaded archive", "Downloaded archive", ""),
+    (r"Downloaded script file", "Downloaded script", ""),
+    (r"Downloaded via ", "Downloaded file", ""),
+    (r"Downloaded from the internet", "Downloaded file", ""),
+    (r"Double extension", "File with a double extension (possible masquerade)", ""),
+    (r"New executable/script in a suspicious location", "New executable in a suspicious location", ""),
+    (r"New executable/script under a hidden path", "New executable in a hidden folder", ""),
+    (r"New file in a watched location", "New file in a watched location", ""),
+    (r"New file in an SSH directory", "New file in an SSH directory", ""),
+    (r"Initial-access exploit artifact on disk", "Initial-access exploit artifact", ""),
+    (r"Initial-access exploit trace in an application log", "Exploit trace in an application log", ""),
+    (r"New installer-package receipt", "New installer package", ""),
+    (r"New \S+ package installed", "New package installed", ""),
+    (r"Package installs into a user/temporary location", "Package installs into a user or temp folder", ""),
+    (r"New volume mounted", "New volume mounted", ""),
+    (r"New (?P<x>[^:]{3,60}): /", "New {x}", ""),       # "New /etc/profile.d login script: /etc/…"
+    # accounts, access and logins
+    (r"“.*” was added to the .* group", "User added to an admin group", ""),
+    (r"New sudoers entry", "New sudoers rule", ""),
+    (r"New account “", "New user account", ""),
+    (r"SSH authorized_key added", "New SSH authorized key", ""),
+    (r".+ is enabled — an inbound remote-access entry point", "Remote access turned on", ""),
+    (r"App granted “(?P<x>[^”]+)” permission", "App granted {x}", ""),
+    (r"First recorded login for user", "First login recorded for this user", ""),
+    (r"Login from a never-before-seen source", "Login from a new source", ""),
+    (r"Login on a new local terminal", "Login on a new terminal", ""),
+    (r"Login at an unusual hour", "Login at an unusual hour", ""),
+    (r"SSH login from a new source", "SSH login from a new source", ""),
+    (r"First sudo use by", "First sudo use by this user", ""),
+    (r"sudo running a suspicious command", "sudo running a suspicious command", ""),
+    (r"Successful auth after \d+ recent failures", "Login after repeated failures (possible brute force)", ""),
+    (r"Suspicious command in .+'s shell history — (?P<x>[^:]+):", "Suspicious shell command: {x}", ""),
+    (r"Suspicious command added to shell-init file", "Suspicious command in a shell startup file", ""),
+    # deception
+    (r"Bait credential", "Decoy credential used", "intel"),
+    (r"A planted decoy was", "Decoy file touched", "intel"),
+    (r"This is a test", "Test alert", ""),
+    # notes about a response or a suppression: context, never what fired
+    (r"Suppressed by rule", "", "skip"),
+    (r"Blocked ", "", "skip"),
+    (r"Scouter killed the pasted process group", "", "skip"),
+    (r"Credential theft and use span hosts", "", "skip"),
+    (r"The attempt failed", "", "skip"),
+]
+_ALERT_TITLE_RES = [(re.compile(p), t, f) for p, t, f in ALERT_REASON_TITLES]
+# node types whose label already states the finding (and every AI-surface "ai-*" type)
+ALERT_DESCRIPTIVE_TYPES = {"detection", "dns", "config", "decoy", "test"}
+ALERT_TYPE_TITLES = {
+    "process": "Suspicious process", "remote": "Suspicious connection", "listen": "Network listener",
+    "job": "Suspicious scheduled job", "download": "Suspicious download", "file": "Suspicious file",
+    "auth": "Unusual login", "persist": "Persistence change", "provenance": "Software install change",
+    "tcc": "Privacy permission change", "access": "Remote access change", "account": "Account change",
+    "shell": "Suspicious shell command", "library": "Suspicious library", "ssh": "SSH finding",
+}
+_ALERT_SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_alert_tech_cache = []
+
+
+def alert_tech_names():
+    """ATT&CK technique id -> name, a sub-technique as "Parent: Sub", from the bundled dataset."""
+    if not _alert_tech_cache:
+        names = {}
+        try:
+            with open(ATTACK_DATA_FILE) as f:
+                tl = (json.load(f) or {}).get("techniques") or []
+            base = {t.get("id"): t.get("name") for t in tl if isinstance(t, dict)}
+            for tid, nm in base.items():
+                if tid and nm:
+                    par = base.get(tid.split(".")[0]) if "." in tid else None
+                    names[tid] = "%s: %s" % (par, nm) if par else nm
+        except (OSError, ValueError, AttributeError):
+            pass
+        _alert_tech_cache.append(names)
+    return _alert_tech_cache[0]
+
+
+def alert_reason_title(text):
+    """(title, flags) for a reason's text, or (None, "") when no entry matches."""
+    text = str(text or "")
+    for rx, title, flags in _ALERT_TITLE_RES:
+        m = rx.match(text)
+        if m:
+            x = (m.groupdict().get("x") or "").strip()
+            if len(x) > 60:
+                x = x[:59].rstrip() + "…"
+            return (title.replace("{x}", x) if title else ""), flags
+    return None, ""
+
+
+def alert_headline(ntype, label, reasons, detail=None, tech_names=None):
+    """What an alert is about, in plain English (see the block comment above)."""
+    detail = detail if isinstance(detail, dict) else {}
+    hits = [h for h in (detail.get("rule_hits") or []) if isinstance(h, dict) and h.get("name")]
+    if hits:
+        best = max(hits, key=lambda h: _ALERT_SEV_RANK.get(h.get("severity"), 0))
+        return str(best["name"])[:160]
+    if label and (ntype in ALERT_DESCRIPTIVE_TYPES or str(ntype or "").startswith("ai-")):
+        return str(label)[:160]
+    lead, lead_key = None, None
+    for i, r in enumerate(reasons or []):
+        r = r if isinstance(r, dict) else {"text": r}
+        title, flags = alert_reason_title(r.get("text"))
+        if "skip" in flags:
+            continue
+        try:
+            w = float(r.get("weight") or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        key = (1 if "intel" in flags else 0, w, -i)
+        if lead_key is None or key > lead_key:
+            lead, lead_key = (title, r.get("mitre")), key
+    if lead:
+        if lead[0]:
+            return lead[0]
+        names = tech_names if tech_names is not None else alert_tech_names()
+        if lead[1] and names.get(lead[1]):
+            return names[lead[1]]
+    return ALERT_TYPE_TITLES.get(ntype) or ("Suspicious %s" % ntype if ntype else "Alert")
+# <<< alert headline
+
+
 def _in_suspicious_dir(path, homes):
     if not path:
         return False
@@ -21212,7 +21412,11 @@ def score_process(p, sig, homes, conns):
     # helpers and multi-call tool launchers do this routinely — so the mismatch is only a signal when
     # the binary is NOT apple/developer-id signed. Renaming to hide (the actual T1036 case) is almost
     # always on an unsigned, ad-hoc or tampered binary, where this still fires.
-    cmd_name = os.path.basename(cmd.split()[0]) if cmd.split() else ""
+    argv0 = cmd.split()[0] if cmd.split() else ""
+    if exe and (cmd == exe or cmd.startswith(exe + " ")):
+        argv0 = exe        # the command line starts with the full path: one containing spaces
+        #                    ("…/Google Chrome Helper (Renderer)") mustn't be cut at the first space
+    cmd_name = os.path.basename(argv0)
     if (exe and cmd_name and cmd_name != name and not cmd_name.startswith(name)
             and cat not in ("apple", "developer-id")):
         reasons.append(reason(f"Process name '{cmd_name}' differs from executable '{name}'",
@@ -24018,6 +24222,12 @@ class SnapshotCache:
                            (" " + top.get("cve")) if top.get("cve") else "",
                            ctx["max_sev"], kevtag, boost),
                         mitre="T1203", weight=0))
+            # What each alert is about, in plain English; the label stays as the subject it fired on.
+            # Set before export and chat so both carry it.
+            for n in data["nodes"]:
+                if n.get("severity") != "info" or (n.get("detail") or {}).get("suppressed"):
+                    n["headline"] = alert_headline(n.get("type"), n.get("label"), n.get("reasons"),
+                                                   n.get("detail"))
             if self.lifecycle:
                 for n in data["nodes"]:
                     if n.get("severity") != "info" and n.get("triage", {}).get("status") != "closed":
@@ -25666,13 +25876,18 @@ class ChatNotifier:
         for rr in (a.get("reasons") or [])[:1]:
             why = (rr.get("text") or "") if isinstance(rr, dict) else str(rr)
         sev = (a.get("severity") or "info")
-        return "%s *%s* — %s%s" % (self.EMOJI.get(sev, ""), sev.upper(),
-                                   a.get("label") or a.get("node_id") or "alert",
+        subject = a.get("label") or a.get("node_id") or "alert"
+        if a.get("headline"):                   # what fired, then what it fired on
+            return "%s *%s* — %s · %s" % (self.EMOJI.get(sev, ""), sev.upper(), a["headline"], subject)
+        return "%s *%s* — %s%s" % (self.EMOJI.get(sev, ""), sev.upper(), subject,
                                    (" · " + why[:160]) if why else "")
 
     def _summary(self, items):
         if len(items) == 1:
-            return "Scouter on %s: %s" % (self.host, items[0].get("label") or "alert")
+            one = items[0]
+            if one.get("headline"):
+                return "Scouter on %s: %s — %s" % (self.host, one["headline"], one.get("label") or "alert")
+            return "Scouter on %s: %s" % (self.host, one.get("label") or "alert")
         worst = min(items, key=lambda x: self.SEV_RANK.get(x.get("severity") or "info", 9))
         return "Scouter on %s: %d alerts (worst: %s)" % (self.host, len(items),
                                                          (worst.get("severity") or "info").upper())
@@ -27323,6 +27538,8 @@ class MeshReporter:
                 "node_id": n.get("id"), "type": n.get("type"), "label": n.get("label"),
                 "severity": sev, "score": n.get("score"), "techniques": techs[:6],
                 "reason": ((n.get("reasons") or [{}])[0] or {}).get("text", ""),
+                "headline": n.get("headline") or alert_headline(n.get("type"), n.get("label"),
+                                                                n.get("reasons"), n.get("detail")),
                 "status": (n.get("triage") or {}).get("status") or "open",
             }
             # Vulnerability cross-reference: effective (vuln/KEV-boosted) severity for fleet triage
@@ -27364,6 +27581,8 @@ class MeshReporter:
                     "node_id": nid, "type": rec.get("type"), "label": rec.get("label"),
                     "severity": sev, "score": rec.get("score"), "techniques": techs[:6],
                     "reason": ((rsn or [{}])[0] or {}).get("text", ""),
+                    "headline": rec.get("headline") or alert_headline(rec.get("type"), rec.get("label"),
+                                                                      rsn, rec.get("detail")),
                     "status": rec.get("triage_status") or "open", "inactive": True,
                     "first_seen": rec.get("first_seen"), "last_seen": rec.get("last_seen"),
                 })
@@ -28479,6 +28698,8 @@ class AlertExporter:
                 "id": node.get("id"), "type": node.get("type"),
                 "severity": node.get("severity"), "score": node.get("score"),
                 "label": node.get("label"), "reasons": node.get("reasons", []),
+                "headline": node.get("headline") or alert_headline(node.get("type"), node.get("label"),
+                                                                   node.get("reasons"), d),
                 "techniques": techniques, "detail": d,
                 "triage": node.get("triage", {"status": "open"}),
                 "incident": node.get("incident"),

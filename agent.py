@@ -17055,11 +17055,20 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
                     pat = os.path.expanduser(pat)       # ~user/…: from the password database
                 if not os.path.isabs(pat):
                     pat = os.path.join(base_dir, pat)
-                for inc in sorted(glob.glob(pat)):
+                # glob drops what it can't look into, which reads as "nothing included": a directory
+                # that couldn't be searched, or a file that couldn't be looked up, leaves the policy
+                # read in part; only a confirmed absence is skipped (as ssh skips it)
+                unlisted = []
+                for inc in _pqc_glob_checked(pat, unlisted):
+                    if pqc_path_state(inc) == "absent":
+                        continue
                     # ssh restores the including file's Host / Match state when an included file ends
                     out.append((path, n, PQC_SSH_SCOPE_PUSH, ""))
                     out += pqc_ssh_config_lines(inc, base_dir, depth + 1, reader, meta, home, conf)
                     out.append((path, n, PQC_SSH_SCOPE_POP, ""))
+                for d in unlisted:
+                    _pqc_note(meta, "a directory an Include searches couldn't be listed (%s, %s line %d)"
+                              % (d, os.path.basename(path), n))
         else:
             out.append((path, n, key, val))
     return out
@@ -18706,7 +18715,21 @@ def pqc_watch_diff(target, before, now):
 PQC_WATCH_ABSENT_KEEP = 30 * 86400      # a home missing this long is dropped (as resolved alerts are)
 
 
-def pqc_watch_settle(base, cur, now=None):
+def pqc_ssh_read_failed(ssh, why):
+    """The cached SSH section standing in for a read that failed this pass. Every policy in it is marked
+    read in part (with `why`), so nothing verifies on it and the downgrade watch holds its alerts; the
+    policy-file fingerprints are dropped, as they describe an earlier pass."""
+    def mark(x, **kw):
+        if not x:
+            return x
+        return dict(x, partly_read=True, incomplete=([why] + list(x.get("incomplete") or []))[:10], **kw)
+    out = dict(ssh, client=mark(ssh.get("client")), server=mark(ssh.get("server"), confidence="low"),
+               client_users=[mark(u) for u in ssh.get("client_users") or []], read_error=why)
+    out.pop("client_policy_fp", None)
+    return out
+
+
+def pqc_watch_settle(base, cur, now=None, active=()):
     """`cur` completed against the previous baseline `base`, as it is compared and then kept:
     - a user who had a policy of their own in `base`, whose home is still read and who now has none,
       uses the system policy (marked `inherits`), so removing a post-quantum setting is a downgrade;
@@ -18716,7 +18739,10 @@ def pqc_watch_settle(base, cur, now=None):
     - what was found under an OpenSSL directory that couldn't be searched is unchecked;
     - the TLS fallback switch stays on while a file that had it on couldn't be looked at this pass;
     - a target this pass couldn't judge keeps its last reliable value, so a downgrade seen once it can
-      be read again is measured against what was really there.
+      be read again is measured against what was really there;
+    - `active` (the targets of active alerts) brings back a home whose baseline has expired, so it is
+      compared again when it returns, and settles an OpenSSL config confirmed gone (the library default
+      applies again).
     st["ssh_homes"] and tls_fallback["checked"] are only needed here and aren't kept."""
     now = int(time.time() if now is None else now)
     out = dict(cur, ssh_users=dict(cur.get("ssh_users") or {}), openssl=dict(cur.get("openssl") or {}))
@@ -18730,14 +18756,17 @@ def pqc_watch_settle(base, cur, now=None):
         return dict(out, unchecked=unchecked, ssh_absent=absent)
     bu, bo = base.get("ssh_users") or {}, base.get("openssl") or {}
     was_absent = base.get("ssh_absent") or {}
-    for home in bu:
+    active = set(active or ())
+    returning = sorted(t[9:] for t in active if t.startswith("ssh_user:") and t[9:] not in bu)
+    for home in list(bu) + returning:
         if home in out["ssh_users"]:
             continue
         if home not in homes:
-            since = int(was_absent.get(home) or now)
-            if now - since < PQC_WATCH_ABSENT_KEEP:
-                absent[home] = since
-                unchecked.append("ssh_user:" + home)
+            if home in bu:
+                since = int(was_absent.get(home) or now)
+                if now - since < PQC_WATCH_ABSENT_KEEP:
+                    absent[home] = since
+                    unchecked.append("ssh_user:" + home)
             continue
         if "ssh_client" in unchecked:
             out["ssh_users"][home] = None
@@ -18748,6 +18777,10 @@ def pqc_watch_settle(base, cur, now=None):
         if t.startswith("openssl_dir:"):
             d = t[12:].rstrip("/") + "/"
             unchecked += ["openssl:" + p for p in bo if p.startswith(d) and p not in out["openssl"]]
+    for t in active:
+        # an alerted OpenSSL config that is neither here nor unchecked was confirmed gone
+        if t.startswith("openssl:") and t[8:] not in out["openssl"] and t not in unchecked:
+            out["openssl"][t[8:]] = None
     bfb = base.get("tls_fallback") or {}
     if bfb.get("on") and checked is not None:
         lost = [f for f in bfb.get("where") or [] if f not in checked]
@@ -19346,6 +19379,7 @@ class PQCCollector:
         self.downgrades = []                 # downgrade events; active ones are alert nodes
         self.findings = []
         self.watch_error = None
+        self.exposure_error = None
         if enabled and history is not None:
             for attr, key in (("inventory", "pqc_inventory"), ("exposure", "pqc_exposure"),
                               ("watch_baseline", "pqc_watch_baseline"), ("downgrades", "pqc_downgrades")):
@@ -19392,7 +19426,12 @@ class PQCCollector:
         # The SSH client policy is read NOW, not taken from the inventory (rebuilt every 6 hours and
         # restored after a restart): a config edited since would otherwise be judged by the old one, and
         # the "changed after the connection started" check would compare against old timestamps.
-        ssh_now = collector._ssh_fn(collector)
+        try:
+            ssh_now = collector._ssh_fn(collector)
+        except Exception as e:  # noqa: BLE001 — one failed read must not stop the exposure map
+            cached = (collector.inventory or {}).get("ssh")
+            ssh_now = pqc_ssh_read_failed(cached, "this pass's ssh config read failed (%s: %s)"
+                                          % (type(e).__name__, str(e)[:120])) if cached else None
         used = set()
         if ssh_now is not None:
             if ssh_now.get("client_policy_fp"):
@@ -19456,7 +19495,7 @@ class PQCCollector:
         inventory without an SSH section, as in tests that inject one)."""
         if not (collector.inventory or {}).get("ssh"):
             return None
-        collector._ssh_homes = pqc_platform_watch().get("ssh_homes") or []
+        collector._ssh_homes = RemoteAccessCollector._ssh_homes()    # only the homes: no plists, no OpenSSL
         return pqc_ssh_inventory(collector._ssh_homes, display=False)     # full: verdicts need every user
 
     def _default_watch(self, collector):
@@ -19472,7 +19511,8 @@ class PQCCollector:
             return
         now = int(time.time())
         with self.lock:
-            cur = pqc_watch_settle(self.watch_baseline, cur)
+            cur = pqc_watch_settle(self.watch_baseline, cur, now=now,
+                                   active={d["target"] for d in self.downgrades if d.get("active")})
             if self.watch_baseline is not None:
                 targets = _pqc_watch_targets(cur)
                 unchecked = set(cur.get("unchecked") or [])
@@ -19584,7 +19624,7 @@ class PQCCollector:
                     self.history.meta_set("pqc_inventory", json.dumps(inv, default=str))
         self.note = "mapping quantum-exposed traffic"
         t0 = time.time()
-        exp = self._exposure_fn(self)
+        exp = self._exposure_step()
         self.exposure_seconds = round(time.time() - t0, 1)
         if exp is not None:
             self.exposure = exp
@@ -19600,10 +19640,21 @@ class PQCCollector:
         self.last_run = int(time.time())
         self.note = "ready"
 
+    def _exposure_step(self):
+        """The exposure map for this pass, or None (the previous map is kept) when building it failed:
+        the error is reported, and the downgrade watch and findings still run."""
+        try:
+            exp = self._exposure_fn(self)
+            self.exposure_error = None
+            return exp
+        except Exception as e:  # noqa: BLE001 — the exposure map failing must not lose the rest of the cycle
+            self.exposure_error = "%s: %s" % (type(e).__name__, str(e)[:160])
+            return None
+
     def refresh_exposure(self):
         """Rebuild only the exposure map and findings (after a re-probe)."""
         with self.run_lock:
-            exp = self._exposure_fn(self)
+            exp = self._exposure_step()
             if exp is not None:
                 self.exposure = exp
                 if self.history is not None:
@@ -19695,7 +19746,7 @@ class PQCCollector:
                 "probe_forced_off": self.probe_forced_off, "probe_unsaved": self.probe_unsaved, "isolated": isolated,
                 "outbound_allowed": bool(self.enabled and self.probe_enabled and not isolated),
                 "busy": self.run_lock.locked(), "watch_learned": self.watch_baseline is not None,
-                "watch_error": self.watch_error,
+                "watch_error": self.watch_error, "exposure_error": self.exposure_error,
                 "catalog_version": self.catalog.get("version"), "last_run": self.last_run,
                 "note": self.note, "counts": dict(self.counts), "budget_left": self.budget,
                 "inventory_at": (self.inventory or {}).get("collected_at"),
@@ -20009,19 +20060,21 @@ def _pqc_app_root(exe):
 
 
 def _pqc_plist(path, strict=False):
-    """A plist's contents ({} when it can't be had). With `strict`, None when the file couldn't be opened
-    or read, so a caller can tell "unreadable" from "empty"; a damaged plist is still {} (macOS can't
-    read it either)."""
+    """A plist's contents ({} when it can't be had). Never raises: a damaged plist (a truncated XML one
+    raises ExpatError, which isn't a ValueError) is as unreadable as a missing one. With `strict`, None
+    when the file couldn't be opened, read or parsed, so a caller can tell "couldn't tell" from "empty"
+    (macOS may still be serving the value it had before the file was damaged)."""
     f = pqc_open_regular(path, 4 * 1024 * 1024)
     if f is None:
         return None if strict else {}
     try:
         with f:
-            return plistlib.load(f)
-    except OSError:
+            d = plistlib.load(f)
+    except Exception:  # noqa: BLE001 — OSError, ExpatError, ValueError, InvalidFileException, …
         return None if strict else {}
-    except (ValueError, plistlib.InvalidFileException):
-        return {}
+    if not isinstance(d, dict):
+        return None if strict else {}
+    return d
 
 
 def _pqc_resolve_dylib(name, exe):

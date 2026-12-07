@@ -5281,6 +5281,7 @@ function pqcDraw(){
      ['Date','Milestone','Applies to']);
   if((inv.errors||[]).length) h+='<div class="hint" style="margin-top:10px">Sections that could not be read: '+esc(inv.errors.map(e=>e.section+' ('+e.error+')').join('; '))+'</div>';
   if(st.watch_error) h+='<div class="hint" style="margin-top:6px">Downgrade watch error: '+esc(st.watch_error)+'</div>';
+  if(st.exposure_error) h+='<div class="hint" style="margin-top:6px">Exposure map error (the previous map is shown): '+esc(st.exposure_error)+'</div>';
   box.innerHTML=h;
 }
 function renderVulns(){

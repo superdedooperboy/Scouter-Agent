@@ -1784,5 +1784,203 @@ class TheFallbackSwitchStaysOnUntilSeenOff(unittest.TestCase):
         self.assertTrue(self.c.watch_baseline["tls_fallback"]["on"])
 
 
+
+@unittest.skipIf(AS_ROOT, "permission tests need a non-root user")
+class IncludesThatCantBeSearched(_WatchFixture):
+    """Round 12, P2: Include expansion used glob, which drops a directory it can't search, so the policy
+    read as complete without it, fell back to the post-quantum default and cleared the alert."""
+
+    def setUp(self):
+        super().setUp()
+        self.pol = os.path.join(self.etc, "policy.d")
+        os.makedirs(self.pol)
+
+    def policy(self, text):
+        self._write(os.path.join(self.pol, "a.conf"), text)
+
+    def test_an_unsearchable_include_directory_keeps_the_alert(self):
+        """The auditor's fixture."""
+        self.system("Include policy.d/*.conf\n")
+        self.policy(self.PQ)
+        self.events()
+        self.policy(self.CLASSICAL)
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        _lock(self, self.pol)                                                # classical policy intact
+        (ev,) = self.events()
+        self.assertTrue(ev["active"])
+        self.assertIn("ssh_client", self.c.watch["unchecked"])
+        os.chmod(self.pol, 0o700)
+        self.policy(self.PQ)
+        (ev,) = self.events()
+        self.assertFalse(ev["active"])
+
+    def test_a_literal_include_that_cant_be_looked_up_is_read_in_part(self):
+        self.system("Include policy.d/a.conf\n")
+        self.policy(self.CLASSICAL)
+        _lock(self, self.pol)
+        pol = agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+        self.assertTrue(pol["client"].get("partly_read"))
+
+    def test_a_missing_include_is_still_skipped_silently(self):
+        self.system("Include nothere/*.conf\nInclude nothere.conf\nInclude policy.d/*.conf\n" + self.PQ)
+        pol = agent.pqc_ssh_client_policy([], self.DEFAULT, self.etc)
+        self.assertNotIn("incomplete", pol["client"])
+        self.assertEqual(pol["client"]["verdict"], "pq")
+
+
+@unittest.skipUnless(hasattr(agent, "_pqc_mac_tls_fallback"), "macOS agent only")
+class ADamagedPlistIsUnchecked(unittest.TestCase):
+    """Round 12, P2: a truncated XML plist raised ExpatError through the fallback reader, and the SSH
+    refresh called that reader just to list homes."""
+
+    TRUNCATED = b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>AllowPQTLSFallback</key>'
+
+    def setUp(self):
+        TheFallbackSwitchStaysOnUntilSeenOff.setUp(self)
+
+    switch = TheFallbackSwitchStaysOnUntilSeenOff.switch
+    alert = TheFallbackSwitchStaysOnUntilSeenOff.alert
+
+    def damage(self):
+        with open(os.path.join(self.prefs, "com.apple.network.tls.plist"), "wb") as f:
+            f.write(self.TRUNCATED)
+
+    def test_the_reader_never_raises(self):
+        """The auditor's fixture."""
+        self.damage()
+        f = os.path.join(self.prefs, "com.apple.network.tls.plist")
+        self.assertEqual(agent._pqc_plist(f), {})
+        self.assertIsNone(agent._pqc_plist(f, strict=True))
+        fb = agent._pqc_mac_tls_fallback([self.home])
+        self.assertNotIn(f, fb["checked"])
+
+    def test_a_damaged_plist_keeps_the_alert(self):
+        self.switch(False)
+        self.c.check_watch()
+        self.switch(True)
+        self.assertTrue(self.alert()["active"])
+        self.damage()
+        self.assertTrue(self.alert()["active"])
+        self.switch(False)
+        self.assertFalse(self.alert()["active"])
+
+    def test_the_ssh_refresh_lists_homes_itself(self):
+        c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None)
+        c.inventory = {"ssh": SSH_INV}
+        with mock.patch.object(agent, "pqc_platform_watch", side_effect=AssertionError("not for homes")), \
+                mock.patch.object(agent.RemoteAccessCollector, "_ssh_homes", return_value=[self.home]), \
+                mock.patch.object(agent, "pqc_ssh_inventory", return_value=SSH_INV) as inv:
+            self.assertEqual(c._default_ssh(c), SSH_INV)
+        self.assertEqual(inv.call_args[0][0], [self.home])
+
+
+class TheCycleSurvivesAFailedStep(unittest.TestCase):
+    """Round 12, found while checking: an exception in the exposure step (such as the SSH re-read)
+    aborted the whole pass, so the downgrade watch and findings never ran."""
+
+    def _row(self, c, cmdline):
+        procs = {200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": cmdline, "elapsed": "20:00"}}
+        orig = agent.collect_processes
+        agent.collect_processes = lambda: {k: dict(v) for k, v in procs.items()}
+        try:
+            exp = c._default_exposure(c)
+        finally:
+            agent.collect_processes = orig
+        (r,) = [r for r in exp["rows"] if r["kind"] == "ssh"]
+        return r
+
+    def test_a_failed_ssh_read_marks_the_policy_read_in_part(self):
+        def boom(col):
+            raise RuntimeError("disk on fire")
+        c, r = _exposure_with(SSH_INV, SSH_INV)
+        self.assertEqual(r.get("confidence"), "verified")                    # read fine: verified
+        c._ssh_fn = boom
+        r = self._row(c, "ssh target.example")                               # relies on the config
+        self.assertNotEqual(r.get("confidence"), "verified")
+        r = self._row(c, PQ_CMD)                     # a full -o list wins over every config file
+        self.assertEqual(r.get("confidence"), "verified")
+        ssh = c.inventory["ssh"]
+        self.assertIn("disk on fire", ssh["read_error"])
+        self.assertTrue(ssh["client"]["partly_read"])
+        self.assertEqual(agent.pqc_watch_state(ssh)["unchecked"], ["ssh_client"])
+
+    def test_the_watch_and_findings_still_run(self):
+        def boom(col):
+            raise RuntimeError("exposure broke")
+        watched = []
+        c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None, inventory_fn=lambda col: {},
+                               exposure_fn=boom, watch_fn=lambda col: watched.append(1) or agent.pqc_watch_state())
+        c.run_once()
+        self.assertEqual(watched, [1])
+        self.assertIn("exposure broke", c.exposure_error)
+        self.assertEqual(c.note, "ready")
+        self.assertIsNotNone(c.last_run)
+
+
+class AlertsSettleWhenTheirTargetComesBack(_WatchFixture):
+    """Round 12, P3: a home whose baseline expired after 30 days away left its alert open for good when
+    it came back, because only homes still in the baseline were offered the system policy."""
+
+    def _at(self, t, target="ssh_user"):
+        with mock.patch.object(agent.time, "time", return_value=t):
+            return self.events(target + (":" + self.home if target == "ssh_user" else ""))
+
+    def test_a_home_back_after_expiry_settles_against_the_system_policy(self):
+        """The auditor's fixture."""
+        t0 = 2_000_000_000
+        self.system(self.PQ)
+        self.user(self.PQ)
+        self._at(t0)
+        self.user(self.CLASSICAL)
+        (ev,) = self._at(t0 + 60)
+        self.assertTrue(ev["active"])
+        self.homes = []
+        self._at(t0 + 120)
+        self._at(t0 + 120 + 31 * 86400)                                      # baseline expired
+        self.assertNotIn(self.home, self.c.watch_baseline["ssh_users"])
+        os.remove(os.path.join(self.home, ".ssh", "config"))                # back with no setting of its own
+        self.homes = [self.home]
+        (ev,) = self._at(t0 + 121 + 31 * 86400)
+        self.assertFalse(ev["active"])                                       # the system policy is PQ
+
+    def test_it_stays_open_if_the_system_policy_is_classical(self):
+        t0 = 2_000_000_000
+        self.system(self.CLASSICAL)
+        self.user(self.PQ)
+        self._at(t0)
+        os.remove(os.path.join(self.home, ".ssh", "config"))
+        (ev,) = self._at(t0 + 60)
+        self.homes = []
+        self._at(t0 + 120)
+        self._at(t0 + 120 + 31 * 86400)
+        self.homes = [self.home]
+        (ev,) = self._at(t0 + 121 + 31 * 86400)
+        self.assertTrue(ev["active"])
+        self.assertEqual(len(self.c.downgrades), 1)                          # no new alert on return
+
+    def test_a_deleted_openssl_config_resolves_its_alert(self):
+        """Found while checking: the library default applies again, which the watch treats as undone,
+        but the target was gone so it was never compared."""
+        d = tempfile.mkdtemp()
+        cnf = os.path.join(d, "openssl.cnf")
+
+        def write(text):
+            with open(cnf, "w") as f:
+                f.write(text)
+        c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None,
+                               watch_fn=lambda col: agent.pqc_watch_state(None, agent.pqc_openssl_cnf_texts([cnf])))
+        write(OpenSslConfigsThatCantBeChecked.PQ2)
+        c.check_watch()
+        write(OpenSslConfigsThatCantBeChecked.PQ1)
+        c.check_watch()
+        (ev,) = c.downgrades
+        self.assertTrue(ev["active"])
+        os.remove(cnf)
+        c.check_watch()
+        (ev,) = c.downgrades
+        self.assertFalse(ev["active"])
+
+
 if __name__ == "__main__":
     unittest.main()

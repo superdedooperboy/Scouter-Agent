@@ -17504,10 +17504,19 @@ def pqc_watch_collapse(events, files):
         if key in seen:
             seen[key]["where"].append(ev["target"][8:])
             continue
-        ev = dict(ev, where=[ev["target"][8:]])
+        ev = dict(ev, where=[ev["target"][8:]], file=real)
         seen[key] = ev
         out.append(ev)
     return out
+
+
+def pqc_watch_affected(d, cur):
+    """The OpenSSL paths an alert covers this pass: the paths it was raised for (`where`) and any path
+    that now loads its file (`file`), such as an alias added after the alert."""
+    paths = set(d.get("where") or []) | {d["target"][8:]}
+    if d.get("file"):
+        paths |= {p for p, f in (cur.get("openssl_files") or {}).items() if f == d["file"]}
+    return sorted(paths)
 
 
 def pqc_watch_compare(base, cur):
@@ -18243,6 +18252,9 @@ class PQCCollector:
         now = int(time.time())
         with self.lock:
             active = {d["target"] for d in self.downgrades if d.get("active")}
+            for d in self.downgrades:
+                if d.get("active") and d["target"].startswith("openssl:"):
+                    active |= {"openssl:" + p for p in d.get("where") or []}
             # an alerted OpenSSL path missing from this pass is settled only if it is confirmed absent on
             # disk: an alias found first, or a candidate that moved, doesn't mean the file is gone
             gone = {t for t in active if t.startswith("openssl:") and t[8:] not in (cur.get("openssl") or {})
@@ -18260,6 +18272,26 @@ class PQCCollector:
                               id="pqc:downgrade:" + hashlib.sha256(("%s|%d" % (sig, now)).encode()).hexdigest()[:12])
                     self.downgrades.append(ev)
                 for d in self.downgrades:
+                    if d.get("active") and d["target"].startswith("openssl:"):
+                        # one alert, but every path that loads the downgraded config must recover: a path
+                        # removed or repointed elsewhere doesn't undo it for the others
+                        still, unknown = [], []
+                        for p in pqc_watch_affected(d, cur):
+                            t = "openssl:" + p
+                            if t in unchecked or targets.get(t) is None:
+                                unknown.append(p)        # can't be seen undone: keeps the alert
+                            elif pqc_watch_diff(t, d.get("before"), targets[t]) is not None:
+                                still.append(p)
+                        if unknown:
+                            d["unchecked_at"] = now
+                        else:
+                            d.pop("unchecked_at", None)
+                        d["active"] = bool(still or unknown)
+                        if d["active"]:
+                            d["where"] = still + unknown
+                        else:
+                            d["resolved_at"] = now
+                        continue
                     if d.get("active"):
                         if d["target"] in unchecked or targets.get(d["target"]) is None:
                             # not judged in this pass (read in part, invalid, unreadable or left out): it

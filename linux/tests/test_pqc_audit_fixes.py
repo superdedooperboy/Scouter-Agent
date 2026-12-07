@@ -2115,5 +2115,96 @@ class OpenSslAliasesAreTheSameFile(unittest.TestCase):
         self.assertFalse(ev["active"])
 
 
+
+class ASharedAlertRecoversPathByPath(unittest.TestCase):
+    """Round 14, P2: an alert shared by two paths to one config was resolved by looking only at the first
+    path, so removing or repointing it cleared the alert while the other path still loaded the
+    downgraded config. Found while checking: an alias added after the alert never joined it."""
+
+    PQ2, PQ1 = OpenSslAliasesAreTheSameFile.PQ2, OpenSslAliasesAreTheSameFile.PQ1
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.d, "store"))
+        self.f = os.path.join(self.d, "store", "f.cnf")                     # not itself a candidate
+        self.ok = os.path.join(self.d, "store", "ok.cnf")
+        self.write(self.f, self.PQ2)
+        self.write(self.ok, self.PQ2)
+
+        def state(col):
+            unl, files = [], {}
+            texts = agent.pqc_openssl_cnf_texts([os.path.join(self.d, "*", "openssl.cnf")], unl, files)
+            return agent.pqc_watch_state(None, texts, None, unl, files)
+        self.c = agent.PQCCollector(None, enabled=True, ssh_binary_fp_fn=lambda exe: None, watch_fn=state)
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def link(self, name, to=None):
+        p = os.path.join(self.d, name, "openssl.cnf")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if os.path.lexists(p):
+            os.remove(p)
+        os.symlink(to or self.f, p)
+        return p
+
+    def alert(self):
+        self.c.check_watch()
+        (ev,) = self.c.downgrades
+        return ev
+
+    def downgrade_with(self, *names):
+        paths = [self.link(n) for n in names]
+        self.c.check_watch()
+        self.write(self.f, self.PQ1)
+        ev = self.alert()
+        self.assertEqual(sorted(ev["where"]), sorted(paths))
+        return paths
+
+    def test_removing_the_first_path_keeps_the_alert(self):
+        """The auditor's fixture."""
+        first, second = self.downgrade_with("a-link", "b-link")
+        os.remove(first)
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [second])
+        self.assertTrue(self.alert()["active"])                              # and on the next scan
+
+    def test_repointing_the_first_path_keeps_the_alert(self):
+        """The auditor's other fixture."""
+        first, second = self.downgrade_with("a-link", "b-link")
+        self.link("a-link", self.ok)
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [second])
+
+    def test_an_alias_added_after_the_alert_keeps_it(self):
+        (first,) = self.downgrade_with("b-link")
+        later = self.link("c-link")                                          # loads the same file
+        self.assertTrue(self.alert()["active"])
+        os.remove(first)
+        ev = self.alert()
+        self.assertTrue(ev["active"])
+        self.assertEqual(ev["where"], [later])
+
+    def test_fixing_the_file_resolves(self):
+        self.downgrade_with("a-link", "b-link")
+        self.write(self.f, self.PQ2)
+        self.assertFalse(self.alert()["active"])
+
+    def test_every_path_gone_resolves(self):
+        first, second = self.downgrade_with("a-link", "b-link")
+        os.remove(first)
+        os.remove(second)
+        self.assertFalse(self.alert()["active"])
+
+    def test_every_path_repointed_resolves(self):
+        self.downgrade_with("a-link", "b-link")
+        self.link("a-link", self.ok)
+        self.link("b-link", self.ok)
+        self.assertFalse(self.alert()["active"])
+
+
 if __name__ == "__main__":
     unittest.main()

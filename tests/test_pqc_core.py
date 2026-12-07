@@ -234,12 +234,17 @@ class TLSProbe(unittest.TestCase):
         r = agent.pqc_probe_tls("h", 443, connect=c)
         self.assertEqual((r["verdict"], r["fallback"]), ("classical", True))
 
-    def test_group_alert_confirmed_by_a_classical_fallback_is_high(self):
+    def test_group_alert_then_classical_fallback_is_only_medium(self):
+        """Auditor round 2: the fallback also carries an x25519 key share, and a PQ-capable server may
+        pick the group it already has a share for (RFC 8446 4.2.8). x25519 there shows its choice, not
+        that it lacks PQ support, so the verdict stays medium (harvestable 'expected', not 'verified')."""
         c = _connector([_alert(40)], [_server_hello(0x001D)])
         r = agent.pqc_probe_tls("h", 443, connect=c)
-        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "high", True))
+        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "medium", True))
         self.assertEqual(len(c.made), 2)
-        self.assertIn("x25519", r["note"])
+        self.assertIn("not that it lacks", r["note"])
+        o = agent.pqc_outcome({"kind": "tls"}, dict(r, sni="h"), {"status": "pq-default", "confidence": "high"})
+        self.assertEqual((o["outcome"], o["confidence"]), ("harvestable", "expected"))
 
     def test_group_alert_then_pq_on_fallback_is_pq(self):
         c = _connector([_alert(71)], [_server_hello(0x11EC, hrr=True)])
@@ -552,8 +557,8 @@ class RealOpenSSLServer(unittest.TestCase):
     def test_classical_server(self):
         port = self._serve("X25519:P-256")
         r = agent.pqc_probe_tls("127.0.0.1", port, sni="localhost")
-        # refuses the PQ-only offer, then picks x25519 on the otherwise identical fallback: confirmed
-        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "high", True), r)
+        # refuses the PQ-only offer, then picks x25519 once it has an x25519 share: its choice, medium
+        self.assertEqual((r["verdict"], r["confidence"], r["fallback"]), ("classical", "medium", True), r)
 
     def test_tls12_only_server(self):
         port = self._serve("X25519", "-tls1_2")

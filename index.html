@@ -1483,8 +1483,8 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
             OpenSSH and its key exchange, the host’s own TLS and SSH listeners, certificates, VPN configs, public-key
             types, and the key-exchange and signature algorithms behind them, each with its quantum-readiness status.
             Give it to an auditor or load it into any tool that reads CycloneDX.</p>
-          <p class="hint" style="margin:0 0 10px">Never included: private keys or any key material. Paths in your home folder
-            are shortened to <code>~</code>. Algorithms a library offers are inferred from its version and marked
+          <p class="hint" style="margin:0 0 10px">Never included: private keys or any key material. Home folders are hidden:
+            yours becomes <code>~</code> and other users’ become <code>~user1</code>, <code>~user2</code> and so on. Algorithms a library offers are inferred from its version and marked
             <code>expected</code>.</p>
           <label style="display:flex;gap:8px;align-items:flex-start;margin:0 0 12px;cursor:pointer">
             <input type="checkbox" id="cbomDest" style="margin-top:3px">
@@ -3975,7 +3975,7 @@ function pqcPost(body){
 }
 function pqcProbeToggle(on){
   fetch('/api/pqc-probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!!on})}).then(r=>r.json()).then(d=>{
-    if(d&&d.ok){ if(PQC&&PQC.status) PQC.status.probe_enabled=d.probe_enabled; pqcDraw(); }
+    if(d&&d.ok){ if(PQC&&PQC.status){ PQC.status.probe_enabled=d.probe_enabled; PQC.status.probe_unsaved=d.persisted===false; } pqcDraw(); if(d.warning) alert(d.warning); }
     else if(d&&!d.managed) alert((d&&d.error)||'Could not change outbound probes');
   }).catch(()=>{});
 }
@@ -4037,7 +4037,7 @@ function pqcDraw(){
   h+='<div><div style="font-size:15px;font-weight:700">PQC Coverage</div>'+
      '<div class="hint" style="margin-top:2px;max-width:720px">Which connections from this host can agree a post-quantum (ML-KEM) key exchange today. Traffic recorded now under classical key exchange can be decrypted later by a quantum computer (“harvest now, decrypt later”). These are posture findings; only a downgrade raises an alert.</div></div>';
   h+='<div style="display:flex;gap:10px;align-items:center"><span class="hint" style="text-align:right;white-space:nowrap">Inventory '+esc(vAgo(st.inventory_at))+
-     ' · traffic map '+esc(vAgo(st.exposure_at))+'<br>Catalog '+esc(st.catalog_version||'—')+(st.isolated?' · outbound probes paused (host isolated)':st.probe_enabled===false?(st.probe_forced_off?' · outbound probes off (--no-pqc-probe)':' · outbound probes off'):'')+'</span>'+
+     ' · traffic map '+esc(vAgo(st.exposure_at))+'<br>Catalog '+esc(st.catalog_version||'—')+(st.isolated?' · outbound probes paused (host isolated)':st.probe_enabled===false?(st.probe_forced_off?' · outbound probes off (--no-pqc-probe)':' · outbound probes off'):'')+(st.probe_unsaved?' · <span title="The setting couldn’t be saved to the history database, so it reverts when the agent restarts" style="color:var(--sev-medium)">not saved, reverts on restart</span>':'')+'</span>'+
      (st.probe_forced_off?'':'<button class="btn" onclick="pqcProbeToggle('+(st.probe_enabled===false?'true':'false')+')" title="Outbound PQC activity: probes of the servers this host talks to, certificate name lookups, and DNS lookups for the traffic map. Probes of this host’s own listeners always run.">'+(st.probe_enabled===false?'Resume probes':'Pause probes')+'</button>')+
      '<button class="btn" onclick="pqcCbomOpen()"'+(st.inventory_at?' title="Download a CycloneDX 1.6 crypto bill of materials"':' disabled title="Available after the first inventory"')+'>Export CBOM</button>'+
      '<button class="btn" onclick="pqcRescan()"'+(st.busy?' disabled':'')+'>'+(st.busy?'Scanning…':'Rescan')+'</button></div></div>';

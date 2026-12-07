@@ -15618,6 +15618,9 @@ ALERT_EVIDENCE_MAX_BYTES = 64 * 1024   # one stored alert's detail, after boundi
 ALERT_EVIDENCE_STR_CAP = 8000          # any other string field
 ALERT_IDENTITY_STR_CAP = 16 * 1024     # an identity string (cmdline, message, …) beyond this is clamped
 ALERT_TRUNCATED_NAMES_CAP = 50         # names remembered in evidence_truncated
+ALERT_TRUNCATED_NAME_CHARS = 80        # each remembered name is cut to this
+ALERT_TRUNCATED_NOTICE_BYTES = 2048    # and the whole notice to this
+ALERT_EVIDENCE_KEY_CAP = 200           # a mapping key longer than this is cut (keys count toward the cap too)
 ALERT_CORE_KEYS = ("exe", "cmdline")   # never dropped, only clamped, when nothing else is left to give
 ALERT_EVIDENCE_LIST_CAP = 200          # items kept from any list / keys from any mapping
 ALERT_EVIDENCE_DEPTH_CAP = 6           # nesting kept as structure; deeper is kept as clamped JSON text
@@ -15634,7 +15637,7 @@ def _bound_evidence(v, depth=0):
         s = json.dumps(v, default=str)
         return s if len(s) <= ALERT_EVIDENCE_STR_CAP else s[:ALERT_EVIDENCE_STR_CAP] + "…"
     if isinstance(v, dict):
-        return {str(k): _bound_evidence(x, depth + 1)
+        return {str(k)[:ALERT_EVIDENCE_KEY_CAP]: _bound_evidence(x, depth + 1)
                 for k, x in list(v.items())[:ALERT_EVIDENCE_LIST_CAP]}
     if isinstance(v, (list, tuple, set, frozenset)):
         return [_bound_evidence(x, depth + 1) for x in list(v)[:ALERT_EVIDENCE_LIST_CAP]]
@@ -15723,10 +15726,26 @@ def fit_alert_evidence(ev, fresh=None, cap=ALERT_EVIDENCE_MAX_BYTES):
     for k in [k for k in ev if k.endswith("_full_sha256") and k in meta]:
         if k[:-len("_full_sha256")] not in ev:          # an orphaned digest describes nothing
             ev.pop(k)
-    dropped = [str(x) for x in (ev.pop("evidence_truncated", None) or []) if isinstance(x, str)]
+    dropped = [x for x in (ev.pop("evidence_truncated", None) or []) if isinstance(x, str)]
+
+    def notice():
+        """evidence_truncated as stored: at most ALERT_TRUNCATED_NAMES_CAP names, each cut to
+        ALERT_TRUNCATED_NAME_CHARS, and ALERT_TRUNCATED_NOTICE_BYTES in all — the notice is part of the
+        record, so it must never be what pushes it over the cap."""
+        out, total = [], 2
+        for x in dropped:
+            n = x if len(x) <= ALERT_TRUNCATED_NAME_CHARS else x[:ALERT_TRUNCATED_NAME_CHARS] + "…"
+            b = _evidence_bytes(n) + 1
+            if len(out) >= ALERT_TRUNCATED_NAMES_CAP or total + b > ALERT_TRUNCATED_NOTICE_BYTES:
+                break
+            if n not in out:
+                out.append(n)
+                total += b
+        return out
 
     def size():
-        return _evidence_bytes(ev) + _evidence_bytes(dropped[:ALERT_TRUNCATED_NAMES_CAP]) + 32
+        # the serialized record exactly as it will be stored, notice included
+        return _evidence_bytes(dict(ev, evidence_truncated=notice()) if dropped else ev)
 
     def drop(k):
         ev.pop(k, None)
@@ -15758,9 +15777,16 @@ def fit_alert_evidence(ev, fresh=None, cap=ALERT_EVIDENCE_MAX_BYTES):
                 drop(k)
             break
         k = max(strs, key=lambda k: _evidence_bytes(ev[k]))
+        before = len(ev[k])
         _clamp_identity(ev, k, len(ev[k]) // 2)
+        if len(ev[k]) >= before:                # can't shrink further (e.g. "c…"): give it up, never spin
+            drop(k)
     if dropped:
-        ev["evidence_truncated"] = dropped[:ALERT_TRUNCATED_NAMES_CAP]
+        ev["evidence_truncated"] = notice()
+        while ev["evidence_truncated"] and _evidence_bytes(ev) > cap:
+            ev["evidence_truncated"].pop()          # only a tiny cap gets here; the cap still wins
+        if not ev["evidence_truncated"]:
+            ev.pop("evidence_truncated")
     return ev
 
 
@@ -16178,8 +16204,9 @@ def pqc_probe_tls(host, port=443, sni=None, timeout=PQC_PROBE_TIMEOUT, connect=N
     if v["ambiguous"]:
         # Some servers reject an empty key_share outright. Ask again the way browsers do: the PQ groups
         # plus x25519, with an x25519 share (any 32 bytes is a valid X25519 public value). The second
-        # hello differs from the first ONLY in its groups, so a server that refused the PQ-only offer
-        # and now picks x25519 has shown the refusal was about the groups: classical, high confidence.
+        # hello adds x25519 to the groups AND carries a key share for it, and a server may pick a group
+        # it already has a share for rather than ask for another (RFC 8446 4.2.8). So x25519 here shows
+        # what the server chose in that exchange, not that it lacks post-quantum support: medium.
         groups = list(PQC_TLS_GROUPS) + [0x001D]
         v2 = None
         try:
@@ -16191,10 +16218,10 @@ def pqc_probe_tls(host, port=443, sni=None, timeout=PQC_PROBE_TIMEOUT, connect=N
             pass
         if v2 and v2["verdict"] != "unknown":
             if group_alert and v2["verdict"] == "classical":
-                v2.update(confidence="high",
-                          note="the server refused the post-quantum-only offer (%s) and chose %s when it was"
-                               " offered with the same cipher suites and signature algorithms"
-                               % (parsed.get("alert_name"), v2.get("group") or "a classical group"))
+                v2.update(confidence="medium",
+                          note="the server refused the post-quantum-only offer (%s) and chose %s once a key"
+                               " share for it was included; that shows its choice, not that it lacks"
+                               " post-quantum support" % (parsed.get("alert_name"), v2.get("group") or "a classical group"))
             else:
                 v2["note"] = (v2["note"] + "; " if v2["note"] else "") + "answered on the fallback probe"
             v, res["fallback"] = v2, True
@@ -17394,6 +17421,8 @@ def pqc_name_map(dns_rows, resolve=None, cache=None, cap=PQC_NAME_RESOLVE_CAP, n
     (bounded; cached for an hour). Re-resolving a name the host already queried tells the resolver
     nothing new — but it is still outbound traffic, so with `allow_resolve` False (outbound probes off,
     or the host isolated) nothing is looked up and only captured answers and cached results are used.
+    `allow_resolve` may be a callable; it is asked again before every lookup, so a pause or isolation
+    that lands mid-way stops the lookups that haven't started.
     `wanted` (the destination IPs that need a name) stops the lookups once every one of them is named."""
     now = now or time.time()
     wanted = set(wanted) if wanted is not None else None
@@ -17412,7 +17441,7 @@ def pqc_name_map(dns_rows, resolve=None, cache=None, cap=PQC_NAME_RESOLVE_CAP, n
         if wanted is not None and wanted <= set(out):
             break                                    # every destination already has a name
         hit = cache.get(qn)
-        if not allow_resolve:
+        if not (allow_resolve() if callable(allow_resolve) else allow_resolve):
             if hit:
                 for ip in hit[1]:
                     out.setdefault(ip, qn)
@@ -17600,6 +17629,62 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None):
     return out
 
 
+PQC_SSH_PIDS_CAP = 20                # recorded sessions judged per SSH destination
+PQC_CONF_RANK = {"high": 2, "medium": 1, "low": 0}
+
+
+def _pqc_same_exe(a, b):
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def pqc_ssh_refine_for_pids(res, ssh_inv, exe, pids, procs=None, past=None, home_of=None):
+    """The client side of one SSH destination, judged from the sessions that actually connected to it
+    (`pids`, as recorded with the connections) — never from another running process of the same
+    program. A recorded pid counts while it still runs the same program (pids are reused); otherwise
+    its recorded process (`past(pid, exe)` -> {user, cmdline}) is used; failing both, the session is
+    unknown and confidence drops. When the sessions disagree, the result is 'mixed' (the destination's
+    connections were made with different key-exchange settings) rather than any one session's answer."""
+    procs = procs or {}
+    seen = []
+    for pid in pids or []:
+        if pid and pid not in seen:
+            seen.append(pid)
+    results = []
+    for pid in seen[-PQC_SSH_PIDS_CAP:]:
+        p = procs.get(pid)
+        who = p if (p and _pqc_same_exe(p.get("exe"), exe)) else None
+        if who is None and past is not None:
+            try:
+                who = past(pid, exe)
+            except Exception:  # noqa: BLE001 — attribution is best-effort
+                who = None
+        r = pqc_ssh_client_refine(res, ssh_inv, user=(who or {}).get("user"), cmdline=(who or {}).get("cmdline"),
+                                  home_of=home_of)
+        if not who and r.get("via") != "ssh -o KexAlgorithms on the command line":
+            why = "the session that made this connection has exited and its command line wasn't recorded"
+            r = dict(r, confidence="low" if r.get("confidence") == "low" else "medium",
+                     doubt="; ".join(x for x in (r.get("doubt"), why) if x))
+        results.append(r)
+    if not results:
+        return pqc_ssh_client_refine(res, ssh_inv, home_of=home_of)
+    kinds = {(r.get("status"), tuple(r.get("kex") or [])) for r in results}
+    if len(kinds) == 1:
+        return min(results, key=lambda r: PQC_CONF_RANK.get(r.get("confidence"), 0))
+    statuses = sorted({str(r.get("status")) for r in results})
+    out = dict(res)
+    out.update(status="mixed", kex=[], confidence="low", via="%d SSH sessions" % len(results),
+               doubt="the %d sessions recorded for this destination used different key-exchange settings (%s)"
+                     % (len(results), ", ".join(statuses)))
+    return out
+
+
 def pqc_outcome(dest, server, client):
     """Combine the server's probe result and the client's stack into {outcome, confidence, note}.
     outcome: protected | harvestable | unknown | pending | not-assessed | unencrypted."""
@@ -17646,6 +17731,10 @@ def pqc_outcome(dest, server, client):
         return {"outcome": "harvestable", "confidence": "expected",
                 "note": "server only offers the pre-standard Kyber draft" + quic}
     # the server agrees ML-KEM; it now depends on the client
+    if cst == "mixed":
+        return {"outcome": "unknown", "confidence": "low",
+                "note": "server agrees %s, but %s" % (server.get("group"), (client or {}).get("doubt")
+                                                      or "this destination's sessions used different settings")}
     if cst == "pq-default" or (kind == "ssh" and cst == "pq"):
         conf = "verified" if (client or {}).get("confidence") == "high" and server.get("confidence") == "high" else "expected"
         return {"outcome": "protected", "confidence": conf,
@@ -17669,12 +17758,14 @@ def pqc_cert_sni(summary):
     return name if name and "." in name else None
 
 
-def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_pids=None, learn_name=None):
+def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_pids=None, learn_name=None,
+                       ssh_refine=None):
     """The exposure map. `probe` is PQCCollector.probe (cached, budgeted, gated); destinations are
     probed in rank order so the budget goes to what matters most. `client_fn(exe, pid)` identifies
     the client stack; `live_pids` maps an executable to a running pid (for mapped-library checks).
     When a TLS destination has no known name and the nameless probe doesn't answer post-quantum,
-    `learn_name(ip, port)` reads the server's default certificate for a name to probe with again."""
+    `learn_name(ip, port)` reads the server's default certificate for a name to probe with again.
+    `ssh_refine(client, exe, pids)` narrows an SSH client to the sessions recorded for the destination."""
     dests = sorted(pqc_destinations(rows, names), key=pqc_dest_order)
     client_fn = client_fn or (lambda exe, pid: None)
     live_pids = live_pids or {}
@@ -17700,7 +17791,12 @@ def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_
             server = servers[sk]
             if server and server.get("sni") and not d.get("name"):
                 d["name"] = server["sni"]
-        client = client_fn(d["exe"], live_pids.get(d["exe"]) or (d["pids"][-1] if d["pids"] else None)) or {}
+        recorded = d["pids"][-PQC_SSH_PIDS_CAP:]
+        client = client_fn(d["exe"], live_pids.get(d["exe"]) or (recorded[-1] if recorded else None)) or {}
+        if ssh_refine is not None and client.get("stack") == "openssh":
+            # SSH settings are per session: judge the processes RECORDED for this destination, never
+            # another running process of the same program (pqc_ssh_refine_for_pids)
+            client = ssh_refine(client, d["exe"], recorded) or client
         o = pqc_outcome(d, server, client)
         row = {"process": d["process"], "exe": d["exe"], "dest": d.get("name") or d["ip"], "ip": d["ip"],
                "name_source": (server or {}).get("name_source") or ("dns" if d.get("name") else None),
@@ -18257,10 +18353,11 @@ def _pqc_cbom_iso(v):
 PQC_CBOM_HOME_RE = re.compile(r"(/Users|/home)/([^/\s\"'<>:;,()]+)")
 
 
-def pqc_cbom_redact(bom, home=None):
-    """Replace every user's home directory in the BOM's text: the agent's own `home` becomes '~', any
-    other /Users/<name> or /home/<name> becomes '~user1', '~user2', … (numbered per export, so the
-    export never carries a username, not even hashed). /Users/Shared is not a home and is kept."""
+def pqc_home_redactor(home=None):
+    """A string -> string function that replaces every user's home directory: the agent's own `home`
+    becomes '~', any other /Users/<name> or /home/<name> becomes '~user1', '~user2', … (numbered in the
+    order met, so an export never carries a username, not even hashed). /Users/Shared is not a home and
+    is kept. The numbering persists across calls, so one export's references and text share a mapping."""
     home = (home or "").rstrip("/")
     seen = {}
 
@@ -18276,6 +18373,12 @@ def pqc_cbom_redact(bom, home=None):
                 seen[key] = "~user%d" % (len(seen) + 1)
             return seen[key]
         return PQC_CBOM_HOME_RE.sub(sub, s)
+    return fix
+
+
+def pqc_cbom_redact(bom, home=None, redactor=None):
+    """`bom` with every string passed through `redactor` (default: pqc_home_redactor(home))."""
+    fix = redactor or pqc_home_redactor(home)
 
     def walk(v):
         if isinstance(v, str):
@@ -18299,11 +18402,14 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     now = now if now is not None else time.time()
     comps, deps, algs = [], {}, {}
 
+    red = pqc_home_redactor(home)
+
     def clean(p):
-        p = str(p or "")
-        if home and (p == home or p.startswith(home.rstrip("/") + "/")):
-            p = "~" + p[len(home.rstrip("/")):]
-        return p
+        return red(str(p or ""))
+
+    def slug(*parts):
+        # references are built from REDACTED identifiers: a hash of a raw path would carry the username
+        return _pqc_cbom_slug(*(red(p) if isinstance(p, str) else p for p in parts))
 
     def props(**kv):
         out = []
@@ -18345,7 +18451,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     software = []
 
     def tls_impl(stack, version, status, label, path=None, source=None, note=None, confidence=None, bundled=None):
-        ref = "software/" + (stack or "unknown") + "/" + _pqc_cbom_slug(stack, version, path, bundled)
+        ref = "software/" + (stack or "unknown") + "/" + slug(stack, version, path, bundled)
         if any(c["bom-ref"] == ref for c in comps):
             return ref
         add({"type": "library", "bom-ref": ref, "name": PQC_CBOM_STACKS.get(stack) or _pqc_stack_label(stack),
@@ -18365,7 +18471,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         software.append(ref)
     for r in inv.get("runtimes") or []:
         rv = r.get("runtime_version") or r.get("version")
-        app = "software/runtime/" + _pqc_cbom_slug(r.get("kind"), r.get("name"), r.get("path"))
+        app = "software/runtime/" + slug(r.get("kind"), r.get("name"), r.get("path"))
         add({"type": "application", "bom-ref": app, "name": str(r.get("name") or r.get("kind") or "runtime"),
              "version": str(rv or "unknown"),
              "properties": props(path=clean(r.get("path")), kind=r.get("kind"), tls_library=r.get("lib"),
@@ -18381,7 +18487,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     ssh = inv.get("ssh") or {}
     ver = ssh.get("version") or {}
     if ver.get("openssh"):
-        app = "software/openssh/" + _pqc_cbom_slug(ver.get("openssh"))
+        app = "software/openssh/" + slug(ver.get("openssh"))
         add({"type": "application", "bom-ref": app, "name": "OpenSSH", "version": str(ver["openssh"]),
              "properties": props(pqc__status=ssh.get("status"), supported_pq=ssh.get("supported_pq"))})
         software.append(app)
@@ -18416,7 +18522,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     certs = list(inv.get("certificates") or [])
     for c in certs:
         sha = str(c.get("sha256") or "")
-        cref = "crypto/certificate/" + (sha[:16] or _pqc_cbom_slug(c.get("subject"), c.get("not_after")))
+        cref = "crypto/certificate/" + (sha[:16] or slug(c.get("subject"), c.get("not_after")))
         if any(x["bom-ref"] == cref for x in comps):
             continue
         key_name = c.get("key_alg") or "unknown"
@@ -18454,10 +18560,10 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         # one row per (bind address, port): the same port can be served by different programs on
         # different addresses, so the address is part of the identity
         addrs = sorted(str(a) for a in (r.get("addresses") or [r.get("probe_host") or "*"]))
-        lref = "crypto/protocol/listener-%s-%s-%s" % (svc, r.get("port"), _pqc_cbom_slug(*addrs))
+        lref = "crypto/protocol/listener-%s-%s-%s" % (svc, r.get("port"), slug(*addrs))
         n = 2
         while any(c["bom-ref"] == lref for c in comps):
-            lref = "crypto/protocol/listener-%s-%s-%s-%d" % (svc, r.get("port"), _pqc_cbom_slug(*addrs), n)
+            lref = "crypto/protocol/listener-%s-%s-%s-%d" % (svc, r.get("port"), slug(*addrs), n)
             n += 1
         refs = [alg(r.get("group"), "kex")] if r.get("group") else []
         pp = {"type": "ssh" if svc == "ssh" else "tls"}
@@ -18479,7 +18585,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         dep(host_ref, depends=[lref])
 
     for v in inv.get("vpn") or []:
-        vref = "crypto/protocol/vpn-%s-%s" % (v.get("kind") or "vpn", _pqc_cbom_slug(v.get("name"), v.get("path")))
+        vref = "crypto/protocol/vpn-%s-%s" % (v.get("kind") or "vpn", slug(v.get("name"), v.get("path")))
         refs = []
         if v.get("kind") == "wireguard":
             refs = [alg("X25519", "kex")]
@@ -18504,7 +18610,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         dep(host_ref, depends=[vref])
 
     for s in inv.get("safe") or []:
-        sref = "crypto/algorithm/at-rest-" + _pqc_cbom_slug(s.get("name"), s.get("detail"))
+        sref = "crypto/algorithm/at-rest-" + slug(s.get("name"), s.get("detail"))
         detail = str(s.get("detail") or "")
         ap = {"primitive": "block-cipher" if "aes" in detail.lower() else "unknown"}
         add({"type": "cryptographic-asset", "bom-ref": sref, "name": "%s (%s)" % (s.get("name"), detail) if detail else str(s.get("name")),
@@ -18517,7 +18623,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     if include_destinations:
         for r in (exp.get("rows") or [])[:PQC_EXPOSURE_ROWS]:
             srv, cli = r.get("server") or {}, r.get("client") or {}
-            sref = "service/" + _pqc_cbom_slug(r.get("proto"), r.get("ip"), r.get("port"), r.get("dest"))
+            sref = "service/" + slug(r.get("proto"), r.get("ip"), r.get("port"), r.get("dest"))
             if any(x["bom-ref"] == sref for x in services):
                 continue
             services.append({"bom-ref": sref, "name": "%s:%s" % (r.get("dest") or r.get("ip"), r.get("port")),
@@ -18560,7 +18666,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         if d["provides"]:
             out["provides"] = d["provides"]
         bom["dependencies"].append(out)
-    return pqc_cbom_redact(bom, home)
+    return pqc_cbom_redact(bom, redactor=red)
 
 
 
@@ -18579,6 +18685,7 @@ class PQCCollector:
         self.history = history
         self.enabled = enabled
         self.probe_forced_off = not probe_enabled      # --no-pqc-probe: the host's own, final word
+        self.probe_unsaved = False                     # a runtime change that couldn't be stored
         self.probe_enabled = probe_enabled
         self.interval = max(300, int(interval))
         self.inventory_interval = max(self.interval, int(inventory_interval))
@@ -18648,22 +18755,21 @@ class PQCCollector:
         rows = h.pqc_outbound(PQC_EXPOSURE_DAYS)
         wanted = {(r.get("raddr") or "").strip("[]") for r in rows or []} - {""}
         names = pqc_name_map(h.recent_dns(days=PQC_EXPOSURE_DAYS, limit=5000), cache=collector._name_cache,
-                             allow_resolve=collector.outbound_allowed(), wanted=wanted)
+                             allow_resolve=collector.outbound_allowed, wanted=wanted)
         live, procs = {}, collect_processes()
         for pid, p in procs.items():
             if p.get("exe"):
                 live.setdefault(p["exe"], pid)
 
         def client(exe, pid):
-            res = pqc_client_stack(exe, pid, collector.inventory, pqc_platform_client_stack, collector.catalog,
-                                   collector._client_cache)
-            if res and res.get("stack") == "openssh":
-                p = procs.get(pid) or {}
-                res = pqc_ssh_client_refine(res, (collector.inventory or {}).get("ssh"), user=p.get("user"),
-                                            cmdline=p.get("cmdline"))
-            return res
+            return pqc_client_stack(exe, pid, collector.inventory, pqc_platform_client_stack, collector.catalog,
+                                    collector._client_cache)
+
+        def ssh_refine(res, exe, pids):
+            return pqc_ssh_refine_for_pids(res, (collector.inventory or {}).get("ssh"), exe, pids, procs,
+                                           past=getattr(h, "pqc_process_record", None))
         return pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
-                                  learn_name=collector.learn_name)
+                                  learn_name=collector.learn_name, ssh_refine=ssh_refine)
 
     def _default_watch(self, collector):
         w = pqc_platform_watch()
@@ -18715,9 +18821,15 @@ class PQCCollector:
         if enabled and self.probe_forced_off:
             return {"ok": False, "error": "outbound probes were turned off on this host with --no-pqc-probe"}
         self.probe_enabled = enabled
-        if self.history is not None:
-            self.history.meta_set("pqc_probe_setting", "on" if enabled else "off")
-        return {"ok": True, "probe_enabled": self.probe_enabled, "outbound_allowed": self.outbound_allowed()}
+        saved = self.history is not None and self.history.meta_set("pqc_probe_setting",
+                                                                   "on" if enabled else "off") is True
+        self.probe_unsaved = not saved
+        res = {"ok": True, "probe_enabled": self.probe_enabled, "outbound_allowed": self.outbound_allowed(),
+               "persisted": saved}
+        if not saved:
+            res["warning"] = ("%s until the agent restarts: the setting couldn't be saved (the history database "
+                              "is off, read-only or failing)" % ("Paused" if not enabled else "Resumed"))
+        return res
 
     def learn_name(self, ip, port):
         """A server name for `ip` from the certificate it serves without SNI. Outbound, so it honours the
@@ -18880,7 +18992,7 @@ class PQCCollector:
         except Exception:  # noqa: BLE001
             isolated = False
         return {"enabled": self.enabled, "probe_enabled": self.probe_enabled, "phase": 4,
-                "probe_forced_off": self.probe_forced_off, "isolated": isolated,
+                "probe_forced_off": self.probe_forced_off, "probe_unsaved": self.probe_unsaved, "isolated": isolated,
                 "outbound_allowed": bool(self.enabled and self.probe_enabled and not isolated),
                 "busy": self.run_lock.locked(), "watch_learned": self.watch_baseline is not None,
                 "watch_error": self.watch_error,
@@ -19951,6 +20063,19 @@ class HistoryDB:
                 pass
 
 
+    def pqc_process_record(self, pid, exe):
+        """{user, cmdline} of the most recent recorded process with this pid AND program, or None. Used
+        to attribute a past connection to the session that made it once that process has exited."""
+        if not self.enabled or not pid or not exe:
+            return None
+        with self.lock:
+            try:
+                r = self.conn.execute("SELECT user, cmdline FROM processes WHERE pid=? AND exe=? "
+                                      "ORDER BY last_seen DESC LIMIT 1", (int(pid), str(exe))).fetchone()
+            except Exception:  # noqa: BLE001
+                return None
+        return {"user": r[0], "cmdline": r[1]} if r else None
+
     def pqc_outbound(self, days=7, limit=20000):
         """Outbound connections seen in the last `days` (internal and public), for the quantum-exposure
         map: one row per connection key with the program, destination, how often it was seen, and pid."""
@@ -20005,15 +20130,22 @@ class HistoryDB:
                 return None
 
     def meta_set(self, key, value):
+        """Store one setting. True when it was written (callers that must know — a setting an operator
+        changed — report a failed write instead of claiming it was saved)."""
         if not self.enabled:
-            return
+            return False
         with self.lock:
             try:
                 self.conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
                 self.conn.commit()
+                return True
             except Exception:  # noqa: BLE001
-                pass
+                try:
+                    self.conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
 
     def known_files(self):
         """Load the file baseline as path -> (mtime, size). Used to diff for new/changed files."""

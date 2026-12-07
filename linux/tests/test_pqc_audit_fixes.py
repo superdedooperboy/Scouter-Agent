@@ -8,6 +8,8 @@
 - P2  CBOM listener bom-refs are unique across bind addresses.
 - --  CBOM exports redact every user's home directory, not only the agent's own.
 
+Round 2 (below): the recorded SSH session decides, an unsaved or mid-lookup pause, CBOM references built
+from redacted paths, and a bounded truncation notice.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -205,6 +207,186 @@ class CbomListenerIdsAndRedaction(unittest.TestCase):
     def test_redaction_is_consistent_within_one_export(self):
         b = agent.pqc_cbom_redact({"a": "/Users/bob/x", "b": ["/Users/bob/y", "/Users/eve/z"]})
         self.assertEqual(b, {"a": "~user1/x", "b": ["~user1/y", "~user2/z"]})
+
+
+# ---------------------------------------------------------------------------------------------------
+# Review round 2
+# ---------------------------------------------------------------------------------------------------
+SSH_SERVER = {"proto": "ssh", "verdict": "pq", "group": "mlkem768x25519-sha256", "confidence": "high",
+              "kex": ["mlkem768x25519-sha256", "curve25519-sha256"], "sni": None}
+PQ_CMD = "ssh -o KexAlgorithms=mlkem768x25519-sha256 other.example"
+CLASSICAL_CMD = "ssh -o KexAlgorithms=curve25519-sha256 target.example"
+
+
+class SshJudgesTheRecordedSession(unittest.TestCase):
+    """Round 2, P1: with two SSH sessions running, the destination's row used whichever ssh process
+    came first, so a classical session to the target was reported 'protected / verified' because of
+    another session's PQ override."""
+
+    def _exposure(self, rows, procs, past=None):
+        d = tempfile.mkdtemp()
+        h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+        c = agent.PQCCollector(h, enabled=True)
+        c.inventory = {"ssh": SSH_INV}
+        c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
+        h.pqc_outbound = lambda days: rows
+        h.recent_dns = lambda days, limit: []
+        if past is not None:
+            h.pqc_process_record = past
+        orig = agent.collect_processes
+        agent.collect_processes = lambda: procs
+        try:
+            exp = c._default_exposure(c)
+        finally:
+            agent.collect_processes = orig
+        return [r for r in exp["rows"] if r["kind"] == "ssh"]
+
+    def _row(self, pid):
+        return {"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "exe": "/usr/bin/ssh", "proc_name": "ssh",
+                "public": 1, "times_seen": 1, "last_seen": 1796540000, "pid": pid}
+
+    def test_the_recorded_session_decides_not_the_first_live_one(self):
+        procs = {100: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": PQ_CMD},
+                 200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": CLASSICAL_CMD}}
+        (r,) = self._exposure([self._row(200)], procs)
+        self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]),
+                         ("harvestable", "curve25519-sha256", "verified"))
+
+    def test_sessions_that_disagree_are_reported_as_ambiguous(self):
+        procs = {100: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": PQ_CMD},
+                 200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": CLASSICAL_CMD}}
+        (r,) = self._exposure([self._row(100), dict(self._row(200), rport=22)], procs)
+        self.assertEqual((r["outcome"], r["confidence"]), ("unknown", "low"))
+        self.assertIn("different key-exchange settings", r["note"])
+        self.assertEqual(r["client"]["status"], "mixed")
+
+    def test_an_exited_session_uses_its_recorded_process(self):
+        past = lambda pid, exe: {"user": "alice", "cmdline": CLASSICAL_CMD} if pid == 300 else None
+        (r,) = self._exposure([self._row(300)], {}, past)
+        self.assertEqual((r["outcome"], r["confidence"]), ("harvestable", "verified"))
+
+    def test_an_unattributable_session_is_never_verified(self):
+        (r,) = self._exposure([self._row(300)], {}, lambda pid, exe: None)
+        self.assertEqual(r["outcome"], "protected")             # the system config (PQ) still applies…
+        self.assertEqual(r["confidence"], "expected")            # …but it can't be verified for that session
+        self.assertIn("exited", r["note"])
+
+    def test_a_reused_pid_running_another_program_is_not_trusted(self):
+        procs = {200: {"exe": "/bin/zsh", "user": "alice", "cmdline": PQ_CMD}}
+        past = lambda pid, exe: {"user": "alice", "cmdline": CLASSICAL_CMD}
+        (r,) = self._exposure([self._row(200)], procs, past)
+        self.assertEqual(r["negotiated"], "curve25519-sha256")
+
+    def test_history_lookup_matches_pid_and_program(self):
+        d = tempfile.mkdtemp()
+        h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+        node = {"id": "proc:300", "type": "process", "label": "ssh", "severity": "info", "score": 0,
+                "detail": {"pid": 300, "ppid": 1, "user": "alice", "exe": "/usr/bin/ssh", "cmdline": CLASSICAL_CMD}}
+        h._record({"nodes": [node], "edges": []}, 100)
+        self.assertEqual(h.pqc_process_record(300, "/usr/bin/ssh"), {"user": "alice", "cmdline": CLASSICAL_CMD})
+        self.assertIsNone(h.pqc_process_record(300, "/bin/zsh"))
+
+
+class PauseIsHonestAndImmediate(unittest.TestCase):
+    """Round 2, P2: Pause reported success with a read-only history database (and the next start came
+    up with probes on), and a pause during a DNS lookup didn't stop the next one."""
+
+    def test_an_unsaved_pause_says_so(self):
+        import sqlite3
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "h.db")
+        h = agent.HistoryDB(path=path)
+        h.conn.close()
+        h.conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True, check_same_thread=False)
+        c = agent.PQCCollector(h, enabled=True)
+        r = c.set_probe(False)
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["persisted"])
+        self.assertIn("until the agent restarts", r["warning"])
+        self.assertFalse(c.outbound_allowed())                  # in effect now…
+        self.assertTrue(c.status()["probe_unsaved"])            # …and visibly not saved
+        self.assertTrue(agent.PQCCollector(h, enabled=True).probe_enabled)   # what a restart would do
+
+    def test_a_saved_pause_says_so(self):
+        h = agent.HistoryDB(path=os.path.join(tempfile.mkdtemp(), "h.db"))
+        r = agent.PQCCollector(h, enabled=True).set_probe(False)
+        self.assertTrue(r["persisted"])
+        self.assertNotIn("warning", r)
+
+    def test_a_pause_mid_lookup_stops_the_next_lookup(self):
+        gate, calls = {"open": True}, []
+
+        def resolve(n):
+            calls.append(n)
+            gate["open"] = False                                # the operator pauses during this lookup
+            return {"192.0.2.1"}
+        dns = [{"qname": "a.example", "qtype": "A"}, {"qname": "b.example", "qtype": "A"}]
+        agent.pqc_name_map(dns, resolve=resolve, cache={}, allow_resolve=lambda: gate["open"])
+        self.assertEqual(calls, ["a.example"])
+
+    def test_the_collector_passes_a_live_gate(self):
+        with open(agent.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("allow_resolve=collector.outbound_allowed, wanted=wanted", src)
+
+
+class CbomRefsFromRedactedPaths(unittest.TestCase):
+    """Round 2, P2: references were hashed from the raw path, so changing only the username changed a
+    library's bom-ref even though its displayed path stayed ~user1/lib/libssl.so."""
+
+    def _refs(self, user):
+        inv = dict(INV, libraries=[{"stack": "openssl", "version": "3.0.2", "status": "classical", "name": "OpenSSL",
+                                    "path": "/home/%s/lib/libssl.so" % user}],
+                   vpn=[{"name": "wg0", "kind": "wireguard", "path": "/home/%s/wg0.conf" % user, "status": "classical"}],
+                   runtimes=[{"kind": "python", "name": "Python", "path": "/home/%s/py/bin/python3" % user,
+                              "stack": "openssl", "version": "3.0.2", "status": "classical"}])
+        bom = agent.pqc_cbom(inv, None, agent.PQC_CATALOG, host="h", home="/root", now=1796540000)
+        return sorted(c["bom-ref"] for c in bom["components"]), json.dumps(bom)
+
+    def test_refs_do_not_depend_on_the_username(self):
+        a, text_a = self._refs("bob")
+        b, text_b = self._refs("carol")
+        self.assertEqual(a, b)
+        self.assertNotIn("bob", text_a)
+        self.assertNotIn("carol", text_b)
+
+    def test_two_users_same_relative_path_still_get_distinct_refs(self):
+        inv = dict(INV, libraries=[{"stack": "openssl", "version": "3.0.2", "status": "classical", "name": "OpenSSL",
+                                    "path": "/home/%s/lib/libssl.so" % u} for u in ("bob", "carol")])
+        refs = [c["bom-ref"] for c in agent.pqc_cbom(inv, None, agent.PQC_CATALOG, home="/root")["components"]
+                if c["bom-ref"].startswith("software/openssl/")]
+        self.assertEqual(len(refs), len(set(refs)))
+        self.assertEqual(len(refs), 2)
+
+
+class TruncationNoticeIsBounded(unittest.TestCase):
+    """Round 2, P3: a long field name, once dropped, made the evidence_truncated notice itself push the
+    record over the cap (70,028 bytes)."""
+
+    def test_a_long_dropped_field_name_does_not_break_the_cap(self):
+        det = {"cmdline": "curl x", "A" * 70000: "y", "big": "z" * 7000}
+        ev = agent.alert_evidence({"detail": det})
+        self.assertLessEqual(len(json.dumps(ev)), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertTrue(all(len(n) <= agent.ALERT_TRUNCATED_NAME_CHARS + 1 for n in ev["evidence_truncated"]))
+
+    def test_many_long_names_stay_within_the_notice_budget(self):
+        det = {"cmdline": "c", **{("k%03d" % i) + "N" * 900: "v" * 900 for i in range(120)}}
+        ev = agent.alert_evidence({"detail": det})
+        self.assertLessEqual(len(json.dumps(ev)), agent.ALERT_EVIDENCE_MAX_BYTES)
+        self.assertLessEqual(len(json.dumps(ev["evidence_truncated"])), agent.ALERT_TRUNCATED_NOTICE_BYTES)
+
+    def test_the_last_resort_always_terminates(self):
+        """Found while checking the round-2 tests against the old code: halving a 2-character clamped
+        string ("c…") gave the same length back, so the last-resort loop could spin forever."""
+        for det in ({"cmdline": "c", "exe": "e", "evidence_truncated": ["N" * 70000]},
+                    {"cmdline": "curl x", "A" * 70000: "y"}):
+            for cap in (60, 4000, agent.ALERT_EVIDENCE_MAX_BYTES):
+                ev = agent.fit_alert_evidence(dict(det), cap=cap)
+                self.assertLessEqual(len(json.dumps(ev)), cap, cap)
+
+    def test_long_nested_keys_are_cut(self):
+        ev = agent.alert_evidence({"detail": {"env": {"K" * 5000: "v"}}})
+        self.assertEqual([len(k) for k in ev["env"]], [agent.ALERT_EVIDENCE_KEY_CAP])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@
 - --  CBOM exports redact every user's home directory, not only the agent's own.
 
 Round 2 (below): the recorded SSH session decides, an unsaved or mid-lookup pause, CBOM references built
-from redacted paths, and a bounded truncation notice.
+from redacted paths, and a bounded truncation notice. Round 3: an SSH connection is tied to the process
+INSTANCE that made it (time window / start time), and overlapping Pause / Resume requests are serialized.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -17,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -221,7 +223,10 @@ CLASSICAL_CMD = "ssh -o KexAlgorithms=curve25519-sha256 target.example"
 class SshJudgesTheRecordedSession(unittest.TestCase):
     """Round 2, P1: with two SSH sessions running, the destination's row used whichever ssh process
     came first, so a classical session to the target was reported 'protected / verified' because of
-    another session's PQ override."""
+    another session's PQ override. Round 3, P1: a session is tied to its process INSTANCE (pids are
+    reused, often by another ssh), and an unidentified session never yields 'verified'."""
+
+    NOW = None
 
     def _exposure(self, rows, procs, past=None):
         d = tempfile.mkdtemp()
@@ -231,60 +236,120 @@ class SshJudgesTheRecordedSession(unittest.TestCase):
         c.probe = lambda proto, host, port, sni=None, **kw: dict(SSH_SERVER, host=host, port=port)
         h.pqc_outbound = lambda days: rows
         h.recent_dns = lambda days, limit: []
-        if past is not None:
-            h.pqc_process_record = past
+        h.pqc_process_records = past or (lambda pid, exe, start, end: [])
         orig = agent.collect_processes
-        agent.collect_processes = lambda: procs
+        agent.collect_processes = lambda: {k: dict(v) for k, v in procs.items()}
         try:
             exp = c._default_exposure(c)
         finally:
             agent.collect_processes = orig
         return [r for r in exp["rows"] if r["kind"] == "ssh"]
 
-    def _row(self, pid):
+    @staticmethod
+    def _row(pid, first_ago=600, last_ago=60):
+        now = int(time.time())
         return {"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "exe": "/usr/bin/ssh", "proc_name": "ssh",
-                "public": 1, "times_seen": 1, "last_seen": 1796540000, "pid": pid}
+                "public": 1, "times_seen": 1, "first_seen": now - first_ago, "last_seen": now - last_ago, "pid": pid}
+
+    @staticmethod
+    def _proc(cmd, elapsed="20:00"):                         # started 20 minutes ago: before the connection
+        return {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": cmd, "elapsed": elapsed}
 
     def test_the_recorded_session_decides_not_the_first_live_one(self):
-        procs = {100: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": PQ_CMD},
-                 200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": CLASSICAL_CMD}}
+        procs = {100: self._proc(PQ_CMD), 200: self._proc(CLASSICAL_CMD)}
         (r,) = self._exposure([self._row(200)], procs)
         self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]),
                          ("harvestable", "curve25519-sha256", "verified"))
 
     def test_sessions_that_disagree_are_reported_as_ambiguous(self):
-        procs = {100: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": PQ_CMD},
-                 200: {"exe": "/usr/bin/ssh", "user": "alice", "cmdline": CLASSICAL_CMD}}
-        (r,) = self._exposure([self._row(100), dict(self._row(200), rport=22)], procs)
+        procs = {100: self._proc(PQ_CMD), 200: self._proc(CLASSICAL_CMD)}
+        (r,) = self._exposure([self._row(100), self._row(200)], procs)
         self.assertEqual((r["outcome"], r["confidence"]), ("unknown", "low"))
         self.assertIn("different key-exchange settings", r["note"])
         self.assertEqual(r["client"]["status"], "mixed")
 
     def test_an_exited_session_uses_its_recorded_process(self):
-        past = lambda pid, exe: {"user": "alice", "cmdline": CLASSICAL_CMD} if pid == 300 else None
+        past = lambda pid, exe, start, end: [{"user": "alice", "cmdline": CLASSICAL_CMD}] if pid == 300 else []
         (r,) = self._exposure([self._row(300)], {}, past)
         self.assertEqual((r["outcome"], r["confidence"]), ("harvestable", "verified"))
 
     def test_an_unattributable_session_is_never_verified(self):
-        (r,) = self._exposure([self._row(300)], {}, lambda pid, exe: None)
+        (r,) = self._exposure([self._row(300)], {})
         self.assertEqual(r["outcome"], "protected")             # the system config (PQ) still applies…
         self.assertEqual(r["confidence"], "expected")            # …but it can't be verified for that session
-        self.assertIn("exited", r["note"])
+        self.assertIn("couldn't be identified", r["note"])
 
     def test_a_reused_pid_running_another_program_is_not_trusted(self):
-        procs = {200: {"exe": "/bin/zsh", "user": "alice", "cmdline": PQ_CMD}}
-        past = lambda pid, exe: {"user": "alice", "cmdline": CLASSICAL_CMD}
+        procs = {200: dict(self._proc(PQ_CMD), exe="/bin/zsh")}
+        past = lambda pid, exe, start, end: [{"user": "alice", "cmdline": CLASSICAL_CMD}]
         (r,) = self._exposure([self._row(200)], procs, past)
         self.assertEqual(r["negotiated"], "curve25519-sha256")
 
-    def test_history_lookup_matches_pid_and_program(self):
+    # ---- round 3 ----
+    def test_a_connection_with_no_recorded_pid_is_never_verified(self):
+        """Round 3 repro 1: no pid -> the system config was used with full confidence."""
+        (r,) = self._exposure([self._row(None)], {100: self._proc(PQ_CMD)})
+        self.assertEqual((r["outcome"], r["confidence"]), ("protected", "expected"))
+        self.assertIn("no process was recorded", r["note"])
+
+    def test_a_later_ssh_that_reused_the_pid_is_not_the_session(self):
+        """Round 3 repro 2: a later ssh session got the same pid (same program); its PQ override was
+        used for the earlier, classical connection. It started after the connection, so it isn't it."""
+        later = self._proc(PQ_CMD, elapsed="00:30")            # started 30 s ago; the connection 10 min ago
+        (r,) = self._exposure([self._row(200)], {200: later})
+        self.assertNotEqual(r["confidence"], "verified")
+        self.assertIn("started after the connection", r["note"])
+        # …and with the recorded instance in history, that instance decides
+        past = lambda pid, exe, start, end: [{"user": "alice", "cmdline": CLASSICAL_CMD}]
+        (r,) = self._exposure([self._row(200)], {200: later}, past)
+        self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]),
+                         ("harvestable", "curve25519-sha256", "verified"))
+
+    def test_history_picks_the_instance_seen_during_the_connection_not_the_newest(self):
+        """Round 3 repro 3: the history fallback took the newest process with that pid and program."""
         d = tempfile.mkdtemp()
         h = agent.HistoryDB(path=os.path.join(d, "h.db"))
-        node = {"id": "proc:300", "type": "process", "label": "ssh", "severity": "info", "score": 0,
+        now = int(time.time())
+        for cmd, first, last in ((CLASSICAL_CMD, now - 900, now - 50),      # held the connection
+                                 (PQ_CMD, now - 30, now - 5)):              # newer, reused pid
+            h.conn.execute("INSERT INTO processes(key,pid,ppid,user,name,exe,cmdline,first_seen,last_seen,times_seen)"
+                           " VALUES(?,?,?,?,?,?,?,?,?,1)", (cmd, 200, 1, "alice", "ssh", "/usr/bin/ssh", cmd, first, last))
+        h.conn.commit()
+        self.assertEqual(h.pqc_process_records(200, "/usr/bin/ssh", now - 600, now - 60),
+                         [{"user": "alice", "cmdline": CLASSICAL_CMD}])
+        self.assertEqual(h.pqc_process_records(200, "/usr/bin/ssh", now - 20, now - 10),
+                         [{"user": "alice", "cmdline": PQ_CMD}])
+        self.assertEqual(h.pqc_process_records(200, "/bin/zsh", now - 600, now - 60), [])
+        (r,) = self._exposure([self._row(200)], {}, h.pqc_process_records)
+        self.assertEqual((r["outcome"], r["negotiated"], r["confidence"]),
+                         ("harvestable", "curve25519-sha256", "verified"))
+
+    def test_two_recorded_instances_in_one_window_are_ambiguous(self):
+        past = lambda pid, exe, start, end: [{"user": "alice", "cmdline": CLASSICAL_CMD},
+                                             {"user": "alice", "cmdline": PQ_CMD}]
+        (r,) = self._exposure([self._row(200)], {}, past)
+        self.assertNotEqual(r["confidence"], "verified")
+        self.assertIn("more than one recorded ssh process", r["note"])
+
+    def test_a_live_process_without_a_start_time_is_not_trusted(self):
+        (r,) = self._exposure([self._row(200)], {200: dict(self._proc(CLASSICAL_CMD), elapsed=None)})
+        self.assertNotEqual(r["confidence"], "verified")
+
+    def test_history_records_processes_and_connections_together(self):
+        """The history writer records both in the same snapshot, which is what the window match relies on."""
+        d = tempfile.mkdtemp()
+        h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+        proc = {"id": "proc:300", "type": "process", "label": "ssh", "severity": "info", "score": 0,
                 "detail": {"pid": 300, "ppid": 1, "user": "alice", "exe": "/usr/bin/ssh", "cmdline": CLASSICAL_CMD}}
-        h._record({"nodes": [node], "edges": []}, 100)
-        self.assertEqual(h.pqc_process_record(300, "/usr/bin/ssh"), {"user": "alice", "cmdline": CLASSICAL_CMD})
-        self.assertIsNone(h.pqc_process_record(300, "/bin/zsh"))
+        rem = {"id": "remote:x", "type": "remote", "label": "203.0.113.5:22", "severity": "info", "score": 0,
+               "detail": {"raddr": "203.0.113.5", "rport": 22, "proto": "TCP", "public": True}}
+        now = int(time.time())
+        h._record({"nodes": [proc, rem], "edges": [{"source": "proc:300", "target": "remote:x",
+                                                     "rel": "connects_to"}]}, now)
+        (row,) = h.pqc_outbound(7)
+        self.assertEqual((row["pid"], row["first_seen"], row["last_seen"]), (300, now, now))
+        self.assertEqual(h.pqc_process_records(300, "/usr/bin/ssh", row["first_seen"], row["last_seen"]),
+                         [{"user": "alice", "cmdline": CLASSICAL_CMD}])
 
 
 class PauseIsHonestAndImmediate(unittest.TestCase):
@@ -323,6 +388,36 @@ class PauseIsHonestAndImmediate(unittest.TestCase):
         dns = [{"qname": "a.example", "qtype": "A"}, {"qname": "b.example", "qtype": "A"}]
         agent.pqc_name_map(dns, resolve=resolve, cache={}, allow_resolve=lambda: gate["open"])
         self.assertEqual(calls, ["a.example"])
+
+    def test_overlapping_pause_and_resume_save_what_they_show(self):
+        """Round 3, P2: Pause's write was delayed, Resume completed, then Pause's write landed. Both said
+        'persisted' and probes showed enabled, but a fresh start loaded the saved Pause."""
+        import threading
+        h = agent.HistoryDB(path=os.path.join(tempfile.mkdtemp(), "h.db"))
+        c = agent.PQCCollector(h, enabled=True)
+        real, inside, release = h.meta_set, threading.Event(), threading.Event()
+
+        def slow_first_write(key, value):
+            if value == "off" and not release.is_set():
+                inside.set()
+                release.wait(5)
+            return real(key, value)
+        h.meta_set = slow_first_write
+        out = {}
+        pause = threading.Thread(target=lambda: out.__setitem__("pause", c.set_probe(False)))
+        resume = threading.Thread(target=lambda: out.__setitem__("resume", c.set_probe(True)))
+        pause.start()
+        self.assertTrue(inside.wait(5))
+        resume.start()
+        resume.join(0.3)
+        self.assertTrue(resume.is_alive())                      # Resume waits for Pause to finish
+        release.set()
+        pause.join(5)
+        resume.join(5)
+        self.assertEqual((out["pause"]["probe_enabled"], out["resume"]["probe_enabled"]), (False, True))
+        self.assertTrue(out["pause"]["persisted"] and out["resume"]["persisted"])
+        self.assertEqual(c.probe_enabled, h.meta_get("pqc_probe_setting") == "on")   # live == saved
+        self.assertTrue(agent.PQCCollector(h, enabled=True).probe_enabled)           # a restart agrees
 
     def test_the_collector_passes_a_live_gate(self):
         with open(agent.__file__, encoding="utf-8") as f:

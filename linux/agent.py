@@ -16145,11 +16145,21 @@ def pqc_destinations(rows, names=None):
         key = (exe, ip, port, proto)
         d = out.setdefault(key, {"exe": exe, "process": r.get("proc_name") or os.path.basename(exe), "ip": ip,
                                  "port": port, "proto": proto, "name": names.get(ip),
-                                 "internal": _pqc_is_private(ip), "volume": 0, "last_seen": 0, "pids": []})
+                                 "internal": _pqc_is_private(ip), "volume": 0, "last_seen": 0, "pids": [],
+                                 "sessions": {}})
         d["volume"] += int(r.get("times_seen") or 1)
         d["last_seen"] = max(d["last_seen"], int(r.get("last_seen") or 0))
         if r.get("pid") and r["pid"] not in d["pids"]:
             d["pids"].append(r["pid"])
+        if r.get("pid"):
+            # when each pid was seen holding a connection here: ties the connection to a process INSTANCE
+            ls = int(r.get("last_seen") or 0) or None
+            fs = int(r.get("first_seen") or 0) or ls
+            w = d["sessions"].setdefault(r["pid"], [fs, ls])
+            if fs is not None:
+                w[0] = fs if w[0] is None else min(w[0], fs)
+            if ls is not None:
+                w[1] = ls if w[1] is None else max(w[1], ls)
         d["kind"] = pqc_dest_kind(proto, port)
     return list(out.values())
 
@@ -16314,36 +16324,72 @@ def _pqc_same_exe(a, b):
         return False
 
 
-def pqc_ssh_refine_for_pids(res, ssh_inv, exe, pids, procs=None, past=None, home_of=None):
-    """The client side of one SSH destination, judged from the sessions that actually connected to it
-    (`pids`, as recorded with the connections) — never from another running process of the same
-    program. A recorded pid counts while it still runs the same program (pids are reused); otherwise
-    its recorded process (`past(pid, exe)` -> {user, cmdline}) is used; failing both, the session is
-    unknown and confidence drops. When the sessions disagree, the result is 'mixed' (the destination's
-    connections were made with different key-exchange settings) rather than any one session's answer."""
+def _pqc_unattributed(r, why):
+    """An SSH client result whose session couldn't be identified: never more than medium confidence,
+    so an outcome built on it is never 'verified'."""
+    return dict(r, confidence="low" if r.get("confidence") == "low" else "medium",
+                doubt="; ".join(x for x in (r.get("doubt"), why) if x))
+
+
+def pqc_ssh_refine_for_pids(res, ssh_inv, exe, sessions, procs=None, past=None, home_of=None):
+    """The client side of one SSH destination, judged from the sessions that made its connections.
+    `sessions` is [(pid, first_seen, last_seen)]: each pid recorded with a connection to the destination
+    and when that connection was seen. A session is tied to the process INSTANCE, not just its pid
+    (pids are reused, often by another ssh):
+
+    1. the recorded process with that pid and program whose observed lifetime overlaps the connection's
+       window (`past(pid, exe, first_seen, last_seen)` -> distinct [{user, cmdline}]); the history writer
+       recorded both in the same snapshots. More than one distinct candidate is ambiguous;
+    2. else a running process with that pid and program that STARTED no later than the connection was
+       first seen (`procs[pid]["start"]`). A reused pid starts after the original's connection was last
+       seen, so it can't pass;
+    3. else the session is unknown.
+
+    An unknown session, or a connection with no recorded pid at all, never yields 'verified'. Sessions
+    that disagree make the client 'mixed' (the destination's connections used different settings)."""
     procs = procs or {}
-    seen = []
-    for pid in pids or []:
-        if pid and pid not in seen:
-            seen.append(pid)
+    windows = {}
+    for s in sessions or []:
+        s = tuple(s) if isinstance(s, (list, tuple)) else (s,)
+        pid = s[0] if s else None
+        if not pid:
+            continue
+        f = s[1] if len(s) > 1 else None
+        last = s[2] if len(s) > 2 else f
+        w = windows.setdefault(pid, [f, last])
+        if f is not None:
+            w[0] = f if w[0] is None else min(w[0], f)
+        if last is not None:
+            w[1] = last if w[1] is None else max(w[1], last)
     results = []
-    for pid in seen[-PQC_SSH_PIDS_CAP:]:
-        p = procs.get(pid)
-        who = p if (p and _pqc_same_exe(p.get("exe"), exe)) else None
-        if who is None and past is not None:
+    for pid, (f, last) in list(windows.items())[-PQC_SSH_PIDS_CAP:]:
+        who, why = None, None
+        if past is not None and f is not None:
             try:
-                who = past(pid, exe)
+                cands = past(pid, exe, f, last) or []
             except Exception:  # noqa: BLE001 — attribution is best-effort
-                who = None
+                cands = []
+            if len(cands) == 1:
+                who = cands[0]
+            elif len(cands) > 1:
+                why = "more than one recorded ssh process used this session's process ID while the connection was open"
+        if who is None and why is None:
+            p = procs.get(pid)
+            if p and _pqc_same_exe(p.get("exe"), exe):
+                start = p.get("start")
+                if start is not None and f is not None and start <= f + 1:     # etime has 1-second resolution
+                    who = p
+                elif start is not None and f is not None:
+                    why = "the running process with this session's ID started after the connection (the ID was reused)"
         r = pqc_ssh_client_refine(res, ssh_inv, user=(who or {}).get("user"), cmdline=(who or {}).get("cmdline"),
                                   home_of=home_of)
-        if not who and r.get("via") != "ssh -o KexAlgorithms on the command line":
-            why = "the session that made this connection has exited and its command line wasn't recorded"
-            r = dict(r, confidence="low" if r.get("confidence") == "low" else "medium",
-                     doubt="; ".join(x for x in (r.get("doubt"), why) if x))
+        if who is None:
+            r = _pqc_unattributed(r, why or "the session that made this connection couldn't be identified "
+                                            "(it has exited and wasn't recorded)")
         results.append(r)
     if not results:
-        return pqc_ssh_client_refine(res, ssh_inv, home_of=home_of)
+        return _pqc_unattributed(pqc_ssh_client_refine(res, ssh_inv, home_of=home_of),
+                                 "no process was recorded for this connection, so its session's settings are unknown")
     kinds = {(r.get("status"), tuple(r.get("kex") or [])) for r in results}
     if len(kinds) == 1:
         return min(results, key=lambda r: PQC_CONF_RANK.get(r.get("confidence"), 0))
@@ -16466,7 +16512,8 @@ def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_
         if ssh_refine is not None and client.get("stack") == "openssh":
             # SSH settings are per session: judge the processes RECORDED for this destination, never
             # another running process of the same program (pqc_ssh_refine_for_pids)
-            client = ssh_refine(client, d["exe"], recorded) or client
+            sessions = [(p,) + tuple((d.get("sessions") or {}).get(p) or (None, None)) for p in recorded]
+            client = ssh_refine(client, d["exe"], sessions) or client
         o = pqc_outcome(d, server, client)
         row = {"process": d["process"], "exe": d["exe"], "dest": d.get("name") or d["ip"], "ip": d["ip"],
                "name_source": (server or {}).get("name_source") or ("dns" if d.get("name") else None),
@@ -17356,6 +17403,7 @@ class PQCCollector:
         self.enabled = enabled
         self.probe_forced_off = not probe_enabled      # --no-pqc-probe: the host's own, final word
         self.probe_unsaved = False                     # a runtime change that couldn't be stored
+        self._probe_lock = threading.Lock()            # set_probe: change, save and answer as ONE step
         self.probe_enabled = probe_enabled
         self.interval = max(300, int(interval))
         self.inventory_interval = max(self.interval, int(inventory_interval))
@@ -17427,17 +17475,20 @@ class PQCCollector:
         names = pqc_name_map(h.recent_dns(days=PQC_EXPOSURE_DAYS, limit=5000), cache=collector._name_cache,
                              allow_resolve=collector.outbound_allowed, wanted=wanted)
         live, procs = {}, collect_processes()
+        t0 = time.time()
         for pid, p in procs.items():
             if p.get("exe"):
                 live.setdefault(p["exe"], pid)
+            el = _etime_seconds(p.get("elapsed")) if p.get("elapsed") else None
+            p["start"] = (t0 - el) if el is not None else None      # ties a pid to one process instance
 
         def client(exe, pid):
             return pqc_client_stack(exe, pid, collector.inventory, pqc_platform_client_stack, collector.catalog,
                                     collector._client_cache)
 
-        def ssh_refine(res, exe, pids):
-            return pqc_ssh_refine_for_pids(res, (collector.inventory or {}).get("ssh"), exe, pids, procs,
-                                           past=getattr(h, "pqc_process_record", None))
+        def ssh_refine(res, exe, sessions):
+            return pqc_ssh_refine_for_pids(res, (collector.inventory or {}).get("ssh"), exe, sessions, procs,
+                                           past=getattr(h, "pqc_process_records", None))
         return pqc_build_exposure(rows, names, collector.probe, collector.inventory, client, live,
                                   learn_name=collector.learn_name, ssh_refine=ssh_refine)
 
@@ -17490,12 +17541,15 @@ class PQCCollector:
             return {"ok": False, "error": "enabled must be true or false"}
         if enabled and self.probe_forced_off:
             return {"ok": False, "error": "outbound probes were turned off on this host with --no-pqc-probe"}
-        self.probe_enabled = enabled
-        saved = self.history is not None and self.history.meta_set("pqc_probe_setting",
-                                                                   "on" if enabled else "off") is True
-        self.probe_unsaved = not saved
-        res = {"ok": True, "probe_enabled": self.probe_enabled, "outbound_allowed": self.outbound_allowed(),
-               "persisted": saved}
+        # Serialized: overlapping Pause / Resume requests (local console and Mesh) must not interleave,
+        # or the live setting and the saved one can end up from different requests.
+        with self._probe_lock:
+            self.probe_enabled = enabled
+            saved = self.history is not None and self.history.meta_set("pqc_probe_setting",
+                                                                       "on" if enabled else "off") is True
+            self.probe_unsaved = not saved
+            res = {"ok": True, "probe_enabled": self.probe_enabled, "outbound_allowed": self.outbound_allowed(),
+                   "persisted": saved}
         if not saved:
             res["warning"] = ("%s until the agent restarts: the setting couldn't be saved (the history database "
                               "is off, read-only or failing)" % ("Paused" if not enabled else "Resumed"))
@@ -18570,18 +18624,21 @@ class HistoryDB:
                 pass
 
 
-    def pqc_process_record(self, pid, exe):
-        """{user, cmdline} of the most recent recorded process with this pid AND program, or None. Used
-        to attribute a past connection to the session that made it once that process has exited."""
-        if not self.enabled or not pid or not exe:
-            return None
+    def pqc_process_records(self, pid, exe, start, end):
+        """Distinct [{user, cmdline}] of the recorded processes with this pid AND program whose observed
+        lifetime overlaps [start, end] (a connection's window). The history writer records processes and
+        connections in the same snapshots, so the session that held the connection is among them; a
+        later process that reused the pid was first seen after it, so it isn't. [] when there's none."""
+        if not self.enabled or not pid or not exe or start is None or end is None:
+            return []
         with self.lock:
             try:
-                r = self.conn.execute("SELECT user, cmdline FROM processes WHERE pid=? AND exe=? "
-                                      "ORDER BY last_seen DESC LIMIT 1", (int(pid), str(exe))).fetchone()
+                rows = self.conn.execute(
+                    "SELECT DISTINCT user, cmdline FROM processes WHERE pid=? AND exe=? AND first_seen<=? "
+                    "AND last_seen>=? LIMIT 5", (int(pid), str(exe), int(end), int(start))).fetchall()
             except Exception:  # noqa: BLE001
-                return None
-        return {"user": r[0], "cmdline": r[1]} if r else None
+                return []
+        return [{"user": r[0], "cmdline": r[1]} for r in rows]
 
     def pqc_outbound(self, days=7, limit=20000):
         """Outbound connections seen in the last `days` (internal and public), for the quantum-exposure
@@ -18592,11 +18649,12 @@ class HistoryDB:
         with self.lock:
             try:
                 cur = self.conn.execute(
-                    "SELECT raddr, rport, proto, exe, proc_name, public, times_seen, last_seen, pid FROM connections "
-                    "WHERE direction='outbound' AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?",
+                    "SELECT raddr, rport, proto, exe, proc_name, public, times_seen, last_seen, pid, first_seen "
+                    "FROM connections WHERE direction='outbound' AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?",
                     (cutoff, int(limit)))
                 return [{"raddr": r[0], "rport": r[1], "proto": r[2], "exe": r[3], "proc_name": r[4], "public": r[5],
-                         "times_seen": r[6], "last_seen": r[7], "pid": r[8]} for r in cur.fetchall()]
+                         "times_seen": r[6], "last_seen": r[7], "pid": r[8], "first_seen": r[9]}
+                        for r in cur.fetchall()]
             except Exception:  # noqa: BLE001
                 return []
     def record_exec_events(self, rows):

@@ -21,7 +21,9 @@ Match scope; each connection is judged by its own ssh binary's version; scp / sf
 doubted for their fixed single-keyword options. Round 7: an Include's enclosing Host / Match condition
 carries into the included file; the SET of policy files and each ssh binary's identity are tracked with
 when Scouter first saw them in their current form, so a removal, a moved-in file or a replaced binary
-after a session started withholds 'verified'.
+after a session started withholds 'verified'. Round 8: `~` in an Include is the SSH user's home (a
+system-level one makes the policy per-user); caps apply to storage and display only, never to what a
+verdict reads; one file identity for every binary cache and the change tracker.
 (The TLS 40/71 finding is covered in test_pqc_core.py, the alert-evidence cap in test_alert_evidence.py.)
 Pure stdlib; the same file runs in both agents' test folders.
 """
@@ -1113,6 +1115,153 @@ class ThePolicyFilesAreTracked(unittest.TestCase):
         r = agent.pqc_ssh_client_refine(dict(BASE), inv, user="alice", since=now - 600,
                                         cmdline="ssh -oKexAlgorithms=-sntrup* h", home_of=lambda u: "/Users/" + u)
         self.assertEqual(r["confidence"], "medium")
+
+
+# ---------------------------------------------------------------------------- round 8
+def _rewrite_in_place(path, data):
+    """Change a file's contents keeping its inode, size and modification time (only ctime moves)."""
+    st = os.stat(path)
+    time.sleep(0.02)
+    with open(path, "r+b") as f:
+        f.write(data)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    st2 = os.stat(path)
+    assert (st2.st_ino, st2.st_size, st2.st_mtime_ns) == (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+class TildeIsTheSshUsersHome(unittest.TestCase):
+    """Round 8, P1: `Include ~/…` was expanded against the AGENT's home (os.path.expanduser), so with the
+    agent running as another account the user's included policy was silently missed (ssh -G loaded it
+    and chose classical; both agents said Verified · Protected)."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def setUp(self):
+        self.etc, self.home = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.home, ".ssh"))
+
+    def _write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def _refine(self, policy, user="alice", cmdline="ssh target.example"):
+        inv = dict(SSH_INV, **policy)
+        return agent.pqc_ssh_client_refine(dict(BASE), inv, user=user, cmdline=cmdline,
+                                           home_of=lambda u: self.home)
+
+    def test_a_users_tilde_include_is_read_from_their_home(self):
+        """The auditor's fixture."""
+        self._write(os.path.join(self.home, ".ssh", "config"), "Include ~/.ssh/legacy.conf\n")
+        self._write(os.path.join(self.home, ".ssh", "legacy.conf"), "KexAlgorithms curve25519-sha256\n")
+        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        (u,) = policy["client_users"]
+        self.assertEqual((u["home"], u["configured"]), (self.home, "curve25519-sha256"))
+        r = self._refine(policy)
+        self.assertEqual((r["status"], r["confidence"]), ("classical", "high"))
+
+    def test_a_system_tilde_include_makes_the_policy_per_user(self):
+        self._write(os.path.join(self.etc, "ssh_config"), "Include ~/.ssh/extra.conf\n")
+        self._write(os.path.join(self.home, ".ssh", "extra.conf"), "KexAlgorithms curve25519-sha256\n")
+        policy = agent.pqc_ssh_client_policy([self.home], self.DEFAULT, self.etc)
+        self.assertIn("user it would resolve for isn't known", policy["client"]["incomplete"][0])
+        (u,) = policy["client_users"]                         # no ~/.ssh/config, but its own system reading
+        self.assertEqual(u["configured"], "curve25519-sha256")
+        self.assertEqual(self._refine(policy)["status"], "classical")
+        r = self._refine(policy, user=None)                       # whose ~ ? unknown -> not verified
+        self.assertEqual(r["confidence"], "medium")
+
+    def test_tilde_user_still_uses_the_password_database(self):
+        meta = {}
+        self._write(os.path.join(self.etc, "ssh_config"), "Include ~%s/no-such-file\n" % ME.pw_name)
+        agent.pqc_ssh_config_lines(os.path.join(self.etc, "ssh_config"), self.etc, meta=meta)
+        self.assertNotIn("user_relative", meta)
+
+
+class CapsAreForDisplayOnly(unittest.TestCase):
+    """Round 8, P2: the 50-user cap dropped the 51st user's policy, and the verdict fell back to the
+    system one (users 50 and 51 had the same classical policy; 50 was Verified · Harvestable, 51 Verified
+    · Protected). The 200-entry caps on the config times and file sets did the same."""
+
+    DEFAULT = agent.pqc_ssh_default_kex("10.0")
+
+    def test_the_51st_user_keeps_their_policy(self):
+        """The auditor's fixture."""
+        etc, homes = tempfile.mkdtemp(), []
+        for i in range(51):
+            h = tempfile.mkdtemp()
+            os.makedirs(os.path.join(h, ".ssh"))
+            with open(os.path.join(h, ".ssh", "config"), "w") as f:
+                f.write("KexAlgorithms curve25519-sha256\n")
+            homes.append(h)
+        policy = agent.pqc_ssh_client_policy(homes, self.DEFAULT, etc)
+        self.assertEqual(len(policy["client_users"]), 51)
+        for h in (homes[49], homes[50]):
+            r = agent.pqc_ssh_client_refine(dict(BASE), dict(SSH_INV, **policy), user="u", cmdline="ssh t",
+                                            home_of=lambda u, h=h: h)
+            self.assertEqual((r["status"], r["confidence"]), ("classical", "high"), h)
+        # the stored / shown copy is capped, and says who it left out
+        shown = agent.pqc_ssh_display(dict(SSH_INV, **policy))
+        self.assertEqual(len(shown["client_users"]), 50)
+        self.assertEqual(shown["client_omitted"], [homes[50]])
+        r = agent.pqc_ssh_client_refine(dict(BASE), shown, user="u", cmdline="ssh t", home_of=lambda u: homes[50])
+        self.assertEqual(r["confidence"], "medium")
+        self.assertIn("wasn't kept", r["doubt"])
+
+    def test_the_200_entry_caps_list_what_they_leave_out(self):
+        mt = {"/home/u%03d" % i: 1 for i in range(205)}
+        fps = dict({"system": "S"}, **{h: "F" for h in mt})
+        shown = agent.pqc_ssh_display(dict(SSH_INV, client_config_mtime=mt, client_policy_fp=fps))
+        self.assertEqual(len(shown["client_config_mtime"]), 200)
+        self.assertEqual(shown["client_omitted"], ["/home/u%03d" % i for i in range(200, 205)])
+        self.assertEqual(shown["client_policy_fp"]["system"], "S")
+
+    def test_the_exposure_pass_judges_the_full_read_and_stores_the_capped_one(self):
+        users = [dict(CLASSICAL_SYS, home="/nonexistent/u%02d" % i) for i in range(59)]
+        users.append(dict(CLASSICAL_SYS, home=ME.pw_dir))                      # the session's user, 60th
+        now = dict(SSH_INV, client_users=users)
+        procs = {200: {"exe": "/usr/bin/ssh", "user": ME.pw_name, "cmdline": "ssh target.example",
+                       "elapsed": "20:00"}}
+        c, r = _exposure_with(SSH_INV, now, procs=procs)
+        self.assertEqual((r["outcome"], r["confidence"]), ("harvestable", "verified"))
+        self.assertEqual(len(c.inventory["ssh"]["client_users"]), 50)
+        self.assertIn(ME.pw_dir, c.inventory["ssh"]["client_omitted"])
+
+
+class OneFileIdentity(unittest.TestCase):
+    """Round 8, P2: the version cache keyed on (path, mtime, size, inode) while the tracker also used
+    ctime, so an in-place change from OpenSSH 9.9 to 9.8 (same inode, size and mtime) was tracked as a
+    change yet still read as 9.9. Found while checking: the Go build-info and client-stack caches keyed
+    on whole-second mtime and size only."""
+
+    def _file(self, data):
+        p = os.path.join(tempfile.mkdtemp(), "bin")
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def test_the_ssh_version_cache_sees_an_in_place_change(self):
+        """The auditor's fixture."""
+        p, cache = self._file(b"\x00OpenSSH_9.9p1\x00"), {}
+        self.assertEqual(agent.pqc_ssh_binary_version(p, cache), "9.9p1")
+        fp = agent.pqc_ssh_binary_fp(p)
+        _rewrite_in_place(p, b"\x00OpenSSH_9.8p1\x00")
+        self.assertNotEqual(agent.pqc_ssh_binary_fp(p), fp)                 # the tracker sees it…
+        self.assertEqual(agent.pqc_ssh_binary_version(p, cache), "9.8p1")   # …and so does the cache
+
+    def test_the_go_cache_sees_an_in_place_change(self):
+        p, cache, calls = self._file(b"go1.22.0 buildinfo"), {}, []
+        with mock.patch.object(agent, "pqc_go_version", side_effect=lambda exe: calls.append(exe)):
+            agent.pqc_go_inventory({1: {"exe": p}}, cache=cache)
+            _rewrite_in_place(p, b"go1.24.3 buildinfo")
+            agent.pqc_go_inventory({1: {"exe": p}}, cache=cache)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_client_stack_cache_sees_an_in_place_change(self):
+        p, cache = self._file(b"\x00some program\x00"), {}
+        agent.pqc_client_stack(p, cache=cache)
+        _rewrite_in_place(p, b"\x00else program\x00")
+        agent.pqc_client_stack(p, cache=cache)
+        self.assertEqual(len(cache), 2)
 
 
 if __name__ == "__main__":

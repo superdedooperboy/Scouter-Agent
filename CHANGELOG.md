@@ -299,6 +299,12 @@ agents, versioned independently.
 
 ### Fixed
 
+- **The macOS installer package no longer picks up uncommitted or untracked files.**
+  `packaging/build-pkg.sh` copied whole folders from the working tree, so a package built on a
+  developer's machine could carry local notes under `docs/`, the builder's own runtime state
+  (`alert-lifecycle.json`, and response and command ledgers under `linux/`) and extension build
+  output. It now packages only committed files from `HEAD`, as `--install-service` already does,
+  and warns when the checkout has uncommitted changes.
 - **Project folders were scanned twice on a Mac with `~/Projects`.** Both agents. Present in earlier
   releases. The AI Surface looks in `~/Projects` and `~/projects`, which are the same folder on a
   case-insensitive volume, so a project's CLAUDE.md or `.mcp.json` was listed twice. Folders are now

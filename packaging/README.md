@@ -20,6 +20,11 @@ Both, and it has the access it needs, with nobody clicking anything.
 
 ## 1. Build the package
 
+Built from a git checkout, the package holds only **committed** files, the same rule
+`--install-service` follows. Uncommitted edits and untracked files (local notes, runtime state,
+build output) are left out, and the script warns when the checkout has uncommitted changes. Commit
+first if you want a change in the package.
+
 ### Testing (unsigned)
 
 ```

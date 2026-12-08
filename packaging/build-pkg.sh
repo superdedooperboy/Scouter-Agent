@@ -49,15 +49,30 @@ echo "Scouter agent packaging — v$VERSION"
 # 1) Stage the agent code. Ship the program and its data templates; never the local host's runtime
 #    state, caches, secrets, logs or VCS metadata (those are per-host and some are sensitive).
 echo "  • staging code → $INSTALL_ROOT"
-_copy() { [ -e "$REPO/$1" ] && cp -R "$REPO/$1" "$STAGE/$1"; }
 # Program + console + the committed detection/data templates the agent reads on first run.
-for item in agent.py index.html linux launcher extension docs \
-            attack-data.json builtins-macos.json builtins-linux.json \
-            collectors-macos.json collectors-linux.json \
-            alert-lifecycle.json agent-access-policy.example.json \
-            README.md LICENSE NOTICE CHANGELOG.md SECURITY.md; do
-  _copy "$item"
-done
+ITEMS=(agent.py index.html linux launcher extension docs
+       attack-data.json builtins-macos.json builtins-linux.json
+       collectors-macos.json collectors-linux.json
+       agent-access-policy.example.json
+       README.md LICENSE NOTICE CHANGELOG.md SECURITY.md)
+if git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # From a checkout, ship only COMMITTED files, exactly as `--install-service` installs only committed
+  # code. Copying the working tree would sweep in untracked files under docs/, linux/ or extension/
+  # (local-only notes, runtime state), which must never end up inside a package handed to an MDM.
+  if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+    echo "  ! the checkout has uncommitted changes; only committed code is packaged"
+  fi
+  TRACKED=()
+  for item in "${ITEMS[@]}"; do
+    [ -n "$(git -C "$REPO" ls-tree --name-only HEAD -- "$item")" ] && TRACKED+=("$item")
+  done
+  git -C "$REPO" archive --format=tar HEAD -- "${TRACKED[@]}" | tar -x -C "$STAGE"
+else
+  # Not a git checkout (e.g. an extracted release tarball, which holds only released files).
+  for item in "${ITEMS[@]}"; do
+    [ -e "$REPO/$item" ] && cp -R "$REPO/$item" "$STAGE/$item"
+  done
+fi
 # Belt-and-braces: never let a host-specific or secret file ride along even if copied by a glob above.
 find "$STAGE" \( -name '*.log' -o -name '*-cache.json' -o -name '*-baseline.json' \
      -o -name 'ext-token.json' -o -name 'mesh-settings.json' -o -name 'decoys.json' \

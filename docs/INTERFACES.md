@@ -23,7 +23,7 @@ python3 agent.py --help
 
 Because the help text is generated from the argument parser, it never drifts from the code. The
 most common options are also documented, with defaults and descriptions, in the **Options** table of
-the [README](../README.md#options). The main groups:
+the [installation guide](installation.md#options). The main groups:
 
 - **Serving** — `--port N` (localhost only), `--no-open` (don't open a browser), and the
   service-management actions `--install-service` / `--restart-service` / `--uninstall-service`.
@@ -56,7 +56,7 @@ primary interactive interface: the live telemetry graph, alerts, incident cases,
 ATT&CK coverage matrix, AI Surface, response controls, and configuration are all driven from it.
 
 Its use is documented throughout the README — start at
-[Using the visualizer](../README.md#using-the-visualizer), with a feature-by-feature walk-through in
+[Using the visualizer](console.md#using-the-visualizer), with a feature-by-feature walk-through in
 the sections that follow it. The console is read-only by default; state-changing actions
 (triage, containment, configuration) are gated and audited.
 
@@ -66,12 +66,12 @@ Scouter emits structured output to other systems. These formats are the stable, 
 interface:
 
 - **Alert export (SIEM / SOAR)** — webhook POST and JSONL stream of alert records. Format and setup:
-  [Alert export](../README.md#alert-export-siem--soar).
+  [Alert export](integrations.md#alert-export-siem--soar).
 - **Chat alerts** — Slack, Microsoft Teams, Discord, Google Chat, and Mattermost webhook messages:
-  [Chat alerts](../README.md#chat-alerts-slack-teams-discord-google-chat-mattermost).
+  [Chat alerts](integrations.md#chat-alerts-slack-teams-discord-google-chat-mattermost).
 - **Detection content** — built-in rules, the ATT&CK coverage layer, and SQL/VQL hunts are described
-  under [Detection engineering](../README.md#detection-engineering) and
-  [Deep DFIR — Velociraptor](../README.md#deep-dfir--velociraptor).
+  under [Detection engineering](detection.md#detection-engineering) and
+  [Deep DFIR — Velociraptor](hunting-and-dfir.md#deep-dfir--velociraptor).
 
 ## Note on the HTTP `/api/*` endpoints
 

@@ -254,6 +254,13 @@ agents, versioned independently.
 
 ### Changed
 
+- **A shorter README, with guides.** The README went from about 1,900 lines to under 200: an overview,
+  platforms, a quick start for macOS and Linux (including the service and verifying a release), and
+  links to 13 guides in `docs/`. Each guide covers both agents and notes where Linux differs. New
+  guides cover AI security, exposure management (vulnerabilities and quantum readiness) and browser
+  defense. `docs/README.md` maps every former README section to its new place, with headings kept so
+  the links land on the same text. `linux/README.md` is now a short pointer into the guides.
+
 - **The desktop tab bar looks like the phone's.** Both agents and the Mesh. Each tab group, Sensor Health
   and Metrics show the same icon as on the phone, an accent bar marks the open one, and the tabs inside
   a group are rounded pills. The phone layout is unchanged.

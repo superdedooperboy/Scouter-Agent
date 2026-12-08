@@ -81,7 +81,7 @@ Anything that could compromise a host running Scouter or the mesh, for example:
 ## Trust model (so reports land in the right place)
 
 Some behaviour is **by design**, not a vulnerability — please read
-[README → Safety & scope](README.md#safety--scope) first:
+[Privacy & safety → Safety & scope](docs/privacy-and-safety.md#safety--scope) first:
 
 - Scouter is **dual-use**: it can take reversible containment and (opt-in) response actions.
   Running it is authorization to act on your own hosts.

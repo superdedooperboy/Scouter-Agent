@@ -22247,7 +22247,7 @@ def pqc_ssh_config_lines(path, base_dir, depth=0, reader=None, meta=None, home=N
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = re.split(r"\s*=\s*|\s+", line, 1)
+        parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
         key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
         if key in ("include", "kexalgorithms"):
             # ssh splits arguments with quotes and backslashes (a path may hold spaces); a line it
@@ -22795,7 +22795,7 @@ def pqc_config_values(text, keys):
             continue
         if not line or line[0] in "#;":
             continue
-        parts = re.split(r"\s*=\s*|\s+", line, 1)
+        parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
         if parts[0].lower() in keys and len(parts) > 1:
             out.append(parts[1].strip().strip('"'))
     return out

@@ -314,6 +314,16 @@ agents, versioned independently.
 
 ### Fixed
 
+- **AI Assist works with OpenAI's newer models.** Both agents. Models such as the o-series, GPT-5 and
+  GPT-6.2 Sol reject `max_tokens` with "model API error 400" and want `max_completion_tokens`, while
+  Ollama, LM Studio, vLLM and most gateways only accept `max_tokens`.
+  - The agent starts with `max_completion_tokens` for `api.openai.com` and `max_tokens` elsewhere. If
+    the provider rejects the parameter by name, it retries once with the other and remembers which
+    one worked.
+  - Errors now include the provider's own message, for example "model API error 400: Invalid model
+    …", with the API key removed if the provider echoes it back.
+  - A reasoning model that spends its whole token budget before answering now says to raise Max
+    tokens instead of returning an empty answer. On macOS the connection test still passes.
 - **The macOS installer package no longer picks up uncommitted or untracked files.**
   `packaging/build-pkg.sh` copied whole folders from the working tree, so a package built on a
   developer's machine could carry local notes under `docs/`, the builder's own runtime state

@@ -26858,6 +26858,74 @@ def _strip_code_fence(text):
     return t.strip()
 
 
+# OpenAI's newer models (the o-series, GPT-5 and later, including the GPT-6.2 Sol family) reject
+# `max_tokens` with a 400 and want `max_completion_tokens`; most other OpenAI-compatible servers
+# (Ollama, LM Studio, vLLM, older gateways) only know `max_tokens`. Start from the likely one for the
+# host, and if the provider rejects it by name, retry once with the other and remember what worked.
+AI_TOKEN_PARAMS = ("max_tokens", "max_completion_tokens")
+
+
+def ai_token_param_default(base_url):
+    host = urllib.parse.urlsplit(base_url or "").hostname or ""
+    return "max_completion_tokens" if host == "api.openai.com" else "max_tokens"
+
+
+def ai_provider_error(body, key=""):
+    """The provider's own explanation of a failed call: the JSON `error.message` (OpenAI, Azure,
+    Anthropic, most gateways) or `message`/`detail`, else the raw text. Truncated, and the API key is
+    scrubbed in case a provider echoes it back."""
+    msg = ""
+    try:
+        d = json.loads(body)
+        e = d.get("error") if isinstance(d, dict) else None
+        if isinstance(e, dict):
+            msg = e.get("message") or ""
+        elif isinstance(e, str):
+            msg = e
+        if not msg and isinstance(d, dict):
+            msg = d.get("message") or d.get("detail") or ""
+        if not isinstance(msg, str):
+            msg = json.dumps(msg)
+    except (ValueError, AttributeError):
+        msg = ""
+    msg = (msg or body or "").strip()
+    if key and len(key) >= 8:
+        msg = msg.replace(key, "[key]")
+    return re.sub(r"\s+", " ", msg)[:240]
+
+
+def ai_post_chat(url, headers, model, system, user, budget, param, timeout, key=""):
+    """POST one chat completion. Returns (data, param_used, None) or (None, param, (code, detail, raw))
+    where code is None for a transport failure. Retries once with the other token parameter when the
+    provider rejects the first one by name."""
+    for attempt in (0, 1):
+        body = json.dumps({"model": model, param: budget,
+                           "messages": [{"role": "system", "content": system},
+                                        {"role": "user", "content": user}]}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8", "replace")), param, None
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode("utf-8", "replace")[:4000]
+            except Exception:  # noqa: BLE001
+                raw = ""
+            other = AI_TOKEN_PARAMS[1 - AI_TOKEN_PARAMS.index(param)]
+            if attempt == 0 and e.code == 400 and (param in raw or other in raw):
+                param = other           # the provider named the token parameter: try the other one
+                continue
+            return None, param, (e.code, ai_provider_error(raw, key), raw)
+        except Exception as e:  # noqa: BLE001
+            return None, param, (None, str(e)[:160], "")
+    return None, param, (None, "no response", "")
+
+
+def ai_budget_spent(budget):
+    return (f"the model used its whole {budget}-token budget before answering; "
+            "raise Max tokens in AI settings")
+
+
 class AIClient:
     """Holds one or more model PROFILES (provider endpoint + model + key). Exactly one is the
     ★ Preferred profile — used for single-model operations (Hunt-query generation and the
@@ -27093,9 +27161,7 @@ class AIClient:
         url = base.rstrip("/") + "/chat/completions"
         key = self._key_for(p)[0]
         # NB: no `temperature` — newer models (e.g. Anthropic Opus 4.x) reject it.
-        body = json.dumps({"model": p["model"], "max_tokens": max_tokens or self.max_tokens,
-                           "messages": [{"role": "system", "content": system},
-                                        {"role": "user", "content": user}]}).encode("utf-8")
+        budget = max_tokens or self.max_tokens
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
         if ".openai.azure.com" in base:                  # Azure OpenAI: api-key header + api-version
             if key:
@@ -27104,25 +27170,32 @@ class AIClient:
                 url += ("&" if "?" in url else "?") + "api-version=2024-10-21"
         elif key:
             headers["Authorization"] = "Bearer " + key
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        if not hasattr(self, "_token_param_by_profile"):
+            self._token_param_by_profile = {}
+        param = self._token_param_by_profile.get(p.get("id")) or ai_token_param_default(base)
+        data, param, err = ai_post_chat(url, headers, p["model"], system, user, budget, param, self.timeout, key)
+        if err:
+            code, detail, _ = err
+            if code is None:
+                self._audit(p, kind, system, user, "", False, detail)
+                return {"ok": False, "error": f"could not reach model endpoint: {detail[:120]}"}
+            self._audit(p, kind, system, user, "", False, f"http {code}: {detail}")
+            return {"ok": False, "error": f"model API error {code}" + (f": {detail}" if detail else "")}
+        self._token_param_by_profile[p.get("id")] = param
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as e:
-            try:
-                detail = e.read().decode("utf-8", "replace")[:200]
-            except Exception:  # noqa: BLE001
-                detail = ""
-            self._audit(p, kind, system, user, "", False, f"http {e.code}: {detail}")
-            return {"ok": False, "error": f"model API error {e.code}"}
-        except Exception as e:  # noqa: BLE001
-            self._audit(p, kind, system, user, "", False, str(e)[:160])
-            return {"ok": False, "error": f"could not reach model endpoint: {str(e)[:120]}"}
-        try:
-            text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
             self._audit(p, kind, system, user, json.dumps(data)[:500], False, "unexpected response shape")
             return {"ok": False, "error": "unexpected model response shape"}
+        if not (text or "").strip() and choice.get("finish_reason") == "length":
+            # Reasoning models spend part of the budget thinking; this one spent all of it. The call
+            # worked, so a connectivity test passes, but a real request has no answer to return.
+            if kind == "test":
+                self._audit(p, kind, system, user, "", True, "reachable; token budget used up by reasoning")
+                return {"ok": True, "text": ""}
+            self._audit(p, kind, system, user, "", False, ai_budget_spent(budget))
+            return {"ok": False, "error": ai_budget_spent(budget)}
         self._audit(p, kind, system, user, text, True)
         return {"ok": True, "text": text}
 

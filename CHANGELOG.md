@@ -251,6 +251,21 @@ agents, versioned independently.
   - **Linux: fileless execution and kernel-thread masquerade.** New built-in rules: `b-memfd-exec` (a
     process running from `/memfd:`; runc's own copy is excluded) and `b-kworker-masq` (a process with
     an executable on disk whose command line reads `[kworker/…]`).
+- **Linux: Shirudo kernel integrity (host-reported).** On a host running
+  [Shirudo](https://github.com/shirudo-dev/shirudo), the Linux agent reads `shirudo status --json`
+  every 5 minutes (root needed).
+  - A Sensor Health card and details panel show the verdict, LSM and TPM checks, refusal counters,
+    loaded upatches and recent changes.
+  - Findings: Verdicts other than `ok` (`tampered` is critical), failed integrity checks, refusal
+    counters that rise above a per-boot baseline, and upatches that disappear. The three counters
+    that systemd and libbpf move when they probe for BPF support raise no finding.
+  - Works with Shirudo's read-only runtime image, whose files keep their build-time owner: The agent
+    accepts a binary on a read-only block filesystem when the directory it's mounted in is root-only.
+  - Vulnerability findings get a "Mitigated by upatch" tag when an operator-listed upatch
+    (`shirudo-mitigations.json`) covering the CVE is loaded. The finding stays open.
+  - Shirudo's processes are protected from response actions.
+  - New endpoint: `/api/shirudo`. `--no-shirudo` turns it off; `--shirudo-interval` sets the cadence.
+  - The status is host-reported and is never labeled attested. TPM attestation isn't performed yet.
 
 ### Changed
 

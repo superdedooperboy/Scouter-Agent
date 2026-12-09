@@ -45,7 +45,8 @@ The Linux agent collects the same categories from Linux sources:
 | DNS lookups | mDNSResponder unified log | a local resolver's query log (dnsmasq, Pi-hole, unbound) |
 | Real-time events | Endpoint Security (`eslogger`) | netlink process connector and inotify |
 
-TCC privacy permissions are macOS-only. Shell history, file integrity, threat intelligence, GeoIP,
+TCC privacy permissions are macOS-only, and [Shirudo kernel integrity](#shirudo-kernel-integrity-linux)
+is Linux-only. Shell history, file integrity, threat intelligence, GeoIP,
 the history database and detection rules work the same on both.
 
 The DNS collector always names its source. When a host exposes no DNS source it reports
@@ -203,6 +204,47 @@ These appear as ⚙ `config` nodes under Security posture in the Tree; the full 
 healthy values) is always in `meta.config`. Because they're standing findings, triage-close the
 ones that are intended (e.g. firewall off by policy) and they drop out of the counts. Tune with
 `--posture-interval`; disable with `--no-posture`.
+
+## Shirudo kernel integrity (Linux)
+
+[Shirudo](https://github.com/shirudo-dev/shirudo) locks down a Linux kernel so it refuses BPF programs,
+kernel modules and other kernel changes that aren't signed by the host's operator. It anchors that
+trust chain in the TPM, and it can load signed "upatches", small BPF programs that block a known
+kernel vulnerability until the kernel itself is patched.
+
+When Shirudo is installed, the Linux agent reads its status every 5 minutes. It runs the runtime
+binary (`/run/shirudo/runtime/usr/bin/shirudo status --json`), which needs root. On a host without
+Shirudo the collector stays silent, and nothing is added to the sensor list.
+
+What you get:
+
+- **A Sensor Health card and details panel.** These show Shirudo's verdict, whether the LSM is
+  attached, the TPM chain and keyring checks, non-zero refusal counters, loaded upatches and a log of
+  recent changes.
+- **Findings.** Each verdict other than `ok` becomes a finding: `tampered` is critical, `lsm-off` is
+  high, and `degraded`, `init-pending` and `reboot-pending` are lower. A failed integrity check (such
+  as a keyring swap or a TPM chain that doesn't match the event log) is high. A rise in a refusal
+  counter (a BPF load signed with the wrong key, an unsigned module, `kexec`, `/dev/mem`, tampering
+  with Shirudo's own files and others) is a finding mapped to ATT&CK `T1014`, `T1542`, `T1547.006` or
+  `T1562.001`. Counters reset every boot, so the agent compares against a baseline taken at the start
+  of each boot. An upatch that disappears is also reported.
+- **Probe counters raise no finding.** systemd probes for BPF support at boot and at every login,
+  and recent libbpf probes before it loads anything. Each refused probe moves `LoadNotLoader`,
+  `MapCreate` or `BpfCommand`, so those three are shown in the panel but never alert. An attacker's
+  plain unsigned BPF load lands in `LoadNotLoader` too, and is refused all the same.
+- **Upatch mitigations on vulnerability findings.** Shirudo doesn't say which CVE an upatch covers.
+  List that yourself in `shirudo-mitigations.json` next to the agent (see
+  `linux/shirudo-mitigations.example.json`). A vulnerability whose CVE is covered by a loaded upatch
+  gets a "Mitigated by upatch" tag. The finding stays open, because the package is still vulnerable
+  until you update it.
+- **`/api/shirudo`.** Returns the full status, findings and change log. A managing server can read it.
+
+> Note: This is host-reported status. Scouter shows what Shirudo on the host says about itself and
+> doesn't verify a TPM quote, so a fully compromised kernel could report a clean status. Scouter
+> never labels the status "attested". Scouter's processes are protected from its own response
+> actions, and Shirudo's processes are too.
+
+Tune with `--shirudo-interval`; disable with `--no-shirudo`.
 
 ## Shell history
 

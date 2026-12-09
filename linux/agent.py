@@ -9184,6 +9184,569 @@ class SecurityPostureCollector:
 
 
 # ---------------------------------------------------------------------------
+# Shirudo (github.com/shirudo-dev/shirudo): a BPF enforcement platform that, after boot, lets only signed
+# loaders put BPF into the kernel and ships signed micropatches ("upatches"). On a host running it, this
+# collector reads `shirudo status --json` (schema 1) and turns the fields Shirudo's own reference says to
+# alert on into Scouter findings. Read-only: it never loads, unloads, signs or configures anything.
+#
+# Honesty contract:
+#   * Everything here is HOST-REPORTED. Root on this host could forge it; Shirudo's docs say status
+#     "proves nothing to a third party". Independent (TPM-quoted, off-host) attestation is not done here,
+#     and nothing in Scouter calls this state "attested" or "verified".
+#   * `status` exits 0 for every verdict, tampered included, so the verdict is read from the JSON, never
+#     from the exit status.
+#   * The counters start at zero every boot and benign software (systemd among it) moves some of them
+#     while probing for BPF support, so the first reading of each boot is the baseline and only a RISE
+#     after it is reported, one finding per counter per boot.
+#   * Only the runtime image's binary has authority to read Shirudo's state. It is run by absolute path,
+#     only as root, and only when it and every directory above it are root-controlled.
+# Auto-on: a host without Shirudo costs one stat() per interval and reports nothing.
+SHIRUDO_RUNTIME_BIN = "/run/shirudo/runtime/usr/bin/shirudo"
+SHIRUDO_SCHEMA = 1
+SHIRUDO_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"}
+
+# Shirudo's tamper counters (refused attempts this boot; SealSignal is counted but let through) and
+# integrity counters (refused changes of the running kernel), described in our own words.
+SHIRUDO_TAMPER_COUNTERS = {
+    "LoadNotLoader": "a BPF program load from something other than a signed loader",
+    "LoadUnsigned": "an unsigned BPF loader program",
+    "LoadUnverified": "a BPF program whose signature the kernel did not verify",
+    "LoadKeyringKind": "a BPF program signed against the wrong kind of keyring",
+    "LoadKeyring": "a BPF program signed against a keyring that is not Shirudo's anchor",
+    "MapCreate": "a BPF map created by another program",
+    "MapWrite": "a write to a BPF map by another program",
+    "MapFdWrite": "a writable BPF map handle requested by another program",
+    "ProgRun": "a test run of a BPF program by another program",
+    "ProgAttach": "a BPF link or tracepoint attach by another program",
+    "ObjPin": "a BPF object pinned by another program",
+    "BpfCommand": "a BPF detach, update, delete or unclassified bpf() command",
+    "ExeIdentity": "a change of a process's executable identity (PR_SET_MM)",
+    "KeyringWrite": "a write to Shirudo's trusted keyring",
+    "PinUnlink": "removal of a pin in Shirudo's private BPF filesystem",
+    "PinRename": "a rename in Shirudo's private BPF filesystem",
+    "PinXattr": "an attribute change on a pin in Shirudo's private BPF filesystem",
+    "BpffsUmount": "an unmount of Shirudo's private BPF filesystem",
+    "BpffsUmountAbove": "an unmount above Shirudo's private BPF filesystem",
+    "BpffsMount": "a move, mount-over or remount of Shirudo's private BPF filesystem",
+    "SealWrite": "a write to one of Shirudo's sealed files",
+    "SealUnlink": "deletion of one of Shirudo's sealed files",
+    "SealRename": "a rename of or over one of Shirudo's sealed files",
+    "SealSetattr": "a truncate, chmod, chown or timestamp change on a sealed file",
+    "SealXattr": "an attribute or ACL change on a sealed file",
+    "SealLabel": "a change to Shirudo's seal or policy labels",
+    "SealPtrace": "a ptrace attach to a Shirudo process",
+    "SealPerf": "a perf event bound to a Shirudo process",
+    "ExecTraced": "a traced process starting Shirudo",
+    "SealEntry": "an entry created in a sealed directory",
+    "PerfAttach": "a BPF program attached to a perf event by another program",
+    "PinEntry": "a directory or link made in Shirudo's private BPF filesystem",
+    "SealCopyUp": "an overlay copy-up of a sealed file",
+    "Kexec": "a kexec kernel or initramfs load",
+    "TpmExtend": "an extend of Shirudo's TPM register by another program",
+    "TpmWrite": "a protected TPM change by an unauthorized program",
+    "ObjGet": "a Shirudo BPF object opened by another program",
+    "SealSignal": "a signal sent to a Shirudo process (delivered, but counted)",
+    "SealCoreDump": "a core dump of a Shirudo process",
+    "SealUprobe": "a uprobe placed in a Shirudo process",
+    "XattrHandle": "an XFS attribute change by file handle",
+    "ExecShared": "Shirudo started by a process sharing another's filesystem context",
+    "SealRlimit": "a resource-limit change on a Shirudo process",
+}
+SHIRUDO_INTEGRITY_COUNTERS = {
+    "ModuleSignature": "a kernel module without a valid signature",
+    "DevMem": "an open of /dev/mem or /dev/port",
+    "EfiTest": "EFI runtime services through efi_test",
+    "KexecSignature": "a kexec of a kernel without a valid signature",
+    "PciAccess": "a PCI configuration write or BAR mapping",
+    "IoPort": "raw I/O port access",
+    "Msr": "a model-specific register write",
+    "AcpiTables": "an ACPI table override",
+    "DeviceTree": "a device tree overlay",
+    "PcmciaCis": "a PCMCIA CIS override",
+    "Tiocsserial": "a serial port I/O or IRQ change",
+    "ModuleParameters": "a module parameter that sets hardware addresses",
+    "Mmiotrace": "MMIO tracing",
+    "Debugfs": "a debugfs file opened for writing or mapping",
+    "XmonWrite": "xmon write access",
+    "BpfWriteUser": "a BPF program that writes user memory",
+    "DbgWriteKernel": "a kernel debugger write",
+    "RtasErrorInjection": "RTAS error injection",
+    "XenUserActions": "a Xen action that writes memory",
+    "Kcore": "an open of /proc/kcore (the kernel's memory)",
+    "HibernateLocation": "a write to the EFI variable naming the resume device",
+    "Other": "a kernel lockdown reason this Shirudo build does not name",
+}
+# Rises that benign software is not expected to cause: someone went after the kernel or after Shirudo
+# itself. BPF-load and map counters stay medium, because a systemd unit with BPF-based settings
+# (IPAddressDeny, DeviceAllow, ...) moves them whenever it starts.
+SHIRUDO_HIGH_COUNTERS = {
+    "LoadUnsigned", "LoadUnverified", "LoadKeyringKind", "LoadKeyring", "KeyringWrite", "PinUnlink",
+    "PinRename", "PinXattr", "BpffsUmount", "BpffsUmountAbove", "BpffsMount", "SealWrite", "SealUnlink",
+    "SealRename", "SealSetattr", "SealXattr", "SealLabel", "SealPtrace", "SealPerf", "ExecTraced",
+    "SealEntry", "PinEntry", "SealCopyUp", "Kexec", "TpmExtend", "TpmWrite", "SealUprobe", "ExeIdentity",
+    "ExecShared", "SealRlimit", "ModuleSignature", "DevMem", "KexecSignature", "Msr", "IoPort",
+    "BpfWriteUser", "DbgWriteKernel", "Kcore", "HibernateLocation", "PciAccess",
+}
+SHIRUDO_LOW_COUNTERS = {"SealSignal", "SealCoreDump", "ObjGet"}   # ObjGet: bpftool's map/link show
+# systemd probes BPF whenever a manager starts (at boot and for every user login) and recent libbpf probes
+# before it loads, and each refused probe moves one of these. A rise is routine, so it raises no finding;
+# the console still shows the totals. A real unsigned load lands here too, which only process-level
+# telemetry (Shirudo's kernel-obs upatch) could tell apart.
+SHIRUDO_PROBE_COUNTERS = {"LoadNotLoader", "MapCreate", "BpfCommand"}
+SHIRUDO_VERDICTS = {
+    # verdict: (score, explicit severity or None, headline)
+    "tampered": (95, "critical", "Shirudo reports its enforcement was tampered with"),
+    "lsm-off": (80, None, "Shirudo enforcement is off (its LSM is not attached)"),
+    "degraded": (45, None, "Shirudo is running degraded"),
+    "init-pending": (30, None, "Shirudo has not finished initializing"),
+    "reboot-pending": (15, None, "A Shirudo config change is waiting for a reboot"),
+}
+
+
+def _shirudo_counter_mitre(name):
+    if name in ("ModuleSignature",):
+        return "T1547.006"
+    if name in ("Kexec", "KexecSignature", "HibernateLocation"):
+        return "T1542"
+    if name.startswith(("Load", "Map", "Prog", "Obj", "Bpf", "Perf")) or name in (
+            "DevMem", "Kcore", "Msr", "IoPort", "PciAccess", "DbgWriteKernel", "Debugfs", "Mmiotrace"):
+        return "T1014"
+    return "T1562.001"
+
+
+def _shirudo_boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+# Shirudo's runtime binary lives inside its own read-only, dm-verity-checked image. The files in that
+# image keep whatever owner the image was built with, so the plain root-owned-path test refuses a
+# perfectly safe binary. Nobody can write to a read-only block filesystem, so for one of those the test
+# moves up to the directory the image is mounted in. FUSE and other user-mountable types never count.
+SHIRUDO_RO_FSTYPES = ("ext4", "ext2", "erofs", "squashfs")
+
+
+def _mountinfo_unescape(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def _shirudo_mount_of(path, mountinfo):
+    """(mount point, fstype, mount options, superblock options, root within the fs) of the mount that holds `path`, from /proc/self/mountinfo text."""
+    best = None
+    for line in mountinfo.splitlines():
+        left, sep, right = line.partition(" - ")
+        f, r = left.split(), right.split()
+        if not sep or len(f) < 6 or len(r) < 3:
+            continue
+        mp = _mountinfo_unescape(f[4])
+        if path == mp or path.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) >= len(best[0]):   # later lines win ties: the top mount
+                best = (mp, r[0], set(f[5].split(",")), set(r[2].split(",")), f[3])
+    return best
+
+
+def shirudo_exec_controller(path, mountinfo=None):
+    """None when root may run Shirudo's binary at `path`. Same answer as pqc_exec_controller, except a
+    binary on a read-only block filesystem is judged by the directory that filesystem is mounted in."""
+    real = os.path.realpath(path)
+    if pqc_exec_controller(real) is None:
+        return None
+    try:
+        if mountinfo is None:
+            with open("/proc/self/mountinfo") as f:
+                mountinfo = f.read()
+    except OSError:
+        return -1
+    m = _shirudo_mount_of(real, mountinfo)
+    # Read-only both as mounted and at the superblock (a read-only bind of a writable tree doesn't
+    # count), and the filesystem's own root, not a bind of one of its subdirectories.
+    if not m or m[0] == "/" or m[1] not in SHIRUDO_RO_FSTYPES or "ro" not in m[2] or "ro" not in m[3] \
+            or m[4] != "/":
+        return pqc_exec_controller(real)
+    return pqc_exec_controller(os.path.dirname(m[0].rstrip("/")) or "/")
+
+
+def shirudo_task(pid):
+    """True when `pid` is one of Shirudo's own processes: its executable is on the runtime image, or its
+    name is shirudo. (Shirudo refuses reads of its tasks' /proc exe link, so the name is the fallback.)"""
+    try:
+        exe = os.readlink("/proc/%d/exe" % int(pid))
+        if exe.startswith("/run/shirudo/"):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/proc/%d/comm" % int(pid)) as fh:
+            return fh.read().strip() in ("shirudo", "shirudo-runtime")
+    except (OSError, ValueError):
+        return False
+
+
+def shirudo_normalize(doc):
+    """The fields Scouter keeps from a `status --json` document (schema 1). Unknown keys are ignored, as
+    Shirudo's format rules ask of readers. Raises ValueError for anything that isn't a schema-1 report."""
+    if not isinstance(doc, dict):
+        raise ValueError("status output is not a JSON object")
+    if doc.get("schema") != SHIRUDO_SCHEMA:
+        raise ValueError("unsupported status schema %r (Scouter reads schema %d)"
+                         % (doc.get("schema"), SHIRUDO_SCHEMA))
+    if not isinstance(doc.get("status"), str):
+        raise ValueError("status report has no verdict")
+
+    def counters(block):
+        if not isinstance(block, dict):
+            return None
+        c = block.get("counters") if isinstance(block.get("counters"), dict) else {}
+        return {"total": int(block.get("total") or 0),
+                "counters": {str(k): int(v) for k, v in c.items() if isinstance(v, (int, float))}}
+
+    ups = []
+    for u in doc.get("upatches_loaded") or []:
+        if isinstance(u, dict) and u.get("name"):
+            ups.append({"name": str(u.get("name"))[:120], "location": str(u.get("location") or "")[:120],
+                        "loaded_at": u.get("loaded_at"), "payload_sha256": u.get("payload_sha256"),
+                        "missed_runs": u.get("missed_runs")})
+    conds = [{"type": str(c.get("type")), "status": str(c.get("status")), "detail": str(c.get("detail") or "")[:200]}
+             for c in (doc.get("conditions") or []) if isinstance(c, dict)]
+    tpm = doc.get("tpm") if isinstance(doc.get("tpm"), dict) else {}
+    cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}
+    tree = doc.get("upatch_tree") if isinstance(doc.get("upatch_tree"), dict) else {}
+    return {
+        "verdict": doc["status"], "reason": doc.get("reason"), "version_id": doc.get("version_id"),
+        "is_target": bool(doc.get("is_target")), "lsm_attached": doc.get("lsm_attached"),
+        "keyring_serial_matches": doc.get("keyring_serial_matches"),
+        "certs": len(doc.get("certs") or []), "certs_revoked": doc.get("certs_revoked"),
+        "conditions": conds, "upatches": ups,
+        "tamper": counters(doc.get("tamper_attempts")),
+        "integrity": counters(doc.get("integrity_attempts")),
+        "chain_matches_eventlog": tpm.get("chain_matches_eventlog"),
+        "register_rebound": tpm.get("register_rebound"), "bound_in": tpm.get("bound_in"),
+        "config_error": cfg.get("error"), "activation_pending": cfg.get("activation_pending"),
+        "tree_matches_state": tree.get("eventlog_matches_state"),
+    }
+
+
+class ShirudoCollector:
+    """Reads Shirudo's host-reported status on a slow timer (it can wait up to 30 s on Shirudo's config
+    lock) and keeps: the latest normalized report, standing findings for a bad verdict or a failed check,
+    one finding per tamper/integrity counter that rose this boot, and a short change log (verdict, build,
+    upatches loaded and unloaded). Served at /api/shirudo and summarized in meta.shirudo."""
+
+    STALE_FACTOR = 3
+
+    def __init__(self, enabled=True, interval=300, runtime_bin=SHIRUDO_RUNTIME_BIN, state_file=None,
+                 mitigations_file=None, run_cmd=None, euid=None, boot_id=None, clock=None):
+        self.enabled = enabled
+        self.interval = max(60, int(interval))
+        self.runtime_bin = runtime_bin
+        self.state_file = state_file or os.path.join(HERE, "shirudo-state.json")
+        self.mitigations_file = mitigations_file or os.path.join(HERE, "shirudo-mitigations.json")
+        self._run = run_cmd or run
+        self._euid = euid
+        self._boot_id = boot_id or _shirudo_boot_id
+        self._clock = clock or time.time
+        self.lock = threading.Lock()
+        self.started = False
+        self.present = False
+        self.report = None              # latest normalized status
+        self.last_ok = None             # time of the latest successful read
+        self.last_try = None
+        self.error = None               # why the latest read failed, when it did
+        self.items = {}                 # node id -> standing/boot-scoped finding
+        self.state = self._load_state()
+
+    # ---- persistence: per-boot baseline and the change log, so a restart doesn't re-alert ----
+    def _load_state(self):
+        try:
+            with open(self.state_file) as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                d.setdefault("changes", [])
+                return d
+        except (OSError, ValueError):
+            pass
+        return {"boot_id": None, "baseline": None, "last": None, "raised": {}, "upatches": None,
+                "verdict": None, "version_id": None, "changes": []}
+
+    def _save_state(self):
+        try:
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(self.state, fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.state_file)
+        except OSError:
+            pass
+
+    # ---- lifecycle ----
+    def start(self):
+        if not self.enabled or self.started:
+            return
+        self.started = True
+        threading.Thread(target=self._loop, name="shirudo", daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                self.collect_once()
+            except Exception as e:  # noqa: BLE001 — a collector bug must not kill the thread
+                with self.lock:
+                    self.error = "collector error: %s" % str(e)[:160]
+            time.sleep(self.interval)
+
+    def _is_root(self):
+        return (os.geteuid() if self._euid is None else self._euid) == 0
+
+    def collect_once(self):
+        now = self._clock()
+        present = os.path.exists(self.runtime_bin)
+        with self.lock:
+            self.present, self.last_try = present, now
+        if not present:
+            return
+        if not self._is_root():
+            return self._fail("needs root: only root may run Shirudo's runtime binary")
+        if shirudo_exec_controller(self.runtime_bin) is not None:
+            return self._fail("not run: %s or a directory above it is not controlled by root only"
+                              % self.runtime_bin)
+        rc, out, err = self._run([self.runtime_bin, "status", "--json"], timeout=60, env=dict(SHIRUDO_ENV))
+        if rc == 124:
+            return self._fail("status timed out (Shirudo's config lock may be held)")
+        text = (out or "").strip()
+        if not text:
+            return self._fail("status printed nothing (exit %s): %s" % (rc, (err or "").strip()[:160]))
+        try:
+            rep = shirudo_normalize(json.loads(text.splitlines()[-1]))
+        except ValueError as e:
+            return self._fail(str(e)[:200])
+        self._apply(rep, now)
+
+    def _fail(self, why):
+        with self.lock:
+            self.error = why
+
+    # ---- turning a report into findings ----
+    def _change(self, now, kind, text):
+        ch = self.state["changes"]
+        ch.append({"ts": int(now), "kind": kind, "text": text[:240]})
+        del ch[:-100]
+
+    def _apply(self, rep, now):
+        boot = self._boot_id()
+        st = self.state
+        new_boot = st.get("boot_id") != boot
+        if new_boot:
+            st.update({"boot_id": boot, "baseline": None, "last": None, "raised": {}, "upatches": None})
+            if st.get("verdict") is not None:
+                self._change(now, "boot", "Host rebooted; counters start again from zero")
+        # verdict and build changes
+        if st.get("verdict") not in (None, rep["verdict"]):
+            self._change(now, "verdict", "Verdict changed from %s to %s" % (st["verdict"], rep["verdict"]))
+        st["verdict"] = rep["verdict"]
+        if st.get("version_id") not in (None, rep["version_id"]):
+            self._change(now, "build", "A different Shirudo build is running (version id %s)"
+                         % str(rep["version_id"])[:16])
+        st["version_id"] = rep["version_id"]
+        # upatch changes, within one boot
+        cur = {u["name"]: u.get("payload_sha256") for u in rep["upatches"]}
+        prev = st.get("upatches")
+        unloaded = []
+        if prev is not None:
+            for n in sorted(set(cur) - set(prev)):
+                self._change(now, "upatch-loaded", "Upatch %s loaded" % n)
+            for n in sorted(set(prev) - set(cur)):
+                self._change(now, "upatch-unloaded", "Upatch %s unloaded" % n)
+                unloaded.append(n)
+            for n in sorted(set(cur) & set(prev)):
+                if cur[n] != prev[n]:
+                    self._change(now, "upatch-replaced", "Upatch %s replaced by a different payload" % n)
+        st["upatches"] = cur
+        # counter rises against this boot's first reading
+        counts = {}
+        for kind, blk in (("tamper", rep["tamper"]), ("integrity", rep["integrity"])):
+            for name, v in ((blk or {}).get("counters") or {}).items():
+                counts[kind + ":" + name] = v
+        if st.get("baseline") is None and (rep["tamper"] is not None or rep["integrity"] is not None):
+            st["baseline"] = dict(counts)
+        base = st.get("baseline") or {}
+        last = st.get("last") or base
+        raised = st.setdefault("raised", {})
+        for key, v in counts.items():
+            rise = v - int(base.get(key, 0))
+            if rise > 0 and v > int(last.get(key, 0)):
+                r = raised.setdefault(key, {"first_ts": int(now), "since_ts": int(st.get("last_ts") or now)})
+                r.update({"count": rise, "value": v, "last_ts": int(now)})
+        st["last"], st["last_ts"] = counts, int(now)
+        self._save_state()
+        items = self._findings(rep, raised, unloaded, boot, now)
+        with self.lock:
+            self.report, self.last_ok, self.error = rep, now, None
+            self.items = items
+
+    @staticmethod
+    def _node(nid, label, score, mitre, text, detail, severity=None):
+        return {"id": nid, "type": "detection", "label": label, "score": score,
+                "severity": severity or severity_for(score), "reasons": [reason(text, mitre, score)],
+                "detail": {"source": "Shirudo (host-reported)", "category": "shirudo", **detail}}
+
+    def _findings(self, rep, raised, unloaded, boot, now):
+        items = {}
+        v = rep["verdict"]
+        if v != "ok":
+            score, sev, head = SHIRUDO_VERDICTS.get(v, (45, None, "Shirudo reports an unexpected state (%s)" % v))
+            alerts = [c for c in rep["conditions"] if c["status"] == "ALERT"]
+            text = head + (": " + rep["reason"] if rep.get("reason") else "") + \
+                ". Reported by this host; not independently attested."
+            n = self._node("shirudo:verdict", head, score, "T1562.001", text,
+                           {"verdict": v, "reason": rep.get("reason"),
+                            "conditions": alerts or [c for c in rep["conditions"] if c["status"] != "OK"]},
+                           severity=sev)
+            items[n["id"]] = n
+        # checks Shirudo's reference lists to alert on, when the verdict alone doesn't already say so
+        checks = []
+        if rep.get("keyring_serial_matches") is False:
+            checks.append("Shirudo's trusted keyring was replaced")
+        if rep.get("chain_matches_eventlog") is False:
+            checks.append("the TPM register and Shirudo's event log disagree")
+        if rep.get("register_rebound") is True:
+            checks.append("the TPM register was bound twice in one TPM reset period")
+        if rep.get("bound_in") == "root":
+            checks.append("the TPM register was bound after the initrd")
+        if rep.get("config_error"):
+            checks.append("the selected Shirudo config cannot be verified")
+        if rep.get("tree_matches_state") is False:
+            checks.append("the upatch tree state and its log disagree")
+        if rep.get("is_target") and (rep.get("tamper") is None or rep.get("integrity") is None):
+            checks.append("Shirudo's counters are not pinned this boot")
+        if checks:
+            n = self._node("shirudo:checks", "Shirudo integrity check failed", 75, "T1562.001",
+                           "Shirudo integrity check failed: " + "; ".join(checks)
+                           + ". Reported by this host; not independently attested.",
+                           {"checks": checks})
+            items[n["id"]] = n
+        bk = (boot or "boot")[:8]
+        for key, r in raised.items():
+            kind, name = key.split(":", 1)
+            if name in SHIRUDO_PROBE_COUNTERS:
+                continue
+            desc = (SHIRUDO_TAMPER_COUNTERS if kind == "tamper" else SHIRUDO_INTEGRITY_COUNTERS).get(
+                name, "an attempt Shirudo counts as %s" % name)
+            score = 75 if name in SHIRUDO_HIGH_COUNTERS else (25 if name in SHIRUDO_LOW_COUNTERS else 50)
+            verb = "counted" if name == "SealSignal" else "refused"
+            label = "Shirudo %s %s" % (verb, desc)
+            text = ("Shirudo %s %s (%s counter %s rose by %d this boot, between %s and %s). The counter is a "
+                    "total; it does not name the process. Check what started in that window."
+                    % (verb, desc, kind, name, r["count"],
+                       time.strftime("%H:%M:%S", time.localtime(r.get("since_ts") or r["first_ts"])),
+                       time.strftime("%H:%M:%S", time.localtime(r["last_ts"]))))
+            n = self._node("shirudo:%s:%s:%s" % (kind, bk, name), label, score, _shirudo_counter_mitre(name),
+                           text, {"counter": name, "counter_kind": kind, "rise": r["count"], "value": r["value"],
+                                  "window_start": r.get("since_ts"), "window_end": r["last_ts"],
+                                  "boot_id": boot})
+            items[n["id"]] = n
+        for name in unloaded:
+            n = self._node("shirudo:unloaded:%s:%s" % (bk, name), "Shirudo upatch %s was unloaded" % name, 25,
+                           "T1562.001",
+                           "Upatch %s is no longer loaded. Unloads must be signed, so this is usually an operator "
+                           "withdrawal; confirm it was intended." % name, {"upatch": name})
+            items[n["id"]] = n
+        return items
+
+    # ---- mitigations: which CVEs an active upatch shields (operator-maintained) ----
+    def mitigations(self):
+        """shirudo-mitigations.json: [{"upatch": name, "payload_sha256": optional, "cves": [...]}, ...].
+        Returns {CVE: {"upatch", "active", "since"}}. A upatch is active when it is loaded now (and, when a
+        digest is given, with that payload). The CVE itself stays open: a upatch mitigates, it doesn't patch."""
+        try:
+            with open(self.mitigations_file) as fh:
+                spec = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        if isinstance(spec, dict):
+            spec = spec.get("mitigations") or []
+        with self.lock:
+            loaded = {u["name"]: u for u in ((self.report or {}).get("upatches") or [])}
+        out = {}
+        for m in spec if isinstance(spec, list) else []:
+            if not isinstance(m, dict) or not m.get("upatch"):
+                continue
+            u = loaded.get(m["upatch"])
+            active = bool(u) and (not m.get("payload_sha256") or m["payload_sha256"] == u.get("payload_sha256"))
+            for cve in m.get("cves") or []:
+                key = str(cve).upper()
+                prev = out.get(key)
+                if prev is None or (active and not prev["active"]):
+                    out[key] = {"upatch": m["upatch"], "active": active,
+                                "since": u.get("loaded_at") if active else None}
+        return out
+
+    def annotate_vulns(self, status):
+        """Add a `shirudo` field to each vulnerability finding an operator-listed upatch covers."""
+        mit = self.mitigations()
+        if not mit or not isinstance(status, dict):
+            return status
+        status = dict(status)
+        fs = []
+        for f in status.get("findings") or []:
+            m = mit.get(str((f or {}).get("cve") or "").upper())
+            fs.append(dict(f, shirudo=m) if m else f)
+        status["findings"] = fs
+        return status
+
+    # ---- read side ----
+    def snapshot(self):
+        with self.lock:
+            return list(self.items.values())
+
+    def _stale(self, now):
+        return self.last_ok is not None and now - self.last_ok > self.STALE_FACTOR * self.interval
+
+    def summary(self):
+        """meta.shirudo — None on a host without Shirudo, so the sensor list doesn't grow a dead row."""
+        if not self.enabled:
+            return {"enabled": False}
+        now = self._clock()
+        with self.lock:
+            if not self.present:
+                return None
+            rep = self.report or {}
+            s = {"enabled": True, "present": True, "last_ok": self.last_ok, "attested": False,
+                 "verdict": rep.get("verdict"), "upatches": len(rep.get("upatches") or []),
+                 "tamper_total": (rep.get("tamper") or {}).get("total"),
+                 "integrity_total": (rep.get("integrity") or {}).get("total"),
+                 "findings": len(self.items), "stale": self._stale(now)}
+            if self.error and (self.report is None or s["stale"]):
+                s["health_state"], s["status"] = "failed", self.error
+            elif s["stale"]:
+                s["health_state"], s["status"] = "failed", "status is stale (last read %ds ago)" % (now - self.last_ok)
+            else:
+                s["health_state"] = "live" if self.report else "starting"
+            if self.error and "needs root" in self.error:
+                s["needs_root"] = self.error
+            return s
+
+    def status(self):
+        """/api/shirudo — the full host-reported picture for the console (and, read-only, the Mesh)."""
+        now = self._clock()
+        summ = self.summary()
+        with self.lock:
+            rep = dict(self.report) if self.report else None
+            out = {"now": now, "enabled": self.enabled, "present": self.present, "runtime_bin": self.runtime_bin,
+                   "interval": self.interval, "last_ok": self.last_ok, "last_try": self.last_try,
+                   "error": self.error, "stale": self._stale(now), "attested": False,
+                   "attestation": {"state": "not verified",
+                                   "note": "Host-reported. Independent TPM attestation is not performed."},
+                   "report": rep, "findings": list(self.items.values()),
+                   "changes": list(reversed(self.state.get("changes") or []))[:50],
+                   "boot_id": self.state.get("boot_id")}
+        out["summary"] = summ
+        out["mitigations"] = self.mitigations() if self.present else {}
+        return out
+
+# ---------------------------------------------------------------------------
 # AI Surface Inventory (Phase 1 of AI-agent-abuse detection). "AI abuse" is three
 # unrelated threats — Living off AI (an attacker drives a trusted agent CLI),
 # AI-orchestrated malware (malware calls an LLM API at runtime), and a hijacked
@@ -22227,6 +22790,8 @@ COLLECTOR_TECHNIQUES = {
     "Downloads watcher": ["T1105", "T1204.002"],
     "File integrity monitor": ["T1105", "T1543.002", "T1098.004"],
     "Threat intel (VirusTotal / IOC feeds)": ["T1204.002", "T1071", "T1105"],
+    # Host-reported (not attested): only lights up on a host running Shirudo
+    "Shirudo kernel integrity (host-reported)": ["T1562.001", "T1014", "T1542", "T1547.006"],
 }
 
 class AttackMatrix:
@@ -24438,7 +25003,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 auth=None, filescan=None, persist=None, tcc=None, raccess=None, accounts=None,
                 posture=None, shellhist=None, rules=None, sqldet=None, browser_threats=None, suppressions=None, incident_store=None,
                 realtime=None, history=None, decoys=None, responder=None, provenance=None, webshell=None,
-                ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None, retro=None):
+                ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None, retro=None, shirudo=None):
     t0 = time.time()
     procs = collect_processes()
     net = collect_network()
@@ -24778,6 +25343,11 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         for item in pqc.snapshot():
             add_node(item)
 
+    # --- Shirudo nodes (host-reported verdict, failed checks, counters that rose this boot) ---
+    if shirudo:
+        for item in shirudo.snapshot():
+            add_node(item)
+
     # --- retro-hunt: stored history that a feed update has since listed as malicious ---
     if retro:
         for item in retro.snapshot():
@@ -24994,6 +25564,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         "ai_surface": aisurf.summary() if aisurf else {"enabled": False},
         # Quantum readiness: finding counts + exposure headline (feeds the Vulnerabilities link).
         "pqc": pqc.summary() if pqc else {"enabled": False},
+        "shirudo": shirudo.summary() if shirudo else None,   # None on a host without Shirudo
         # Phase 5: COUNTS ONLY reach the Mesh (opt-in, local-only); excerpts stay on the host.
         "ai_audit": ai_audit.summary() if ai_audit else {"enabled": False},
         # P3a: DNS status (source name or 'none', query/anomaly counts) — honesty surface for the fleet.
@@ -25639,7 +26210,7 @@ class SnapshotCache:
                  posture=None, shellhist=None, rules=None, sqldet=None, vr=None, responder=None,
                  lifecycle=None, ai=None, suppressions=None, incidents=None, attack=None, exporter=None,
                  realtime=None, ntfy=None, decoys=None, provenance=None, webshell=None,
-                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None, pqc=None):
+                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None, pqc=None, shirudo=None):
         self.interval = interval
         self.no_sig = no_sig
         self.sig = SignatureChecker(enabled=not no_sig)
@@ -25674,6 +26245,7 @@ class SnapshotCache:
         self.ai_audit = ai_audit
         self.dns = dns
         self.pqc = pqc
+        self.shirudo = shirudo
         self.accepted = accepted             # analyst-accepted "known noise" dets (fidelity view)
         self.ntfy = ntfy
         self.lock = threading.Lock()
@@ -25721,7 +26293,7 @@ class SnapshotCache:
                                history=self.history, decoys=self.decoys, responder=self.responder,
                                provenance=self.provenance, webshell=self.webshell, ialog=self.ialog,
                                aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns, pqc=self.pqc,
-                               retro=getattr(self, "retro", None))
+                               retro=getattr(self, "retro", None), shirudo=self.shirudo)
             if self.history:
                 data["meta"]["history"] = self.history.stats()
             if self.decoys:
@@ -28230,6 +28802,8 @@ class Responder:
             return "critical system pid"
         if pid in (os.getpid(), os.getppid()):
             return "this is Linux Scouter itself"
+        if shirudo_task(pid):
+            return "Shirudo enforcement process (signals to it are counted as tamper attempts)"
         ev = self._proc_evidence(pid)
         if ev and os.path.basename(ev.get("name", "")) in self.PROTECTED_NAMES:
             return f"protected system process ({os.path.basename(ev['name'])})"
@@ -28999,7 +29573,16 @@ def make_handler(cache):
                                     pass
                         scanner.scan()
                     threading.Thread(target=_rescan, daemon=True).start()
-                self._send_json(vs.status() if vs else {"enabled": False})
+                vstat = vs.status() if vs else {"enabled": False}
+                shc = getattr(cache, "shirudo", None)
+                if shc and shc.present:
+                    vstat = shc.annotate_vulns(vstat)    # "mitigated by upatch"; the CVE stays open
+                self._send_json(vstat)
+            elif path == "/api/shirudo":
+                # Shirudo enforcement status (host-reported, never "attested"). Read-only; whitelisted
+                # for the Mesh like /api/pqc.
+                shc = getattr(cache, "shirudo", None)
+                self._send_json(shc.status() if shc else {"enabled": False, "present": False})
             elif path == "/api/pqc":
                 # Quantum readiness (1.18): probes, inventory, exposure map, findings, downgrades, catalog.
                 # Whitelisted read-only for the Mesh (verdicts, versions and destinations; never key material).
@@ -31654,7 +32237,7 @@ class MeshReporter:
                       "/api/alert-history", "/api/ai-analysis", "/api/health", "/api/sensors",
                       "/api/export", "/api/ioc-feeds", "/api/geoip", "/api/respond", "/api/ai",
                       "/api/auth-map", "/api/vulns",
-                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc", "/api/cbom",
+                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc", "/api/cbom", "/api/shirudo",
                       "/api/agent-access-summary"}   # + AI surface, AI-audit COUNTS (never /api/ai-audit excerpts), AI SESSION forensics (full, operator monitoring), DNS status/recent & Agent-Access counts
     VIEW_MAX_BYTES = 6 * 1024 * 1024          # cap a relayed view body (stays under the mesh ingest cap)
     # POST endpoints the mesh may drive on demand for REMOTE MANAGEMENT — only when the operator opted
@@ -32237,7 +32820,7 @@ class MeshReporter:
         # When the real-time summary carries per-source health it is split into these two INDEPENDENT
         # roster items (finding #5, round 3) and the combined item above is not emitted.
         ("realtime_exec", "Real-time process events"), ("realtime_file", "Real-time file events"),
-        ("ai_surface", "AI surface"), ("ai_audit", "AI audit"),
+        ("ai_surface", "AI surface"), ("ai_audit", "AI audit"), ("shirudo", "Shirudo status"),
     ]
     # An ENABLED collector whose own status text contains one of these is not actually collecting — a
     # real, actionable blind spot — even though its enabled flag is set (finding #5 re-review).
@@ -33206,6 +33789,7 @@ SERVICE_STATE_FILES = (
     # The break-glass AUDIT travels (evidence of who overrode authority and why); the live grant
     # deliberately does not, so an open window never silently follows the agent into a new install.
     "break-glass-audit.log", "auto-hunts.json", "chat-notify.json",
+    "shirudo-state.json", "shirudo-mitigations.json",
 )
 SERVICE_STATE_DIRS = ("quarantine", "vr-data", "vendor")
 SERVICE_SECRET_IDS = ("vt", "urlscan", "geoip", "ntfy", "mesh-token", "mesh-device-key", "export-webhook", "ai")
@@ -35256,6 +35840,11 @@ def main():
     ap.add_argument("--no-retro-hunt", action="store_true",
                     help="don't re-check stored DNS, connections, downloads and hashes against the IOC feeds "
                          "when they update (default on; needs the IOC feeds)")
+    ap.add_argument("--no-shirudo", action="store_true",
+                    help="don't read Shirudo's status on a host that runs it (default on; does nothing on a "
+                         "host without Shirudo)")
+    ap.add_argument("--shirudo-interval", type=int, default=300,
+                    help="seconds between reads of Shirudo's status (default 300)")
     ap.add_argument("--no-pqc", action="store_true",
                     help="disable quantum-readiness checks (default on): the crypto inventory, the "
                          "post-quantum handshake probes and the Quantum view")
@@ -35499,6 +36088,8 @@ def main():
     accounts.start()
     posture = SecurityPostureCollector(enabled=not args.no_posture, interval=args.posture_interval)
     posture.start()
+    shirudo = ShirudoCollector(enabled=not args.no_shirudo, interval=args.shirudo_interval)
+    shirudo.start()
     shellhist = ShellHistoryCollector(enabled=not args.no_shell_history,
                                       interval=args.shell_history_interval)
     shellhist.start()
@@ -35589,9 +36180,10 @@ def main():
                           lifecycle=lifecycle, ai=ai, suppressions=suppressions, incidents=incidents,
                           attack=attack, exporter=exporter, realtime=realtime, ntfy=ntfy,
                           provenance=provenance, webshell=webshell, ialog=ialog,
-                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, accepted=accepted, pqc=pqc)
+                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, shirudo=shirudo, accepted=accepted, pqc=pqc)
     pqc.start()
     cache.pqc = pqc
+    cache.shirudo = shirudo
     cache.retro = TIRetroHunt(history=history, ioc=ioc,
                               enabled=not args.no_ioc and not args.no_retro_hunt)   # re-checks history as feeds update
     cache.ai_surface = aisurf            # full AI-surface inventory, served by /api/ai-surface

@@ -108,3 +108,8 @@ update-stage.json
 .scouter-update.lock
 .respond-*
 .cmdledger-*
+
+# Shirudo (Linux): per-boot counter baseline + change log, and the operator's upatch-to-CVE map
+shirudo-state.json
+shirudo-state.json.tmp
+shirudo-mitigations.json

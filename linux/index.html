@@ -4698,6 +4698,17 @@ function sensorCards(m){
          weak.length ? ('Weakened: '+weak.join(' · '))
                      : `Firewall ${cfg.firewall||'?'}${cfg.firewall_backend?(' ('+cfg.firewall_backend+')'):''} · AppArmor ${cfg.apparmor||'?'} · Secure Boot ${cfg.secure_boot||'?'} · encryption ${cfg.disk_encryption||'?'}`);
   } else push('Host inventory','Security posture','off','—','Disabled with --no-posture.');
+  const sd=m.shirudo;   // null on a host without Shirudo, so no dead row
+  if(sd && sd.enabled===false) push('Host inventory','Shirudo kernel integrity','off','—','Disabled with --no-shirudo.');
+  else if(sd){
+    const V=SHIRUDO_VERDICT[sd.verdict]||{state:'warn',label:sd.verdict||'unknown'};
+    let st=V.state, note;
+    if(sd.health_state==='failed'){ st='warn'; note=(sd.needs_root?'Reading Shirudo needs root — restart the agent with sudo.':('Could not read Shirudo status: '+(sd.status||'unknown error'))); }
+    else if(sd.health_state==='starting') note='Waiting for the first status read…';
+    else note=V.note+' Host-reported, not independently attested.';
+    push('Host inventory','Shirudo kernel integrity', st,
+         sd.health_state==='live'||sd.verdict ? `${V.label} · ${sd.upatches||0} upatch(es) · ${sd.tamper_total||0} tamper / ${sd.integrity_total||0} integrity` : '—', note);
+  }
   const sh=m.shell||{};
   if(sh.enabled) push('Host inventory','Shell history','ok', `${sh.flagged||0} flagged`,
        'Scanning shell history for suspicious commands.'+(root?'':' Your user only without sudo.'));
@@ -4752,6 +4763,75 @@ function sensorCards(m){
 
   return cards;
 }
+// ---- Shirudo (host-reported kernel integrity) ----
+const SHIRUDO_VERDICT={
+  'ok':{state:'ok',label:'OK',note:'Shirudo reports the kernel lock is enforcing.'},
+  'degraded':{state:'warn',label:'Degraded',note:'Shirudo is enforcing, but one or more checks failed.'},
+  'init-pending':{state:'warn',label:'Init pending',note:'Shirudo is installed but not initialized yet, so it is not enforcing.'},
+  'reboot-pending':{state:'warn',label:'Reboot pending',note:'A Shirudo change takes effect at the next reboot.'},
+  'lsm-off':{state:'blind',label:'LSM off',note:'The Shirudo LSM is not attached, so BPF loads are not being policed.'},
+  'tampered':{state:'blind',label:'Tampered',note:'Shirudo reports tampering with its own trust chain.'}
+};
+function shirudoVulnChip(m){
+  const on=m&&m.active;
+  return '<span title="'+esc(on?('Shirudo reports upatch '+(m.upatch||'')+' is loaded and covers this CVE. Host-reported; the package is still vulnerable until you update it.')
+                              :('Upatch '+(m&&m.upatch||'')+' is listed for this CVE but is not loaded right now.'))+'" '+
+    'style="border:1px solid '+(on?'var(--good)':'var(--line)')+';color:'+(on?'var(--good)':'var(--muted)')+';border-radius:4px;padding:0 5px;font-size:10px;font-weight:600;white-space:nowrap">'+
+    (on?'🛡 Mitigated by upatch':'upatch not loaded')+'</span>';
+}
+let SHIRUDO_STATUS=null, SHIRUDO_FETCHING=false;
+function shirudoFetch(){
+  if(SHIRUDO_FETCHING) return; SHIRUDO_FETCHING=true;
+  fetch('/api/shirudo').then(r=>r.json()).then(d=>{ SHIRUDO_STATUS=d; const el=document.getElementById('shirudoPanel'); if(el) el.innerHTML=shirudoPanelHtml(d); })
+    .catch(()=>{}).finally(()=>{ SHIRUDO_FETCHING=false; });
+}
+function shirudoPanelHtml(d){
+  if(!d) return '<div class="hint">Loading Shirudo status…</div>';
+  // ages come from the agent's own clock, so a host whose clock differs from this browser still reads right
+  const ago=ts=>timeAgo(Date.now()/1000-Math.max(0,(d.now||Date.now()/1000)-ts));
+  const rep=d.report;
+  let h='<div class="hint" style="margin:0 0 8px">Read from <code>'+esc(d.runtime_bin||'shirudo')+' status --json</code> every '+esc(d.interval||'?')+'s'+
+        (d.last_ok?(' · last read '+esc(ago(d.last_ok))):'')+'. '+
+        '<b>Host-reported, not attested:</b> Scouter shows what Shirudo on this host says about itself. It does not verify the TPM quote, so a fully compromised kernel could lie here.</div>';
+  if(d.error) h+='<div class="senbanner warn">⚠ '+esc(d.error)+'</div>';
+  if(!rep) return h;
+  const V=SHIRUDO_VERDICT[rep.verdict]||{state:'warn',label:rep.verdict||'unknown',note:''};
+  function kv(k,v){ return '<div style="display:flex;gap:8px;font-size:12px;margin:2px 0"><span class="hint" style="margin:0;width:150px;flex:none">'+k+'</span><span style="font-variant-numeric:tabular-nums">'+v+'</span></div>'; }
+  function yn(v,good){ if(v==null) return '<span class="hint" style="margin:0">—</span>'; const ok=(v===good); return '<span style="color:'+(ok?'var(--good)':'var(--sev-high)')+'">'+(v?'yes':'no')+'</span>'; }
+  h+='<div class="scard '+V.state+'" style="margin-bottom:10px"><div class="sh"><span class="sdot"></span><span class="snm">Verdict: '+esc(V.label)+'</span><span class="sst" title="Shirudo version id '+esc(rep.version_id||'')+'" style="text-transform:none">'+esc((rep.version_id||'').slice(0,12))+'</span></div>'+
+     '<div class="snote">'+esc(rep.reason||V.note)+'</div></div>';
+  h+='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:4px 24px;margin-bottom:10px">';
+  h+='<div>'+kv('Protected target',yn(rep.is_target,true))+kv('LSM attached',yn(rep.lsm_attached,true))+kv('Keyring matches',yn(rep.keyring_serial_matches,true))+
+     kv('Signing certs',esc(rep.certs||0)+(rep.certs_revoked?(' · <span style="color:var(--sev-high)">'+esc(rep.certs_revoked)+' revoked</span>'):''))+'</div>';
+  h+='<div>'+kv('TPM chain matches log',yn(rep.chain_matches_eventlog,true))+kv('Register rebound',yn(rep.register_rebound,false))+
+     kv('Upatch tree matches',yn(rep.tree_matches_state,true))+kv('Config',rep.config_error?('<span style="color:var(--sev-high)">'+esc(rep.config_error)+'</span>'):(rep.activation_pending?'activation pending':'<span style="color:var(--good)">ok</span>'))+'</div>';
+  h+='</div>';
+  const conds=(rep.conditions||[]).filter(c=>c.status!=='OK');
+  if(conds.length){ h+='<div class="hint" style="margin:6px 0 2px;text-transform:uppercase;letter-spacing:.04em">Conditions</div>';
+    conds.forEach(c=>{ h+='<div style="font-size:12px;margin:2px 0"><span style="color:'+(c.status==='ALERT'?'var(--sev-critical)':'var(--sev-medium)')+';font-weight:600">'+esc(c.status)+'</span> '+esc(c.type)+(c.detail?(' <span class="hint" style="margin:0">— '+esc(c.detail)+'</span>'):'')+'</div>'; }); }
+  const tc=(rep.tamper||{}).counters||{}, ic=(rep.integrity||{}).counters||{};
+  const nz=Object.entries(tc).filter(e=>e[1]).map(e=>['tamper',e[0],e[1]]).concat(Object.entries(ic).filter(e=>e[1]).map(e=>['integrity',e[0],e[1]]));
+  h+='<div class="hint" style="margin:10px 0 2px;text-transform:uppercase;letter-spacing:.04em">Refusal counters this boot</div>';
+  h+='<div style="font-size:12px">'+esc((rep.tamper||{}).total||0)+' tamper · '+esc((rep.integrity||{}).total||0)+' integrity'+
+     (nz.length?'':' <span class="hint" style="margin:0">— every counter is zero</span>')+'</div>';
+  const PROBE={LoadNotLoader:1,MapCreate:1,BpfCommand:1};
+  if(nz.length) h+='<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">'+nz.map(x=>{ const pr=PROBE[x[1]];
+      return '<span'+(pr?' title="systemd and libbpf move this when they probe for BPF support (every boot and every login), so a rise here raises no finding."':'')+
+        ' style="border:1px '+(pr?'dashed':'solid')+' var(--line);border-radius:4px;padding:0 6px;font-size:11px;font-variant-numeric:tabular-nums'+(pr?';opacity:.65':'')+'"><span class="hint" style="margin:0">'+esc(x[0])+'</span> '+esc(x[1])+' <b>'+esc(x[2])+'</b></span>'; }).join('')+'</div>';
+  if(nz.some(x=>PROBE[x[1]])) h+='<div class="hint" style="margin:4px 0 0">Dashed counters move routinely when systemd or libbpf probe for BPF support, so they raise no finding.</div>';
+  const ups=rep.upatches||[], mit=d.mitigations||{};
+  const byUp={}; Object.keys(mit).forEach(cve=>{ const u=mit[cve].upatch; (byUp[u]=byUp[u]||[]).push(cve); });
+  h+='<div class="hint" style="margin:10px 0 2px;text-transform:uppercase;letter-spacing:.04em">Loaded upatches</div>';
+  if(!ups.length) h+='<div class="hint" style="margin:0">None loaded.</div>';
+  else { h+='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="text-align:left;color:var(--muted);border-bottom:1px solid var(--line)"><th style="padding:4px 6px">Name</th><th style="padding:4px 6px">Location</th><th style="padding:4px 6px">Covers</th><th style="padding:4px 6px;white-space:nowrap">Payload</th></tr></thead><tbody>';
+    ups.forEach(u=>{ h+='<tr style="border-bottom:1px solid var(--line)"><td style="padding:4px 6px"><b>'+esc(u.name)+'</b></td><td style="padding:4px 6px">'+esc(u.location||'—')+'</td>'+
+      '<td style="padding:4px 6px;white-space:nowrap">'+((byUp[u.name]||[]).map(esc).join('<br>')||'—')+'</td><td title="'+esc(u.payload_sha256||'')+'" style="padding:4px 6px;font-family:var(--mono,monospace);font-size:11px;white-space:nowrap">'+esc((u.payload_sha256||'').slice(0,12))+(u.payload_sha256?'…':'—')+'</td></tr>'; });
+    h+='</tbody></table></div>'; }
+  const ch=d.changes||[];
+  if(ch.length){ h+='<div class="hint" style="margin:10px 0 2px;text-transform:uppercase;letter-spacing:.04em">Recent changes</div>';
+    ch.slice(0,12).forEach(c=>{ h+='<div style="font-size:12px;margin:2px 0"><span class="hint" style="margin:0;display:inline-block;width:80px">'+esc(ago(c.ts))+'</span>'+esc(c.text)+'</div>'; }); }
+  return h;
+}
 function sensorTally(cards){ const t={ok:0,warn:0,blind:0,off:0}; cards.forEach(c=>t[c.state]++); return t; }
 function updateSensorBadge(){
   const b=document.getElementById('senBadge'); if(!b) return;
@@ -4785,7 +4865,11 @@ function renderSensors(){
             `<div class="sstat">${esc(c.stat)}</div><div class="snote">${esc(c.note)}</div></div>`;
     html+='</div>';
   }
+  if(m.shirudo && m.shirudo.present){
+    html+='<div class="sgroup">Shirudo kernel integrity</div><div id="shirudoPanel">'+shirudoPanelHtml(SHIRUDO_STATUS)+'</div>';
+  }
   box.innerHTML=html;
+  if(m.shirudo && m.shirudo.present) shirudoFetch();
 }
 
 // ---- Response playbook: per-tactic workflows + per-detection overrides ----
@@ -5728,6 +5812,7 @@ function vulnTable(rows, kind){
     let state='<span class="hint" style="margin:0">—</span>';
     if(r && r.status==='patched' && r.conflict) state='<span style="color:var(--sev-high)" title="marked patched, but still detected">patched ⚠</span>';
     else if(r) state='<span style="color:var(--good)">'+esc(VREM_LABEL[r.status]||r.status)+'</span>';
+    if(f.shirudo) state+=' '+shirudoVulnChip(f.shirudo);
     h+='<tr onclick="vulnSelectFinding('+jsq(f.sig)+')" style="border-bottom:1px solid var(--line);cursor:pointer'+(selq?';background:var(--chip)':'')+'">'+
        '<td style="padding:6px 8px"><span style="display:inline-block;min-width:58px;text-align:center;background:'+col+';color:#0b0e14;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:600">'+esc(f.severity||'')+'</span></td>'+
        '<td style="padding:6px 8px">'+esc(f.component||'?')+(f.kev?' <span title="known exploited in the wild (KEV)'+(f.kev_ransomware?' — used in ransomware':'')+'" style="background:var(--sev-critical);color:#0b0e14;border-radius:4px;padding:0 5px;font-size:10px;font-weight:700">🛑 KEV</span>':'')+(f.live?' <span title="a process from this package is running now" style="color:var(--sev-high)">⚡</span>':'')+(f.example?' <span class="hint" style="margin:0;border:1px solid var(--line);border-radius:4px;padding:0 4px">example</span>':'')+'<div class="hint" style="margin:0;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(f.title||f.cve||'')+'</div></td>'+
@@ -5775,6 +5860,7 @@ function vulnDetailPanel(findings){
   h+=kv('Fixed in', f.fixed?('<span style="color:var(--good)">'+esc(f.fixed)+'</span>'):'—');
   if(f.kev && f.kev_due) h+=kv('KEV due', '<span style="color:var(--sev-high)">'+esc((''+f.kev_due).slice(0,10))+'</span>');
   h+=kv('Advisory', esc(f.cve||f.id||'—'));
+  if(f.shirudo) h+=kv('Shirudo', shirudoVulnChip(f.shirudo)+' <span class="hint" style="margin:0">'+esc(f.shirudo.upatch||'')+' · host-reported</span>');
   h+=kv('CVSS', f.cvss?esc(f.cvss):'');
   h+=kv('Published', f.published?esc((''+f.published).slice(0,10)):'');
   if(f.aliases && f.aliases.length) h+=kv('Aliases', esc(f.aliases.join(', ')));

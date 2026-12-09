@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy to shirudo-mitigations.json next to agent.py. Each entry names a Shirudo upatch and the CVEs it mitigates. When that upatch is loaded (with this payload, if a digest is given), the Vulnerabilities tab marks those CVEs as mitigated by it. The CVE stays open until the software itself is patched.",
+  "mitigations": [
+    {
+      "upatch": "example-cve-shield",
+      "payload_sha256": "",
+      "cves": ["CVE-2026-00000"]
+    }
+  ]
+}

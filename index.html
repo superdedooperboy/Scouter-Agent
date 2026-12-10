@@ -3752,7 +3752,8 @@ function renderAiSurface(){
   fetch('/api/ai-surface').then(r=>r.json()).then(d=>{ AISURF=d; aiSurfDraw(); })
     .catch(e=>{ box.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; });
 }
-// MCP supply-chain trust (Phase 1): settings line above the MCP table, and the Code column + chips per server.
+// MCP supply-chain trust (Phases 1 and 2): settings line above the MCP table, the Code column + chips per server,
+// and the static-scan hits (excerpts come from a local-only endpoint and are never relayed off the host).
 function aiSupplyBar(sc){
   if(!sc||sc.enabled===false) return '<div class="hint" style="margin:0 0 8px">MCP supply-chain checks are off (started with <code>--no-supply-chain</code>).</div>';
   const osv=sc.osv||{}, intel=(osv.npm||osv.pypi)?'ready':(osv.available?'loading':'unavailable');
@@ -3763,7 +3764,33 @@ function aiSupplyBar(sc){
     '<span title="Publish times from npm and PyPI, trusted publishers from the MCP Registry, and remote servers\' certificates.">Lookups: '+esc(look)+'</span>'+
     '<label for="aiSupplyCool" style="display:inline-flex;gap:6px;align-items:center" title="An update younger than this weighs more: most malicious releases are caught within days.">Cool-down '+
     '<input id="aiSupplyCool" type="number" min="1" max="2160" value="'+(+sc.cooldown_hours||72)+'" style="width:64px"> h</label>'+
-    '<button class="btn" onclick="aiSupplySaveCool()">Save</button><span id="aiSupplyMsg"></span></div>';
+    '<button class="btn" onclick="aiSupplySaveCool()">Save</button><span id="aiSupplyMsg"></span>'+
+    '<span title="Each server\'s code is scanned once per version for poisoned tool descriptions and risky patterns. Matches are text only; the excerpts stay on this host.">Code scan: '+
+    (sc.static||0)+' flagged of '+(sc.scanned||0)+' scanned</span>'+
+    '<button class="btn" id="aiSupplyScanBtn" onclick="aiSupplyScanToggle()">Show scan hits</button></div>'+
+    '<div id="aiSupplyScan" style="display:none;margin:0 0 10px"></div>';
+}
+function aiSupplyScanToggle(){
+  const box=document.getElementById('aiSupplyScan'), btn=document.getElementById('aiSupplyScanBtn'); if(!box) return;
+  if(box.style.display!=='none'){ box.style.display='none'; if(btn) btn.textContent='Show scan hits'; return; }
+  box.style.display=''; if(btn) btn.textContent='Hide scan hits';
+  box.innerHTML='<div class="hint">Loading…</div>';
+  fetch('/api/mcp-supply-chain/scan').then(r=>r.json()).then(d=>{
+    const sv=(d&&d.servers)||[];
+    if(!sv.length){ box.innerHTML='<div class="hint">No scan hits on this host.</div>'; return; }
+    let h='';
+    sv.forEach(s=>{
+      h+='<div style="font-weight:700;font-size:12px;margin:8px 0 4px">'+esc(s.server)+' <span class="hint">· '+esc(s.client||'')+'</span></div>';
+      h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Rule</th><th>Where</th><th>Excerpt</th></tr></thead><tbody>';
+      (s.hits||[]).forEach(x=>{
+        h+='<tr><td style="white-space:nowrap">'+esc(x.rule)+(x.tool?(' <span class="hint">('+esc(x.tool)+')</span>'):'')+'</td>'+
+           '<td class="hint" style="word-break:break-all">'+esc((x.package?x.package+'/':'')+x.file+':'+x.line)+'</td>'+
+           '<td><code style="white-space:pre-wrap;word-break:break-word">'+esc(x.excerpt||'')+'</code></td></tr>';
+      });
+      h+='</tbody></table></div>';
+    });
+    box.innerHTML=h+'<div class="hint" style="margin-top:4px">A match is a pattern in the text, not proof of intent. Check the file before you act.</div>';
+  }).catch(e=>{ box.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; });
 }
 function aiSupplySaveCool(){
   const el=document.getElementById('aiSupplyCool'), msg=document.getElementById('aiSupplyMsg'); if(!el) return;
@@ -3779,6 +3806,11 @@ function aiSupplyCode(p){
   if(p.git&&p.git.commit) tip.push('commit '+p.git.commit+(p.git.remote?(' from '+p.git.remote):''));
   if(p.issuer&&(p.issuer.O||p.issuer.CN)) tip.push('certificate issued by '+(p.issuer.O||p.issuer.CN));
   if(p.published_at) tip.push('published '+p.published_at);
+  if(p.attested) tip.push('signed provenance attestation');
+  else if(p.attested===false) tip.push('no provenance attestation');
+  if(p.publisher) tip.push('publisher '+p.publisher);
+  if(p.source_repo) tip.push('source '+p.source_repo);
+  if(p.install_scripts) tip.push(p.install_scripts+' package'+(p.install_scripts>1?'s':'')+' run code on install');
   if(p.private_hosts&&p.private_hosts.length) tip.push('private registry: '+p.private_hosts.join(', '));
   if(p.ecosystem==='remote'&&!(p.issuer&&(p.issuer.O||p.issuer.CN))) return '<span class="hint" title="'+esc(p.note||'')+'">certificate not read</span>';
   const name=p.ecosystem==='remote'?('cert: '+(p.issuer.O||p.issuer.CN)):(p.name||'');
@@ -3795,11 +3827,23 @@ function aiSupplyChips(p){
   if(p.typosquat_of) f.push('<span title="Imitates '+esc(p.typosquat_of)+'">'+aiChip('lookalike name','var(--sev-medium)')+'</span>');
   if(p.changed_recently){
     const c=(p.changes||[])[0]||{}, k=c.kind;
-    const hot=(k==='republished'||k==='git-rewritten');
-    const label=k==='republished'?'republished':(k==='git-rewritten'?'history rewritten':(k==='remote-issuer'?'issuer changed':'code changed'));
+    const hot=(k==='republished'||k==='git-rewritten'||c.provenance_lost||(k==='tools'&&c.same_code));
+    const label=c.provenance_lost?'provenance lost':(k==='republished'?'republished':(k==='git-rewritten'?'history rewritten':
+      (k==='remote-issuer'?'issuer changed':(k==='install-script'?'install script added':(k==='tools'?'tools changed':'code changed')))));
     const tip=(c.from?(c.from+' → '):'')+(c.to||'')+(c.age_hours!=null?(' · published '+Math.round(c.age_hours)+'h before it arrived'):'');
     f.push('<span title="'+esc(tip)+'">'+aiChip(label,hot?'var(--sev-high)':'var(--sev-low)')+'</span>');
   }
+  const st=p.static||{}, rules=st.rules||{};
+  if(rules['tool-poisoning']) f.push('<span title="Tool descriptions with text aimed at the agent: '+esc((st.poisoned_tools||[]).join(', '))+'">'+aiChip('tool poisoning','var(--sev-high)')+'</span>');
+  const risky=Object.keys(rules).filter(r=>r!=='tool-poisoning');
+  if(risky.length){
+    const n=risky.reduce((a,r)=>a+rules[r],0);
+    f.push('<span style="cursor:pointer" onclick="aiSupplyScanToggle()" title="'+esc(risky.map(r=>r+' ×'+rules[r]).join(', ')+((st.locations||[]).length?(' · '+st.locations.join(' · ')):''))+'">'+aiChip('code scan · '+n,'var(--sev-medium)')+'</span>');
+  }
+  if(st.pending) f.push('<span title="Part of the dependency tree is still queued for scanning.">'+aiChip('scan pending','var(--muted)')+'</span>');
+  if(p.trust==='verified') f.push('<span title="Published with a signed provenance attestation'+(p.publisher?(' by '+esc(p.publisher)):'')+'.">'+aiChip('verified','var(--good)')+'</span>');
+  else if(p.trust==='new') f.push('<span title="This version is younger than the cool-down.">'+aiChip('new release','var(--sev-low)')+'</span>');
+  if(p.install_scripts) f.push('<span title="Packages in this tree run code when installed.">'+aiChip('install script','var(--muted)')+'</span>');
   if(p.pinned==='none'&&p.ecosystem!=='remote') f.push('<span title="No version pinned: every new release runs automatically.">'+aiChip('unpinned','var(--muted)')+'</span>');
   return f;
 }

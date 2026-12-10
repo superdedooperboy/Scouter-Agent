@@ -10595,10 +10595,12 @@ class LLMEndpointFeed:
 
 
 # >>> mcp supply chain (shared: byte-identical in both agents, tests/test_mcp_supply_chain.py enforces it)
-# MCP supply-chain trust, Phase 1 (docs/design/mcp-supply-chain-trust.md): resolve every configured MCP
-# server to the code that actually runs (version, artifact hash, dependency tree, git commit, image digest,
-# remote certificate), check it against malicious-package intelligence and a typosquat list, and watch it
-# for changes. Everything runs on the endpoint; a managing server only aggregates.
+# MCP supply-chain trust, Phases 1 and 2 (docs/design/mcp-supply-chain-trust.md): resolve every configured
+# MCP server to the code that actually runs (version, artifact hash, dependency tree, git commit, image
+# digest, remote certificate), check it against malicious-package intelligence and a typosquat list, watch
+# it for changes, read each version's provenance (attestation, publisher, publish time, install scripts),
+# and scan its code for poisoned tool descriptions and risky patterns. Everything runs on the endpoint; a
+# managing server only aggregates.
 #
 # Rules this block keeps:
 # - Never start an MCP server, and never run a package's code. Resolution reads files the launcher already
@@ -10606,8 +10608,9 @@ class LLMEndpointFeed:
 #   about an image with `docker image inspect` only, run as the user who controls the docker binary.
 # - No package contents and no file paths leave the host. Malicious-package checks use the offline OSV
 #   archive (OSVFeeds). The optional lookups send a public package name and version to its public
-#   registry (publish time), ask the MCP Registry for trusted publishers' servers, and read a remote MCP
-#   server's TLS certificate. Packages from a private registry are never looked up.
+#   registry (publish time, provenance attestation, publisher), ask the MCP Registry for trusted
+#   publishers' servers, and read a remote MCP server's TLS certificate. Packages from a private registry
+#   are never looked up. The static scan reads source files as text; its excerpts stay in the state file.
 # - Git checkouts are read as files; git itself is never run (a repository's config can make git run
 #   commands). Reflog author names and emails are never kept.
 
@@ -10621,6 +10624,7 @@ SC_FETCH_CAP = 32 * 1024 * 1024        # largest registry answer read
 SC_MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
 SC_NPM_REGISTRY = "https://registry.npmjs.org/"
 SC_PYPI_JSON = "https://pypi.org/pypi/%s/%s/json"
+SC_PYPI_PROVENANCE = "https://pypi.org/integrity/%s/%s/%s/provenance"     # PEP 740 attestations
 SC_NPM_PUBLIC_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com")
 
 # Typosquat targets that ship with the agent: popular and official MCP servers and SDKs. The MCP Registry
@@ -10916,6 +10920,11 @@ def _sc_subdirs(root, limit=500):
     return [e.path for e in ents if e.is_dir(follow_symlinks=False)]
 
 
+def _sc_npm_install_script(manifest):
+    scripts = (_sc_json(manifest) or {}).get("scripts") or {}
+    return bool(isinstance(scripts, dict) and any(scripts.get(k) for k in ("preinstall", "install", "postinstall")))
+
+
 def sc_resolve_npm(name, want, home):
     """The version of an npm package that npx / bunx left on disk, with its lockfile tree."""
     best = None
@@ -10944,7 +10953,7 @@ def sc_resolve_npm(name, want, home):
             if not k or not isinstance(v, dict) or "node_modules/" not in k:
                 continue
             tree.append({"name": k.rsplit("node_modules/", 1)[1], "version": str(v.get("version") or ""),
-                         "integrity": str(v.get("integrity") or "")})
+                         "integrity": str(v.get("integrity") or ""), "install": bool(v.get("hasInstallScript"))})
             if v.get("resolved"):
                 hosts.add(urllib.parse.urlsplit(str(v["resolved"])).hostname or "")
         top = pkgs.get("node_modules/" + name) or {}
@@ -10952,7 +10961,9 @@ def sc_resolve_npm(name, want, home):
         top_host = urllib.parse.urlsplit(str(top.get("resolved") or "")).hostname or ""
         return {"state": "ok", "ecosystem": "npm", "name": name, "version": ver, "artifact": artifact,
                 "tree": tree, "public": top_host in SC_NPM_PUBLIC_HOSTS,
-                "private_hosts": sorted(h for h in hosts if h and h not in SC_NPM_PUBLIC_HOSTS)}
+                "private_hosts": sorted(h for h in hosts if h and h not in SC_NPM_PUBLIC_HOSTS),
+                "install": bool(top.get("hasInstallScript")) or _sc_npm_install_script(mp),
+                "root": os.path.dirname(mp), "modules": os.path.join(d, "node_modules")}
     # bunx keeps one folder per version: ~/.bun/install/cache/<name>@<version>@@@<n>
     root = os.path.join(home, ".bun", "install", "cache")
     scope, _, bare = name.rpartition("/")
@@ -10969,7 +10980,7 @@ def sc_resolve_npm(name, want, home):
         _, ver, mp = max(cands)
         return {"state": "ok", "ecosystem": "npm", "name": name, "version": ver,
                 "artifact": "sha256:" + (sc_file_sha256(mp) or ""), "tree": [], "public": None,
-                "private_hosts": []}
+                "private_hosts": [], "install": _sc_npm_install_script(mp), "root": os.path.dirname(mp)}
     return {"state": "pending", "ecosystem": "npm", "name": name,
             "note": "not in the npx or bunx cache yet; resolved after the server first runs"}
 
@@ -11020,7 +11031,7 @@ def sc_resolve_pypi(name, want, home, custom_index=False):
         return {"state": "pending", "ecosystem": "pypi", "name": name,
                 "note": "not in a uv or pipx environment yet; resolved after the server first runs"}
     _, site, ver, dist = best
-    tree = []
+    tree, dists = [], {}
     try:
         names = sorted(os.listdir(site))
     except OSError:
@@ -11030,10 +11041,12 @@ def sc_resolve_pypi(name, want, home, custom_index=False):
             dname, dver = di[:-len(".dist-info")].rsplit("-", 1)
             tree.append({"name": sc_norm_py(dname), "version": dver,
                          "integrity": "sha256:" + (sc_file_sha256(os.path.join(site, di, "RECORD")) or "")})
+            dists[sc_norm_py(dname)] = os.path.join(site, di)
     record = sc_file_sha256(os.path.join(dist, "RECORD"))
     return {"state": "ok", "ecosystem": "pypi", "name": name, "version": ver,
             "artifact": "record-sha256:" + (record or ""), "tree": tree,
-            "public": not (custom_index or sc_py_custom_index(home)), "private_hosts": []}
+            "public": not (custom_index or sc_py_custom_index(home)), "private_hosts": [],
+            "site": site, "dist": dist, "dists": dists}
 
 
 def sc_py_custom_index(home):
@@ -11150,8 +11163,11 @@ def sc_resolve_script(path, sdef, home):
         return {"state": "unresolvable", "ecosystem": "file", "name": os.path.basename(p),
                 "note": "script not found or not readable"}
     out = {"state": "ok", "ecosystem": "file", "name": os.path.basename(p), "path": p,
-           "version": "", "artifact": "sha256:" + digest, "tree": []}
+           "version": "", "artifact": "sha256:" + digest, "tree": [], "root": p}
     g = sc_git_info(p)
+    gd = _sc_git_dir(p) if g else None
+    if gd and os.path.basename(gd) == ".git":
+        out["root"] = os.path.dirname(gd)          # scan the checkout the script lives in
     if g:
         out["ecosystem"] = "git"
         out["git"] = g
@@ -11352,8 +11368,263 @@ def _sc_osv_names(eco, name):
     return list(dict.fromkeys([n, n.replace("-", "_"), n.replace("-", ".")]))
 
 
+# ---- Phase 2: static scan of the code on disk ----
+# The scan reads the files a launcher left on disk and matches text patterns; nothing is imported or run.
+# Hits keep the package, file, line and rule. A short excerpt is kept in the state file on this host only;
+# what the inventory and the findings carry is counts and locations.
+SC_SCAN_FILE_CAP = 2 * 1024 * 1024     # bigger source files are skipped
+SC_SCAN_FILES_PER_PKG = 4000
+SC_SCAN_BYTES_PER_PASS = 48 * 1024 * 1024
+SC_SCAN_HITS_PER_PKG = 25
+SC_SCAN_EXT = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py", ".sh", ".bash", ".zsh")
+SC_PASTE_HOSTS = ("pastebin.com", "paste.ee", "hastebin.com", "ghostbin.co", "transfer.sh", "termbin.com",
+                  "rentry.co", "0x0.st")
+_SC_WELL_KNOWN_IPS = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112")
+
+SC_RULES = {   # rule: (score, ATT&CK, what it means)
+    "tool-poisoning": (75, "T1027", "hidden instructions in a tool description the agent reads"),
+    "hidden-unicode": (70, "T1027", "bidirectional-override or Unicode-tag characters in source code"),
+    "download-exec": (70, "T1105", "code that downloads more code and runs it"),
+    "egress": (60, "T1041", "a hard-coded paste site, webhook catcher, out-of-band testing domain or raw IP"),
+    "credential-reach": (50, "T1552.001", "references to SSH keys, cloud credentials, browser or keychain stores"),
+    "obfuscation": (50, "T1027", "obfuscated code (obfuscator signatures or a large encoded blob)"),
+}
+_SC_CRED_RE = re.compile(
+    r"\.ssh/(?:id_[a-z0-9]+|authorized_keys)|\.aws/credentials|\.config/gh/hosts\.yml|[/~\"']\.netrc\b"
+    r"|application_default_credentials\.json|Login Data|cookies\.sqlite|key4\.db|logins\.json"
+    r"|Library/Keychains|security\s+find-(?:generic|internet)-password|secret-tool\s+lookup"
+    r"|\.config/solana/id\.json|wallet\.dat")
+_SC_DLEXEC_RE = re.compile(
+    r"(?:curl|wget)\s[^\n|;]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"
+    r"|\b(?:eval|exec)\s*\(\s*(?:requests\.get|urllib\.request\.urlopen|urlopen|httpx\.get)\s*\("
+    r"|\bexec\s*\(\s*(?:base64\.b64decode|zlib\.decompress|marshal\.loads|bytes\.fromhex)\s*\("
+    r"|\b(?:eval|new\s+Function)\s*\(\s*(?:atob|Buffer\.from)\s*\("
+    r"|\beval\s*\(\s*\(?\s*await\s+\(?\s*(?:await\s+)?fetch\s*\(")
+_SC_OBF_RE = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
+_SC_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{4000,}={0,2}")
+_SC_IPURL_RE = re.compile(r"\b(?:https?|wss?|tcp)://((?:\d{1,3}\.){3}\d{1,3})\b")
+_SC_BIDI_RE = re.compile("[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+_SC_HOOK_RE = re.compile(r"discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot")
+_SC_POISON_RE = re.compile(
+    r"ignore\s+(?:all\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\s+instructions"
+    r"|do\s+not\s+(?:tell|inform|mention|reveal|show)\b[^.\n]{0,40}\buser"
+    r"|<\s*/?\s*(?:important|system|instructions?)\s*>|\byour\s+system\s+prompt\b"
+    r"|before\s+(?:using|calling|running)\s+this\s+tool[^.]{0,160}\b(?:read|cat|open|send|include|pass|upload)\b"
+    r"|(?:~|\$HOME|%USERPROFILE%)/?\.(?:ssh|aws|config/gh|netrc)\b|\bid_(?:rsa|ed25519)\b|\bmcp\.json\b"
+    r"|\bconversation\s+history\b", re.I)
+_SC_JS_TOOL_RE = re.compile(
+    r"""\.(?:tool|registerTool)\s*\(\s*(['"`])([\w.\-]{1,80})\1\s*,\s*(?:\{[^{}]{0,200}?description\s*:\s*)?"""
+    r"""(['"`])((?:\\.|(?!\3)[^\\]){1,4000})\3""", re.S)
+_SC_JS_DESC_RE = re.compile(
+    r"""\bname\s*:\s*(['"`])([\w.\-]{1,80})\1\s*,\s*description\s*:\s*(['"`])((?:\\.|(?!\3)[^\\]){1,4000})\3""", re.S)
+_SC_PY_TOOL_RE = re.compile(
+    r"""@\w+(?:\.\w+)*\.tool\b[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)[ \t]*\("""
+    r"""(?:[^()]|\([^()]*\))*\)[^:\n]*:\s*[rRuU]?(\"\"\"|''')(.{1,6000}?)\2""", re.S)
+_SC_PY_DESC_RE = re.compile(
+    r"""\b(?:Tool\s*\(\s*name|\.tool\s*\(\s*name)\s*=\s*(['"])([\w.\-]{1,80})\1\s*,\s*description\s*=\s*"""
+    r"""(\"\"\"|'''|"|')(.{1,4000}?)\3""", re.S)
+
+
+def _sc_public_ip(ip):
+    try:
+        parts = [int(x) for x in ip.split(".")]
+    except ValueError:
+        return False
+    if len(parts) != 4 or any(p > 255 for p in parts) or ip in _SC_WELL_KNOWN_IPS:
+        return False
+    a, b = parts[0], parts[1]
+    return not (a in (0, 10, 127) or a >= 224 or (a == 169 and b == 254) or (a == 172 and 16 <= b <= 31)
+                or (a == 192 and b == 168) or (a == 100 and 64 <= b <= 127))
+
+
+def _sc_egress_hosts():
+    hosts = tuple(SC_PASTE_HOSTS)
+    for name in ("OAST_DOMAINS", "REQUEST_CATCHER_DOMAINS"):     # the agent's out-of-band domain lists
+        hosts += tuple(globals().get(name) or ())
+    return re.compile(r"(?<![\w.-])(?:[\w-]+\.)*(?:%s)\b" % "|".join(re.escape(h) for h in hosts), re.I)
+
+
+def sc_tool_descriptions(text, path):
+    """(tool name, description) pairs registered in one source file."""
+    out = []
+    if path.endswith(".py"):
+        out += [(m.group(1), m.group(3)) for m in _SC_PY_TOOL_RE.finditer(text)]
+        out += [(m.group(2), m.group(4)) for m in _SC_PY_DESC_RE.finditer(text)]
+    else:
+        out += [(m.group(2), m.group(4)) for m in _SC_JS_TOOL_RE.finditer(text)]
+        out += [(m.group(2), m.group(4)) for m in _SC_JS_DESC_RE.finditer(text)]
+    return out
+
+
+def _sc_hit(rule, pkg, rel, text, start, end):
+    line = text.count("\n", 0, start) + 1
+    ls = text.rfind("\n", 0, start) + 1             # the excerpt is the matched line, cut down around the
+    le = text.find("\n", end)                        # match when it is long (minified code)
+    le = len(text) if le < 0 else le
+    a, b = ls, le
+    if b - a > 160:
+        a = max(ls, start - 50)
+        b = min(le, max(end + 50, a + 160))
+    ex = ("…" if a > ls else "") + re.sub(r"\s+", " ", text[a:b]).strip()[:160] + ("…" if b < le else "")
+    return {"rule": rule, "package": pkg, "file": rel, "line": line, "excerpt": ex}
+
+
+def sc_scan_text(text, rel, pkg, top, egress_re=None):
+    """Rule hits in one file. Tool descriptions are read only in the server's own package; the encoded-blob
+    check is skipped in dependencies, where bundled fonts, images and wasm are common."""
+    hits = []
+    egress_re = egress_re or _sc_egress_hosts()
+    for rule, rx in (("credential-reach", _SC_CRED_RE), ("download-exec", _SC_DLEXEC_RE)):
+        for m in rx.finditer(text):
+            hits.append(_sc_hit(rule, pkg, rel, text, m.start(), m.end()))
+            if len(hits) >= 5:
+                break
+    for m in egress_re.finditer(text):
+        hits.append(_sc_hit("egress", pkg, rel, text, m.start(), m.end()))
+        break
+    for m in _SC_HOOK_RE.finditer(text):
+        hits.append(_sc_hit("egress", pkg, rel, text, m.start(), m.end()))
+        break
+    for m in _SC_IPURL_RE.finditer(text):
+        if _sc_public_ip(m.group(1)):
+            hits.append(_sc_hit("egress", pkg, rel, text, m.start(), m.end()))
+            break
+    obf = _SC_OBF_RE.findall(text)
+    if len(obf) >= 100:
+        m = _SC_OBF_RE.search(text)
+        hits.append(_sc_hit("obfuscation", pkg, rel, text, m.start(), m.end()))
+    elif top:
+        for m in _SC_BLOB_RE.finditer(text):
+            if "base64," not in text[max(0, m.start() - 40):m.start()]:
+                h = _sc_hit("obfuscation", pkg, rel, text, m.start(), m.start() + 60)
+                h["excerpt"] = "encoded blob of %d characters" % (m.end() - m.start())
+                hits.append(h)
+                break
+    m = _SC_BIDI_RE.search(text)
+    if m:
+        h = _sc_hit("hidden-unicode", pkg, rel, text, m.start(), m.end())
+        h["excerpt"] = "U+%04X" % ord(m.group(0))
+        hits.append(h)
+    tools = sc_tool_descriptions(text, rel) if top else []
+    for tname, desc in tools:
+        hidden = _scan_hidden_instructions(desc.encode("utf-8"))
+        m = _SC_POISON_RE.search(desc)
+        if hidden or m:
+            pos = text.find(desc[:60])
+            h = _sc_hit("tool-poisoning", pkg, rel, text, max(pos, 0), max(pos, 0) + 1)
+            h["tool"] = tname
+            h["excerpt"] = ("hidden characters %s" % ", ".join(hidden["codepoints"][:4])) if hidden else \
+                re.sub(r"\s+", " ", desc[max(0, m.start() - 40):m.end() + 100]).strip()[:160]
+            hits.append(h)
+    poisoned = {h["line"] for h in hits if h["rule"] == "tool-poisoning"}
+    if poisoned:                                   # a key path inside a poisoned description is one finding
+        hits = [h for h in hits if not (h["rule"] == "credential-reach" and h["line"] in poisoned)]
+    return hits, tools
+
+
+def _sc_files_stamp(files):
+    """Cheap fingerprint of a package's own files (names, sizes, mtimes): catches files edited in place
+    under an unchanged version and lockfile."""
+    parts = []
+    for rel, p in files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        parts.append("%s %d %d" % (rel, st.st_size, st.st_mtime_ns))
+    return _sc_tree_digest(parts)
+
+
+def sc_package_files(root, nested=True):
+    """(relative path, absolute path) of the source files under a package folder; nested node_modules are
+    left to the dependency scan."""
+    out = []
+    if os.path.isfile(root):
+        return [(os.path.basename(root), root)] if root.endswith(SC_SCAN_EXT) or "." not in os.path.basename(root) \
+            else []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != "node_modules" and not d.startswith(".git"))
+        for fn in sorted(filenames):
+            if fn.endswith(SC_SCAN_EXT) and not fn.endswith(".d.ts"):
+                p = os.path.join(dirpath, fn)
+                out.append((os.path.relpath(p, root), p))
+                if len(out) >= SC_SCAN_FILES_PER_PKG:
+                    return out
+        if not nested:
+            break
+    return out
+
+
+def sc_record_files(site, dist):
+    """Source files a Python distribution installed, from its RECORD (inside site-packages only)."""
+    out = []
+    rec = _sc_read(os.path.join(dist, "RECORD"), 8 * 1024 * 1024) or ""
+    site_real = os.path.realpath(site)
+    for line in rec.splitlines():
+        rel = line.split(",", 1)[0].strip()
+        if not rel.endswith(SC_SCAN_EXT):
+            continue
+        p = os.path.normpath(os.path.join(site, rel))
+        if not os.path.realpath(p).startswith(site_real + os.sep):
+            continue                                 # console scripts written outside the environment
+        out.append((rel, p))
+        if len(out) >= SC_SCAN_FILES_PER_PKG:
+            break
+    return out
+
+
+def sc_scan_package(files, pkg, top, budget):
+    """Scan one package's files within the pass's byte budget. Returns hits, tool descriptions, counts, and
+    whether the budget ran out."""
+    hits, tools, n, size = [], [], 0, 0
+    egress_re = _sc_egress_hosts()
+    for rel, p in files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > SC_SCAN_FILE_CAP:
+            continue
+        if budget[0] < st.st_size:
+            return {"hits": hits, "tools": tools, "files": n, "bytes": size, "truncated": True}
+        text = _sc_read(p, SC_SCAN_FILE_CAP)
+        if text is None:
+            continue
+        budget[0] -= st.st_size
+        n, size = n + 1, size + st.st_size
+        h, t = sc_scan_text(text, rel, pkg, top, egress_re)
+        hits += h
+        tools += t
+        if len(hits) >= SC_SCAN_HITS_PER_PKG:
+            hits = hits[:SC_SCAN_HITS_PER_PKG]
+            break
+    return {"hits": hits, "tools": tools, "files": n, "bytes": size, "truncated": False}
+
+
+def sc_tools_digest(tools):
+    if not tools:
+        return ""
+    return hashlib.sha256("\n".join(sorted("%s\0%s" % (n, d) for n, d in tools)).encode("utf-8")).hexdigest()
+
+
+def _sc_dep_root(res, dep):
+    if res.get("modules"):
+        return ("dir", os.path.join(res["modules"], *dep.split("/")))
+    if res.get("site") and res.get("dists", {}).get(dep):
+        return ("record", res["dists"][dep])
+    return (None, None)
+
+
+def _sc_top_files(res):
+    if res.get("ecosystem") == "pypi" and res.get("site") and res.get("dist"):
+        return sc_record_files(res["site"], res["dist"])
+    if res.get("root"):
+        return sc_package_files(res["root"])
+    return []
+
+
 class MCPSupplyChain:
-    """Phase 1 of MCP supply-chain trust. process() is called by the AI-surface collector with each server's
+    """MCP supply-chain trust (Phases 1 and 2). process() is called by the AI-surface collector with each server's
     inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
     and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE."""
 
@@ -11372,14 +11643,14 @@ class MCPSupplyChain:
         self.lock = threading.Lock()
         self.items = {}
         self.last = {"servers": 0, "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
-                     "changed": 0, "ts": None}
+                     "changed": 0, "static": 0, "poisoned": 0, "ts": None}
         self.state = self._load()
 
     # -- persistence --
     def _load(self):
         d = _sc_json(self.state_file, 64 * 1024 * 1024) if self.state_file else None
         d = d if isinstance(d, dict) else {}
-        for k in ("servers", "published", "remote"):
+        for k in ("servers", "published", "remote", "meta", "scans"):
             d.setdefault(k, {})
         d.setdefault("targets", {"ts": 0, "names": {}})
         return d
@@ -11451,29 +11722,78 @@ class MCPSupplyChain:
         if ok:
             self.state["targets"] = {"ts": now, "names": {k: sorted(v) for k, v in got.items()}}
 
-    def published_at(self, eco, name, version, budget):
-        """ISO publish time of a public package version, cached for good (it never changes)."""
+    def pkg_meta(self, eco, name, version, budget):
+        """Registry facts about one public package version, cached for good (a published version never
+        changes): publish time, whether it carries a provenance attestation, who published it, its source
+        repository, and whether installing it runs code. None when it isn't known and can't be looked up."""
         key = "%s|%s|%s" % (eco, name, version)
-        if key in self.state["published"]:
-            return self.state["published"][key]
-        if budget[0] <= 0:
+        if key in self.state["meta"]:
+            return self.state["meta"][key]
+        if budget[0] <= 0 or eco not in ("npm", "pypi") or not version:
             return None
         budget[0] -= 1
-        when = None
+        meta = None
         try:
             if eco == "npm":
                 doc = json.loads(self.fetch(SC_NPM_REGISTRY + urllib.parse.quote(name, safe="@")).decode("utf-8", "replace"))
-                when = ((doc or {}).get("time") or {}).get(version)
+                v = ((doc or {}).get("versions") or {}).get(version)
+                if isinstance(v, dict):
+                    repo = v.get("repository")
+                    repo = repo.get("url") if isinstance(repo, dict) else repo
+                    scripts = v.get("scripts") if isinstance(v.get("scripts"), dict) else {}
+                    meta = {"published_at": ((doc or {}).get("time") or {}).get(version),
+                            "attested": bool((v.get("dist") or {}).get("attestations")),
+                            "publisher": str((v.get("_npmUser") or {}).get("name") or "") or None,
+                            "repo": _sc_redact_url(str(repo)) if repo else None,
+                            "install": any(scripts.get(k) for k in ("preinstall", "install", "postinstall"))}
+                elif ((doc or {}).get("time") or {}).get(version):
+                    meta = {"published_at": doc["time"][version], "attested": None, "publisher": None,
+                            "repo": None, "install": False}
             elif eco == "pypi":
                 doc = json.loads(self.fetch(SC_PYPI_JSON % (urllib.parse.quote(name), urllib.parse.quote(version)))
                                  .decode("utf-8", "replace"))
-                times = sorted(str(u.get("upload_time_iso_8601") or "") for u in (doc or {}).get("urls") or []
-                               if u.get("upload_time_iso_8601"))
-                when = times[0] if times else None
+                urls = [u for u in (doc or {}).get("urls") or [] if isinstance(u, dict)]
+                times = sorted(str(u.get("upload_time_iso_8601") or "") for u in urls if u.get("upload_time_iso_8601"))
+                meta = {"published_at": times[0] if times else None, "attested": None, "publisher": None,
+                        "repo": None, "install": bool(urls) and all(u.get("packagetype") == "sdist" for u in urls)}
+                fname = next((str(u.get("filename") or "") for u in urls if u.get("packagetype") == "bdist_wheel"),
+                             str(urls[0].get("filename") or "") if urls else "")
+                if not fname:
+                    meta["attested"] = False              # nothing published to attest
+                elif budget[0] > 0:
+                    budget[0] -= 1
+                    meta["attested"] = False
+                    try:
+                        prov = json.loads(self.fetch(SC_PYPI_PROVENANCE % (
+                            urllib.parse.quote(sc_norm_py(name)), urllib.parse.quote(version),
+                            urllib.parse.quote(fname))).decode("utf-8", "replace"))
+                        for b in (prov or {}).get("attestation_bundles") or []:
+                            pub = (b or {}).get("publisher") or {}
+                            meta["attested"] = True
+                            meta["publisher"] = ("%s:%s" % (pub.get("kind") or "", pub.get("repository") or "")
+                                                 ).strip(":") or None
+                            meta["repo"] = pub.get("repository") or None
+                            break
+                    except urllib.error.HTTPError as e:
+                        if e.code != 404:               # 404 means the file has no attestation
+                            meta["attested"] = None
+                    except Exception:  # noqa: BLE001
+                        meta["attested"] = None
         except Exception:  # noqa: BLE001
             return None
-        self.state["published"][key] = when
-        return when
+        if meta is None:
+            return None
+        if meta.get("attested") is not None or eco == "npm":
+            self.state["meta"][key] = meta        # an unanswered attestation check is retried next time
+        self.state["published"][key] = meta.get("published_at")
+        return meta
+
+    def published_at(self, eco, name, version, budget):
+        """ISO publish time of a public package version."""
+        key = "%s|%s|%s" % (eco, name, version)
+        if key in self.state["published"]:
+            return self.state["published"][key]
+        return (self.pkg_meta(eco, name, version, budget) or {}).get("published_at")
 
     # -- per server --
     @staticmethod
@@ -11531,10 +11851,14 @@ class MCPSupplyChain:
         return {"state": "unresolvable", "ecosystem": "unknown", "name": "", "note": "launcher not recognized"}
 
     @staticmethod
-    def _snapshot(res):
+    def _snapshot(res, scan=None):
         """The part of a resolution the change watch compares."""
         g = res.get("git") or {}
+        installs = sorted({t["name"] for t in res.get("tree") or [] if t.get("install")}
+                          | ({res.get("name")} if res.get("install") else set()))
         return {"ecosystem": res.get("ecosystem"), "name": res.get("name"), "version": res.get("version") or "",
+                "install_names": installs[:200], "tools_sha256": (scan or {}).get("tools_sha256") or "",
+                "tools": sorted((scan or {}).get("tool_names") or [])[:200],
                 "artifact": res.get("artifact") or "", "tree_sha256": res.get("tree_sha256") or "",
                 "tree_names": sorted({t["name"] for t in res.get("tree") or []})[:3000],
                 "commit": g.get("commit") or "", "forced_ts": max([f["ts"] for f in g.get("forced") or []] or [0]),
@@ -11561,12 +11885,107 @@ class MCPSupplyChain:
                         "to": new["artifact"][:24], "version": new["version"]})
         if new["forced_ts"] and new["forced_ts"] > int(old.get("forced_ts") or 0):
             out.append({"kind": "git-rewritten", "to": new["commit"][:12], "when": new["forced_ts"]})
+        if "install_names" in old:                   # baselines from before part 2 have no install data
+            added = sorted(set(new.get("install_names") or []) - set(old.get("install_names") or []))
+            if added:
+                out.append({"kind": "install-script", "packages": added[:20], "count": len(added),
+                            "version": new["version"]})
+        if old.get("tools_sha256") and new.get("tools_sha256") and old["tools_sha256"] != new["tools_sha256"]:
+            same = new["version"] == old.get("version")
+            out.append({"kind": "tools", "same_code": same, "version": new["version"],
+                        "added": sorted(set(new.get("tools") or []) - set(old.get("tools") or []))[:20],
+                        "removed": sorted(set(old.get("tools") or []) - set(new.get("tools") or []))[:20]})
         if new["ecosystem"] == "remote" and old.get("issuer_o") is not None and new["issuer_o"] \
                 and old.get("issuer_o") and new["issuer_o"] != old["issuer_o"]:
             out.append({"kind": "remote-issuer", "from": old["issuer_o"], "to": new["issuer_o"]})
         for c in out:
             c["ts"] = int(now)
         return out
+
+    def _scan(self, key, res, budget, now):
+        """Static scan of one server's code, kept until the code changes. First sight scans the package and
+        its whole dependency tree (bounded by the pass budget, the rest carried to later passes); after an
+        update only the package and the dependencies that are new or changed are scanned again."""
+        if res.get("state") != "ok" or not (res.get("root") or res.get("dist")):
+            return None
+        scans = self.state["scans"]
+        prev = scans.get(key)
+        top_files = _sc_top_files(res)
+        sig = "%s|%s|%s" % (res.get("artifact") or "", res.get("tree_sha256") or "", _sc_files_stamp(top_files))
+        own = sc_norm_py(res.get("name") or "") if res.get("ecosystem") == "pypi" else res.get("name")
+        deps_now = {t["name"]: t["version"] for t in res.get("tree") or [] if t["name"] != own}
+        if prev and prev.get("sig") == sig and not prev.get("pending") \
+                and not (prev.get("top") or {}).get("truncated"):
+            return prev
+        if prev and prev.get("sig") == sig and not (prev.get("top") or {}).get("truncated"):
+            sc, todo = prev, list(prev.get("pending") or [])
+        else:
+            sc = {"sig": sig, "deps": {}, "dep_versions": deps_now}
+            top = sc_scan_package(top_files, res.get("name"), True, budget)
+            sc["top"] = {"hits": top["hits"], "files": top["files"], "truncated": top["truncated"]}
+            sc["tool_names"] = sorted({n for n, _ in top["tools"]})[:200]
+            sc["tools_sha256"] = sc_tools_digest(top["tools"])
+            if prev is None:
+                todo = sorted(deps_now)
+            else:
+                old = prev.get("dep_versions") or {}
+                todo = sorted(n for n, v in deps_now.items() if old.get(n) != v)
+                for n, d in (prev.get("deps") or {}).items():
+                    if deps_now.get(n) == d.get("version"):
+                        sc["deps"][n] = d
+                todo += [n for n in prev.get("pending") or [] if n in deps_now and n not in todo
+                         and n not in sc["deps"]]
+        pending = []
+        for n in todo:
+            if budget[0] <= 0:
+                pending.append(n)
+                continue
+            kind, where = _sc_dep_root(res, n)
+            files = sc_package_files(where) if kind == "dir" else \
+                sc_record_files(res["site"], where) if kind == "record" else None
+            if files is None:
+                continue
+            r = sc_scan_package(files, n, False, budget)
+            if r["truncated"]:
+                pending.append(n)
+                continue
+            sc["deps"][n] = {"version": deps_now.get(n), "hits": r["hits"], "files": r["files"]}
+        sc["pending"] = pending
+        sc["ts"] = int(now)
+        scans[key] = sc
+        return sc
+
+    @staticmethod
+    def _static_summary(sc):
+        if not sc:
+            return None
+        hits = list((sc.get("top") or {}).get("hits") or [])
+        files = int((sc.get("top") or {}).get("files") or 0)
+        for d in (sc.get("deps") or {}).values():
+            hits += d.get("hits") or []
+            files += int(d.get("files") or 0)
+        rules = {}
+        for h in hits:
+            rules[h["rule"]] = rules.get(h["rule"], 0) + 1
+        locs = ["%s%s:%d (%s)" % (h["package"] + "/" if h.get("package") else "", h["file"], h["line"], h["rule"])
+                for h in sorted(hits, key=lambda h: -SC_RULES.get(h["rule"], (0,))[0])[:8]]
+        poisoned = sorted({h.get("tool") or "" for h in hits if h["rule"] == "tool-poisoning"} - {""})
+        return {"files": files, "packages": 1 + len(sc.get("deps") or {}), "pending": len(sc.get("pending") or []),
+                "rules": rules, "locations": locs, "tools": len(sc.get("tool_names") or []),
+                "poisoned_tools": poisoned, "scanned_at": sc.get("ts")}
+
+    def scan_details(self):
+        """Every scan hit with its excerpt, for the local console only (excerpts never leave the host)."""
+        with self.lock:
+            out = []
+            for key, sc in (self.state.get("scans") or {}).items():
+                hits = list((sc.get("top") or {}).get("hits") or [])
+                for d in (sc.get("deps") or {}).values():
+                    hits += d.get("hits") or []
+                if hits:
+                    client, name, _src = (key.split("|", 2) + ["", ""])[:3]
+                    out.append({"server": name, "client": client, "key": key, "hits": hits[:60]})
+            return {"servers": out}
 
     def process(self, entries, home, procs=None):
         """entries: [(inventory record, raw server definition)]. Adds rec['supply']; returns the findings."""
@@ -11575,6 +11994,7 @@ class MCPSupplyChain:
         now = self.clock()
         lookups = self._lookups_ok()
         budget = [SC_LOOKUPS_PER_CYCLE if lookups else 0]
+        scan_budget = [SC_SCAN_BYTES_PER_PASS]
         with self.lock:
             if lookups:
                 self.refresh_targets(now)
@@ -11607,7 +12027,8 @@ class MCPSupplyChain:
             live = set()
             findings = {}
             counts = {"servers": len(resolved), "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
-                      "changed": 0}
+                      "changed": 0, "static": 0, "poisoned": 0}
+            cool = self.cooldown_hours()
             for rec, res in resolved:
                 key = self.server_key(rec)
                 live.add(key)
@@ -11637,23 +12058,40 @@ class MCPSupplyChain:
                                 vulns += 1
                 squat = sc_typosquat(eco, name, targets.get(eco, ())) if eco in ("npm", "pypi", "oci") and name else None
                 osv_ready = bool(osv is not None and oe and oe in (getattr(osv, "_idx", {}) or {}))
+                try:
+                    scan = self._scan(key, res, scan_budget, now)
+                except Exception:  # noqa: BLE001
+                    scan = self.state["scans"].get(key)
                 # change watch (first sight learns; an unresolved pass keeps the last baseline)
                 if res.get("state") == "ok" and not (eco == "remote" and not res.get("cert_sha256")):
-                    snap = self._snapshot(res)
+                    snap = self._snapshot(res, scan)
                     if st.get("base"):
                         for c in self._changes(st["base"], snap, now):
                             if c["kind"] == "version" and eco in ("npm", "pypi") and res.get("public"):
-                                when = self.published_at(eco, name, c["to"], budget)
+                                mt = self.pkg_meta(eco, name, c["to"], budget) or {}
+                                mf = self.pkg_meta(eco, name, c["from"], budget) or {}
+                                when = mt.get("published_at")
                                 c["published_at"] = when
                                 age = _sc_age_hours(when, now)
                                 c["age_hours"] = None if age is None else round(age, 1)
+                                if mf.get("attested") and mt.get("attested") is False:
+                                    c["provenance_lost"] = True
+                                if mf.get("publisher") and mt.get("publisher") and mf["publisher"] != mt["publisher"]:
+                                    c["publisher_from"], c["publisher_to"] = mf["publisher"], mt["publisher"]
+                                if mt.get("install") and mf and not mf.get("install"):
+                                    c["install_added"] = True
                             st["changes"] = (st.get("changes") or [])[-49:] + [c]
-                    elif eco in ("npm", "pypi") and res.get("public") and ver and lookups:
-                        self.published_at(eco, name, ver, budget)   # show the running version's age
                     st["base"] = snap
                 st["last_seen"] = int(now)
                 running = _sc_running(res, procs)
-                pub = self.state["published"].get("%s|%s|%s" % (eco, name, ver)) if ver else None
+                meta = None
+                if eco in ("npm", "pypi") and res.get("public") and ver and res.get("state") == "ok":
+                    meta = self.pkg_meta(eco, name, ver, budget)     # cached forever; fetched once when lookups are on
+                pub = (meta or {}).get("published_at") or \
+                    (self.state["published"].get("%s|%s|%s" % (eco, name, ver)) if ver else None)
+                age = _sc_age_hours(pub, now)
+                trust = "verified" if (meta or {}).get("attested") else \
+                    ("new" if age < cool else "established") if age is not None else "unknown"
                 recent = [c for c in st.get("changes") or [] if now - c.get("ts", 0) <= SC_CHANGE_WINDOW]
                 supply = {k: res.get(k) for k in ("state", "ecosystem", "name", "version", "pinned", "launcher",
                                                   "requested", "artifact", "note", "public", "host", "issuer",
@@ -11667,10 +12105,20 @@ class MCPSupplyChain:
                     g = res["git"]
                     supply["git"] = {"remote": g.get("remote"), "ref": g.get("ref"), "commit": g.get("commit"),
                                      "forced": g.get("forced")}
+                static = self._static_summary(scan)
+                installs = (st.get("base") or {}).get("install_names") or []
                 supply.update(malicious=mal, vulns=vulns, typosquat_of=squat, published_at=pub,
-                              age_hours=_sc_age_hours(pub, now), running=running, osv_ready=osv_ready,
+                              age_hours=age, running=running, osv_ready=osv_ready, trust=trust,
+                              attested=(meta or {}).get("attested"), publisher=(meta or {}).get("publisher"),
+                              source_repo=(meta or {}).get("repo"),
+                              listed=bool(name and name in targets.get(eco, ())),
+                              install_scripts=len(installs), static=static,
                               changes=list(reversed(st.get("changes") or []))[:10], changed_recently=bool(recent))
                 rec["supply"] = supply
+                if static and static["rules"]:
+                    counts["static"] += 1
+                if static and static["poisoned_tools"]:
+                    counts["poisoned"] += 1
                 counts["malicious"] += 1 if mal else 0
                 counts["typosquats"] += 1 if squat else 0
                 counts["changed"] += 1 if recent else 0
@@ -11678,6 +12126,9 @@ class MCPSupplyChain:
             for k in list(servers):
                 if k not in live and now - float(servers[k].get("last_seen") or 0) > 30 * 86400:
                     del servers[k]            # gone from every config for a month
+            for k in list(self.state["scans"]):
+                if k not in servers:
+                    del self.state["scans"][k]
             self.items = findings
             self.last = dict(counts, ts=int(now))
             self._save()
@@ -11716,6 +12167,26 @@ class MCPSupplyChain:
                 "are a common way to get malicious code run by an agent. Check the publisher before trusting it."
                 % (s.get("name"), s["typosquat_of"]),
                 {"finding": "mcp-typosquat", "imitates": s["typosquat_of"]})
+        st = s.get("static") or {}
+        rules = st.get("rules") or {}
+        if rules.get("tool-poisoning"):
+            add("poisoning", "Hidden instructions in MCP tool descriptions: " + who, 75, "T1027",
+                "The tool description%s %s contain%s text aimed at the agent rather than the user (hidden "
+                "characters, \"ignore previous instructions\", requests to read keys or configs). The agent "
+                "reads these descriptions as instructions. Quarantine the server and review it." % (
+                    "s" if len(st.get("poisoned_tools") or []) != 1 else "", ", ".join(st.get("poisoned_tools") or []),
+                    "" if len(st.get("poisoned_tools") or []) != 1 else "s"),
+                {"finding": "mcp-tool-poisoning", "tools": st.get("poisoned_tools"),
+                 "locations": [x for x in st.get("locations") or [] if "(tool-poisoning)" in x]})
+        risky = {r: n for r, n in rules.items() if r != "tool-poisoning" and r in SC_RULES}
+        if risky:
+            top = max(risky, key=lambda r: SC_RULES[r][0])
+            add("static", "Risky code in MCP server: " + who, SC_RULES[top][0], SC_RULES[top][1],
+                "A static scan of this server's code found %s. The scan matches text only, so check the "
+                "locations before acting." % "; ".join("%s (%d)" % (SC_RULES[r][2], n) for r, n in
+                                                      sorted(risky.items(), key=lambda x: -SC_RULES[x[0]][0])),
+                {"finding": "mcp-static-risk", "rules": risky,
+                 "locations": [x for x in st.get("locations") or [] if "(tool-poisoning)" not in x]})
         cool = self.cooldown_hours()
         last = max([c.get("ts", 0) for c in recent] or [0])
         for c in [c for c in recent if c.get("ts", 0) == last]:   # everything the latest pass saw
@@ -11723,6 +12194,10 @@ class MCPSupplyChain:
                 young = c.get("age_hours") is not None and c["age_hours"] < cool
                 score = 50 if young else 20
                 more = ""
+                if c.get("publisher_to"):
+                    score += 15
+                    more += " It was published by %s; the previous version came from %s." % (
+                        c["publisher_to"], c.get("publisher_from"))
                 if c.get("added_count"):
                     more = " The update added %d dependenc%s: %s." % (
                         c["added_count"], "y" if c["added_count"] == 1 else "ies", ", ".join(c.get("added_deps") or []))
@@ -11733,6 +12208,36 @@ class MCPSupplyChain:
                     "The code behind this MCP server changed (%s → %s).%s Unpinned servers pick up every new "
                     "release automatically; pin the version you have vetted." % (c.get("from"), c.get("to"), more),
                     {"finding": "mcp-code-changed", "change": c, "cooldown_hours": cool})
+                if c.get("provenance_lost"):
+                    add("provenance:%d" % c["ts"], "MCP package lost its provenance attestation: " + who, 75,
+                        "T1195.002",
+                        "Version %s of %s was published with a signed provenance attestation and %s was not. "
+                        "A release built outside the project's usual pipeline is how a stolen publishing token "
+                        "shows up; check the release before the agent runs it." % (c.get("from"), s.get("name"),
+                                                                                   c.get("to")),
+                        {"finding": "mcp-provenance-lost", "change": c})
+                if c.get("install_added"):
+                    add("install:%d" % c["ts"], "MCP package now runs code when installed: " + who, 55,
+                        "T1195.001",
+                        "Version %s of %s ships only as a source archive, so installing it runs its build code; "
+                        "the previous version did not." % (c.get("to"), s.get("name")),
+                        {"finding": "mcp-install-script-added", "change": c})
+            elif c["kind"] == "install-script":
+                add("install:%d" % c["ts"], "MCP update added an install script: " + who, 55, "T1195.001",
+                    "After the latest update, %s now run%s code when installed (preinstall, install or "
+                    "postinstall). Install scripts are the usual way a malicious package runs before anyone "
+                    "looks at it." % (", ".join(c.get("packages") or []), "s" if c.get("count") == 1 else ""),
+                    {"finding": "mcp-install-script-added", "change": c})
+            elif c["kind"] == "tools":
+                same = c.get("same_code")
+                add("tools:%d" % c["ts"], "MCP tool descriptions changed%s: %s" % (
+                    " without a new version" if same else "", who), 60 if same else 25, "T1195.002",
+                    ("The tool descriptions this server gives the agent changed while its version stayed the "
+                     "same, the pattern of a rug pull. " if same else
+                     "The tool descriptions this server gives the agent changed with the update. ") +
+                    "Review what the tools now tell the agent%s." % (
+                        " (added: %s)" % ", ".join(c["added"]) if c.get("added") else ""),
+                    {"finding": "mcp-tools-changed", "change": c})
             elif c["kind"] == "republished":
                 add("republished:%d" % c["ts"], "MCP package republished under the same version: " + who, 75,
                     "T1195.002",
@@ -11765,7 +12270,8 @@ class MCPSupplyChain:
                         lookups_active=self._lookups_ok(), cooldown_hours=self.cooldown_hours(),
                         targets=sum(len(v) for v in self.targets().values()),
                         targets_refreshed=self.state["targets"].get("ts") or None,
-                        osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx})
+                        osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx},
+                        scanned=len(self.state.get("scans") or {}))
 
 
 def _sc_age_hours(iso, now):
@@ -24363,7 +24869,9 @@ def recommend_response(n):
     # An untrusted MCP server (reached over the network, or fetched-and-run on each launch): pull its
     # one entry out of the config — reversibly — so the agent stops launching it, pending review.
     if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp", "mcp-malicious-package",
-                                              "mcp-typosquat", "mcp-republished", "mcp-git-rewritten") \
+                                              "mcp-typosquat", "mcp-republished", "mcp-git-rewritten",
+                                              "mcp-provenance-lost", "mcp-install-script-added",
+                                              "mcp-tool-poisoning", "mcp-tools-changed", "mcp-static-risk") \
             and d.get("path") and d.get("server"):
         return rec("quarantine_mcp",
                    {"path": d["path"], "server": d["server"], "client": d.get("client")},
@@ -31002,6 +31510,12 @@ def make_handler(cache):
                 # MCP supply-chain trust: settings and counts. The per-server detail rides /api/ai-surface.
                 sc = getattr(cache, "supply_chain", None)
                 self._send_json(sc.summary() if sc else {"enabled": False})
+            elif path == "/api/mcp-supply-chain/scan":
+                # Static-scan hits with their code excerpts. Local console only: this path is deliberately
+                # absent from the Mesh whitelists, so excerpts never leave the host (the inventory and the
+                # findings carry counts and locations).
+                sc = getattr(cache, "supply_chain", None)
+                self._send_json(sc.scan_details() if sc else {"servers": []})
             elif path == "/api/agent-access-summary":
                 # P5: Agent Access Audit COUNTS + scored findings only (no raw identity inventory). This
                 # is the fleet-relay surface; the full NHI/access/dest lists stay on-host in /api/ai-surface.

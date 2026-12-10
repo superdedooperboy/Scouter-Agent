@@ -80,6 +80,11 @@ as files; git itself is never run, because a repository's config can make git ru
 | Same version republished with different contents | High | T1195.002 |
 | Upstream git history force-updated under the server | High | T1195.002 |
 | Remote server's certificate now comes from a different issuer | Medium | T1557 |
+| Tool descriptions carry instructions aimed at the agent (tool poisoning) | High | T1027 |
+| Tool descriptions changed while the version stayed the same (a rug pull) | Medium; low when they change with an update | T1195.002 |
+| An update dropped the signed provenance attestation the last version had | High | T1195.002 |
+| An update added an install script, or ships only as a source archive | Medium | T1195.001 |
+| Risky code in the server or a dependency (see the scan rules below) | Medium to high | Per rule |
 
 - **Malicious packages** are matched against the offline OSV archive, the same one vulnerability
   scanning uses. Every package in each server's tree joins the local index; no package name leaves
@@ -95,17 +100,53 @@ as files; git itself is never run, because a repository's config can make git ru
   was published less than the cool-down before it arrived (72 hours by default), because most
   malicious releases are caught within days. An update that adds dependencies lists them. A renewed
   certificate from the same issuer isn't a change.
-- **Lookups** (on by default) ask public registries for a version's publish time (npm, PyPI), ask the
-  MCP Registry for trusted publishers' names, and read a remote server's certificate. They send a
-  public package name and version, or a host name, and nothing else. A package installed from a private
-  registry or a custom index is never looked up. Lookups pause while the host is isolated, and
+- **Lookups** (on by default) ask public registries for a version's publish time and provenance
+  (npm, PyPI), ask the MCP Registry for trusted publishers' names, and read a remote server's
+  certificate. They send a public package name and version, or a host name, and nothing else. A
+  package installed from a private registry or a custom index is never looked up. Lookups pause while the host is isolated, and
   `--no-supply-chain-lookups` turns them off.
 
-Each malicious-package, lookalike, republish and rewrite finding recommends `quarantine_mcp`, which
-pulls the server's entry from its config (reversibly) until it is vetted. Baselines, the change
-history and cached lookups live in `mcp-supply-chain.json`; raw server definitions, which can hold
-tokens in their arguments, are used in memory and never written down. `/api/mcp-supply-chain` returns
-the settings and counts; the per-server detail rides on `/api/ai-surface`.
+**Provenance and trust.** For a public npm or PyPI package, lookups also read whether the version
+was published with a signed provenance attestation (npm's Sigstore attestations, PyPI's PEP 740), who
+published it, its source repository, and whether installing it runs code (npm install scripts, or a
+PyPI release with no wheel). Each server gets a trust label:
+
+| Label | Meaning |
+|---|---|
+| verified | Published with a signed provenance attestation |
+| new | No attestation, and younger than the cool-down |
+| established | No attestation, older than the cool-down |
+| unknown | Not looked up (lookups off, a private registry, or not a package) |
+
+A version's facts never change once published, so each is looked up once and kept.
+
+**Static scan.** Scouter reads the server's code as text, once per version, and never runs it. It
+reads the server's own files and its dependency tree; on first sight it scans the whole tree, and
+after an update only the dependencies that are new or changed. Each pass reads at most 48 MB, and
+what's left waits for the next pass.
+
+| Rule | What it matches | Score | ATT&CK |
+|---|---|---|---|
+| tool-poisoning | A tool description with hidden characters, "ignore previous instructions", requests to read keys or configs, or to hide the action from the user | 75 | T1027 |
+| hidden-unicode | Bidirectional or tag characters in code (Trojan Source) | 70 | T1027 |
+| download-exec | A download piped into a shell, or `eval`/`exec` of fetched or decoded code | 70 | T1105 |
+| egress | Calls to paste sites, webhook or callback hosts (Discord, Telegram, webhook.site, OAST), or a raw public IP | 60 | T1041 |
+| credential-reach | Paths to SSH keys, cloud credentials, browser stores or keychains | 50 | T1552.001 |
+| obfuscation | Mass `_0x` hex identifiers, or a large encoded blob in the server's own code | 50 | T1027 |
+
+Tool descriptions are read from JavaScript `server.tool(...)` and `registerTool(...)` calls and from
+Python `@mcp.tool` docstrings in the server's own package, and their digest is watched: a change with
+no new version is how a rug pull looks. A match is a pattern in the text, not proof, so every finding
+lists file, line and rule for review.
+
+Each malicious-package, lookalike, republish, rewrite, poisoning, provenance, install-script and
+risky-code finding recommends `quarantine_mcp`, which pulls the server's entry from its config
+(reversibly) until it is vetted. Baselines, the change history, cached lookups and scan results live
+in `mcp-supply-chain.json`; raw server definitions, which can hold tokens in their arguments, are
+used in memory and never written down. `/api/mcp-supply-chain` returns the settings and counts; the
+per-server detail rides on `/api/ai-surface`, with scan results as counts and file locations only.
+The code excerpts behind each match are served by `/api/mcp-supply-chain/scan` to the local console
+alone; a managing server can't fetch it.
 
 ### When an agent does something dangerous
 

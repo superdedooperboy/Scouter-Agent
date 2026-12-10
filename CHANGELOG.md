@@ -287,6 +287,26 @@ agents, versioned independently.
   - AI Surface: a Code column, supply-chain chips and a status line with the cool-down setting.
   - New endpoint: `/api/mcp-supply-chain`. New state file: `mcp-supply-chain.json`.
 
+- **MCP supply-chain trust, part 2.** Both agents, on the endpoint. Each server's provenance is read
+  and its code is scanned, so a poisoned tool description or a hijacked release is caught before the
+  agent acts on it.
+  - Provenance: npm Sigstore attestations, publisher and install scripts; PyPI PEP 740 attestations
+    and source-only releases. Each server gets a trust label: *verified* (signed provenance),
+    *established*, *new* (younger than the cool-down) or *unknown*.
+  - Static scan of the server's own code and its dependency tree: tool descriptions (JavaScript
+    `server.tool`/`registerTool`, Python `@mcp.tool` docstrings) through the same hidden-instruction
+    rules as instruction files, plus credential reach, download-and-run, obfuscation, Trojan Source
+    characters and calls to paste, webhook and callback hosts or raw IPs. The first sight scans the
+    whole tree; later passes rescan only what changed. Each pass is bounded (48 MB) and carries the
+    rest over.
+  - New findings: tool poisoning (high), tool descriptions changed under the same version (a rug
+    pull, medium), provenance attestation lost on update (high), install script added (medium) and
+    risky code (medium to high). A release from a new publisher weighs more. All recommend
+    `quarantine_mcp`.
+  - Matches carry file, line and rule. Code excerpts stay on the host: the console reads them from
+    the new local-only `/api/mcp-supply-chain/scan`, which a managing server can't fetch.
+  - AI Surface: trust, poisoning, code-scan and install-script chips, and a scan-hits panel.
+
 ### Changed
 
 - **A shorter README, with guides.** The README went from about 1,900 lines to under 200: an overview,

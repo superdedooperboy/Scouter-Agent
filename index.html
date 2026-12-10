@@ -1345,6 +1345,7 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
               <label class="k"><input type="checkbox" value="domain">domain</label>
               <label class="k"><input type="checkbox" value="url">URL</label>
               <label class="k"><input type="checkbox" value="hash">hash</label>
+              <label class="k" title="npm or PyPI package names, one per line: npm:name, pypi:name==1.0, pkg:npm/name@1.0 or a bare name. Matched against MCP servers' code."><input type="checkbox" value="package">package</label>
             </span>
           </label>
           <label style="grid-column:1/-1">Description (optional)<input id="iocfDesc" maxlength="200" placeholder="what this feed flags"></label>
@@ -3824,6 +3825,7 @@ function aiSupplyCode(p){
 function aiSupplyChips(p){
   let f=[]; if(!p) return f;
   if(p.malicious&&p.malicious.length) f.push(aiChip('malicious package'+(p.running?' · running':''),'var(--sev-critical)'));
+  if(p.ioc&&p.ioc.length) f.push('<span title="'+esc(p.ioc.map(h=>(h.package?(h.package+'@'+h.version):('sha256 '+(h.sha256||'').slice(0,16)))+' · '+(h.feed_name||h.feed)).join('; '))+'">'+aiChip('threat-intel match','var(--sev-high)')+'</span>');
   if(p.typosquat_of) f.push('<span title="Imitates '+esc(p.typosquat_of)+'">'+aiChip('lookalike name','var(--sev-medium)')+'</span>');
   if(p.changed_recently){
     const c=(p.changes||[])[0]||{}, k=c.kind;
@@ -4428,7 +4430,7 @@ function vulnTable(rows, kind){
     else if(r) state='<span style="color:var(--good)">'+esc(VREM_LABEL[r.status]||r.status)+'</span>';
     h+='<tr onclick="vulnSelectFinding('+jsq(f.sig)+')" style="border-bottom:1px solid var(--line);cursor:pointer'+(selq?';background:var(--chip)':'')+'">'+
        '<td style="padding:6px 8px"><span style="display:inline-block;min-width:58px;text-align:center;background:'+col+';color:#0b0e14;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:600">'+esc(f.severity||'')+'</span></td>'+
-       '<td style="padding:6px 8px">'+esc(f.component||'?')+(f.kev?' <span title="known exploited in the wild (KEV)'+(f.kev_ransomware?' — used in ransomware':'')+'" style="background:var(--sev-critical);color:#0b0e14;border-radius:4px;padding:0 5px;font-size:10px;font-weight:700">🛑 KEV</span>':'')+(f.live?' <span title="a process from this software is running now" style="color:var(--sev-high)">⚡</span>':'')+(f.example?' <span class="hint" style="margin:0;border:1px solid var(--line);border-radius:4px;padding:0 4px">example</span>':'')+'<div class="hint" style="margin:0;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(f.title||f.cve||'')+'</div></td>'+
+       '<td style="padding:6px 8px">'+esc(f.component||'?')+(f.mcp&&f.mcp.length?' <span title="In the code of MCP server'+(f.mcp.length>1?'s':'')+': '+esc(f.mcp.join(', '))+'" style="border:1px solid var(--accent);color:var(--accent);border-radius:4px;padding:0 5px;font-size:10px;font-weight:700">MCP</span>':'')+(f.kev?' <span title="known exploited in the wild (KEV)'+(f.kev_ransomware?' — used in ransomware':'')+'" style="background:var(--sev-critical);color:#0b0e14;border-radius:4px;padding:0 5px;font-size:10px;font-weight:700">🛑 KEV</span>':'')+(f.live?' <span title="a process from this software is running now" style="color:var(--sev-high)">⚡</span>':'')+(f.example?' <span class="hint" style="margin:0;border:1px solid var(--line);border-radius:4px;padding:0 4px">example</span>':'')+'<div class="hint" style="margin:0;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(f.title||f.cve||'')+'</div></td>'+
        '<td style="padding:6px 8px;font-variant-numeric:tabular-nums">'+esc(f.installed_version||'—')+'</td>'+
        '<td style="padding:6px 8px;font-variant-numeric:tabular-nums;color:var(--good)">'+esc(f.fixed||'—')+'</td>'+
        '<td style="padding:6px 8px">'+state+'</td></tr>';
@@ -4471,6 +4473,7 @@ function vulnDetailPanel(findings){
   function kv(k,v){ return v?('<div style="display:flex;gap:8px;font-size:12px;margin:2px 0"><span class="hint" style="margin:0;width:88px;flex:none">'+k+'</span><span style="font-variant-numeric:tabular-nums">'+v+'</span></div>'):''; }
   h+='<div style="margin:8px 0;padding:8px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)">';
   h+=kv('Installed', esc(f.installed_version||'—'));
+  if(f.mcp&&f.mcp.length) h+=kv('MCP server', esc(f.mcp.join(', ')));
   h+=kv('Fixed in', f.fixed?('<span style="color:var(--good)">'+esc(f.fixed)+'</span>'):'—');
   if(f.kev && f.kev_due) h+=kv('KEV due', '<span style="color:var(--sev-high)">'+esc((''+f.kev_due).slice(0,10))+'</span>');
   h+=kv('Advisory', esc(f.cve||f.id||'—'));

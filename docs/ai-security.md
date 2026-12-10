@@ -85,10 +85,17 @@ as files; git itself is never run, because a repository's config can make git ru
 | An update dropped the signed provenance attestation the last version had | High | T1195.002 |
 | An update added an install script, or ships only as a source archive | Medium | T1195.001 |
 | Risky code in the server or a dependency (see the scan rules below) | Medium to high | Per rule |
+| The server's package, a dependency, or its script, binary or image is on a threat-intel feed | The feed's severity | T1195.001 |
 
 - **Malicious packages** are matched against the offline OSV archive, the same one vulnerability
   scanning uses. Every package in each server's tree joins the local index; no package name leaves
   the host for this check.
+- **Threat feeds** can list bad packages: add a custom feed of kind `package` (see
+  [Threat intelligence](threat-intelligence.md)) and every MCP server's package and dependencies are
+  matched against it on each scan. `hash` indicators are matched against MCP scripts, binaries and
+  container images. A feed fetched for the first time applies from the next scan.
+- **Ordinary vulnerabilities** in MCP packages (and their dependencies) join the Vulnerabilities tab,
+  tagged **MCP** with the servers that use them, and follow the usual scoring, KEV and remediation.
 - **Lookalike names** are compared against a list of popular and official MCP servers that ships with
   the agent. When lookups are on, it adds the current packages of trusted publishers from the MCP
   Registry (modelcontextprotocol, GitHub, Microsoft, Stripe, Cloudflare and others), refreshed daily.

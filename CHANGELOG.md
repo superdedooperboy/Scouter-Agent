@@ -307,6 +307,16 @@ agents, versioned independently.
     the new local-only `/api/mcp-supply-chain/scan`, which a managing server can't fetch.
   - AI Surface: trust, poisoning, code-scan and install-script chips, and a scan-hits panel.
 
+- **MCP supply-chain trust, part 2b.** Both agents.
+  - Threat feeds gain a `package` indicator type: a plaintext list of npm or PyPI packages (`npm:name`,
+    `pypi:name==1.0`, package URLs, or bare names). Every MCP server's package and dependency tree is
+    matched against it, and `hash` indicators are matched against MCP scripts, binaries and images.
+    A match raises *MCP server on a threat-intel list* at the feed's severity and recommends
+    `quarantine_mcp`.
+  - MCP servers' npm and PyPI packages, dependencies included, join the vulnerability scan. Their
+    findings carry an **MCP** tag naming the servers, in the console and in the managing server's
+    rollup.
+
 ### Changed
 
 - **A shorter README, with guides.** The README went from about 1,900 lines to under 200: an overview,

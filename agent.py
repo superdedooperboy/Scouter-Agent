@@ -2755,7 +2755,7 @@ class IOCFeeds:
     # What a user-added feed may use. We deliberately expose only the generic,
     # format-driven parsers (not publisher-specific CSV shapes).
     CUSTOM_PARSERS = {"plaintext", "hashlist", "cidr", "stix_bundle", "taxii21"}
-    CUSTOM_KINDS = {"ip", "domain", "url", "hash"}
+    CUSTOM_KINDS = {"ip", "domain", "url", "hash", "package"}
 
     def __init__(self, enabled=True, interval=21600, config_file=None, cache_file=None,
                  secrets=None, custom_file=None):
@@ -2767,7 +2767,7 @@ class IOCFeeds:
         self.secrets = secrets or SecretStore()
         self.lock = threading.Lock()
         # indicator indexes: kind -> {normalized_value -> [hit, ...]}
-        self.idx = {"ip": {}, "hash": {}, "domain": {}, "url": {}}
+        self.idx = {"ip": {}, "hash": {}, "domain": {}, "url": {}, "package": {}}
         self.cidr = []                                # [(ip_network, hit), ...]
         self.feeds = {}                               # id -> merged catalog+config dict
         self.state = {}                               # id -> {count,last_fetched,last_error,fetching}
@@ -3051,7 +3051,7 @@ class IOCFeeds:
         with self.lock:
             self._purge_feed_nolock(fid)
             n = 0
-            for kind in ("ip", "hash", "domain", "url"):
+            for kind in ("ip", "hash", "domain", "url", "package"):
                 for v in set(indicators.get(kind, [])):   # dedupe within this feed
                     if not v or (kind == "hash" and v in BENIGN_HASHES):
                         continue                            # drop empty-file & other benign hashes
@@ -3098,6 +3098,21 @@ class IOCFeeds:
                     if h["feed"] not in seen:
                         seen.add(h["feed"])
                         out.append(h)
+        return out
+
+    def match_package(self, eco, name, version):
+        """Package indicators (kind "package") for one npm or PyPI package version."""
+        if not name:
+            return []
+        out, seen = [], set()
+        with self.lock:
+            if not self.idx.get("package"):
+                return []
+            for k in sc_package_keys(eco, name, version):
+                for h in self.idx["package"].get(k, []):
+                    if h["feed"] not in seen:
+                        seen.add(h["feed"])
+                        out.append(dict(h, indicator=k))
         return out
 
     def match_ip(self, ip):
@@ -3307,6 +3322,8 @@ class IOCFeeds:
         if f.get("api_key") and parser in ("stix_bundle", "hashlist", "plaintext"):
             headers["Authorization"] = f"Bearer {f['api_key']}"
         body = self._http_get(url, headers=headers)
+        if parser == "plaintext" and f["kinds"] == ["package"]:
+            return {"package": sc_parse_packages(body)}   # MCP / npm / PyPI package names (purls too)
         if parser == "plaintext":
             return {"ip" if "ip" in f["kinds"] else f["kinds"][0]: parse_plaintext(body)}
         if parser == "cidr":
@@ -6078,10 +6095,16 @@ class VulnScanner:
         try:
             osc = self.os_currency.check()
             inv = self.inventory.collect()
+            mcp = getattr(self, "mcp_packages", None)     # MCP servers' npm/PyPI trees, tagged "MCP"
+            if mcp:
+                try:
+                    inv["packages"] = sc_merge_mcp_packages(inv.get("packages"), mcp())
+                except Exception:  # noqa: BLE001 — MCP data must never break the scan
+                    pass
             self.osv.prepare(inv.get("packages"))       # fetch/index OSV for installed language pkgs
             now = time.time()
             live_exes = self._live_exes()
-            findings = self._build_findings(osc, inv, live_exes)
+            findings = sc_tag_mcp_findings(self._build_findings(osc, inv, live_exes), inv.get("packages"))
             self._apply_remediation(findings, now)      # attach decisions, resolve 'patched', re-sort
             self._raise_alerts(findings)                 # EDR alert on new high-sev findings
             confirmed = {f.get("cve") for f in findings if self._active(f) and f.get("cve")}
@@ -6189,7 +6212,7 @@ class VulnScanner:
                      "cve": f.get("cve"), "kind": f.get("kind"), "title": f.get("title"),
                      "example": bool(f.get("example")), "live": bool(f.get("live")),
                      "kev": bool(f.get("kev")), "kev_ransomware": bool(f.get("kev_ransomware")),
-                     "sig": f.get("sig"),
+                     "sig": f.get("sig"), "mcp": f.get("mcp") or None,
                      "remediation": (f.get("remediation") or {}).get("status")}
                     for f in findings[:top]],
         }
@@ -10808,14 +10831,132 @@ def _sc_top_files(res):
     return []
 
 
+# ---- threat-feed indicators for packages (Phase 2b) ----
+# A custom IOC feed of kind "package" lists bad packages one per line, in any of these spellings:
+#   npm:evil-mcp            npm:@scope/evil-mcp@1.2.3      pypi:evil-mcp==0.4
+#   pkg:npm/%40scope/evil-mcp@1.2.3                        pkg:pypi/evil-mcp@0.4      (package URLs)
+#   evil-mcp   evil-mcp@1.2.3                              (no ecosystem: matches npm and PyPI)
+# Each becomes "<eco>:<name>" or "<eco>:<name>@<version>", with eco npm, pypi or *.
+_SC_PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$")
+
+
+def sc_ioc_package(line):
+    """Normalize one package indicator; None when it isn't one."""
+    t = re.split(r"\s[#;]", (line or "").strip(), maxsplit=1)[0].strip()     # drop an inline comment
+    if not t or t[0] in "#;" or len(t.split()) != 1:
+        return None                                    # one indicator per line, nothing else
+    t = t.split(",")[0].strip()
+    eco = "*"
+    if t.lower().startswith("pkg:"):
+        body = t[4:].split("?", 1)[0].split("#", 1)[0]
+        if "/" not in body:
+            return None
+        ptype, rest = body.split("/", 1)
+        eco = {"npm": "npm", "pypi": "pypi"}.get(ptype.lower())
+        if not eco:
+            return None
+        t = urllib.parse.unquote(rest)
+    elif ":" in t and t.split(":", 1)[0].lower() in ("npm", "pypi"):
+        eco, t = t.split(":", 1)
+        eco = eco.lower()
+    ver = ""
+    if "==" in t:
+        t, ver = t.split("==", 1)
+    elif t.rfind("@") > 0:
+        t, ver = t[:t.rfind("@")], t[t.rfind("@") + 1:]
+    name = t.strip().lower()
+    if eco == "pypi":
+        name = sc_norm_py(name)
+    ver = ver.strip()
+    if not name or len(name) > 214 or not _SC_PKG_NAME_RE.match(name) or (ver and not re.match(r"^[\w.+!-]{1,64}$", ver)):
+        return None
+    return "%s:%s%s" % (eco, name, "@" + ver if ver else "")
+
+
+def sc_parse_packages(body):
+    """A package-indicator feed body: one indicator per line, comments start with # or ;."""
+    out = set()
+    for line in (body or "").splitlines()[:200000]:
+        v = sc_ioc_package(line)
+        if v:
+            out.add(v)
+    return sorted(out)
+
+
+def sc_package_keys(eco, name, version):
+    """The indicator keys a resolved package can match, most specific first."""
+    eco = "pypi" if str(eco).lower() == "pypi" else str(eco).lower()
+    n = sc_norm_py(name) if eco == "pypi" else (name or "").lower()
+    keys = []
+    for e in (eco, "*"):
+        names = [n] if e == eco else sorted({n, (name or "").lower()})
+        for nm in names:
+            if version:
+                keys.append("%s:%s@%s" % (e, nm, version))
+            keys.append("%s:%s" % (e, nm))
+    return keys
+
+
+_SC_HEX64_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
+def sc_artifact_hashes(res):
+    """SHA-256 values of a script, binary or image (artifact, image ID and repo digests)."""
+    vals = [str(res.get("artifact") or "")] + [str(d) for d in res.get("digests") or []]
+    if str(res.get("artifact") or "").startswith("record-sha256:"):
+        vals = vals[1:]                                 # a RECORD-file hash is not a published hash
+    return sorted({h for v in vals for h in _SC_HEX64_RE.findall(v.lower())})
+
+
+# ---- MCP packages in the vulnerability scanner (Phase 2b) ----
+def sc_merge_mcp_packages(packages, mcp):
+    """Add MCP servers' packages to the scanner's language-package inventory. A package already there
+    (a global install) keeps its entry and gains the MCP servers that use it. Each package carries
+    mcp=[server labels] so its findings can be tagged."""
+    out, idx = [], {}
+    for p in packages or []:
+        q = dict(p)
+        k = (q.get("ecosystem"), sc_norm_py(q.get("name") or "") if q.get("ecosystem") == "PyPI"
+             else (q.get("name") or "").lower(), q.get("version"))
+        idx[k] = q
+        out.append(q)
+    for m in mcp or []:
+        k = (m.get("ecosystem"), sc_norm_py(m.get("name") or "") if m.get("ecosystem") == "PyPI"
+             else (m.get("name") or "").lower(), m.get("version"))
+        if not all(k):
+            continue
+        q = idx.get(k)
+        if q is None:
+            q = {"ecosystem": m["ecosystem"], "name": m["name"], "version": m["version"], "mcp": []}
+            idx[k] = q
+            out.append(q)
+        q["mcp"] = sorted(set(q.get("mcp") or []) | set(m.get("servers") or []))[:20]
+    return out
+
+
+def sc_tag_mcp_findings(findings, packages):
+    """Tag the scanner's package findings that come from an MCP server's tree with its servers."""
+    tags = {}
+    for p in packages or []:
+        if p.get("mcp"):
+            tags[("pkg:" + str(p.get("ecosystem") or "").lower(), (p.get("name") or "").lower(),
+                  p.get("version"))] = p["mcp"]
+    for f in findings or []:
+        t = tags.get((f.get("kind"), (f.get("match_name") or "").lower(), f.get("installed_version")))
+        if t:
+            f["mcp"] = t
+    return findings
+
+
 class MCPSupplyChain:
     """MCP supply-chain trust (Phases 1 and 2). process() is called by the AI-surface collector with each server's
     inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
     and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE."""
 
     def __init__(self, enabled=True, lookups=True, cooldown_hours=SC_COOLDOWN_HOURS, state_file=SC_STATE_FILE,
-                 osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None):
+                 osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None, ioc=None):
         self.enabled = enabled
+        self.ioc = ioc                     # IOCFeeds: package and hash indicators from threat feeds
         self.lookups = lookups
         self.cli_cooldown = cooldown_hours
         self.state_file = state_file
@@ -10828,14 +10969,14 @@ class MCPSupplyChain:
         self.lock = threading.Lock()
         self.items = {}
         self.last = {"servers": 0, "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
-                     "changed": 0, "static": 0, "poisoned": 0, "ts": None}
+                     "changed": 0, "static": 0, "poisoned": 0, "ioc": 0, "ts": None}
         self.state = self._load()
 
     # -- persistence --
     def _load(self):
         d = _sc_json(self.state_file, 64 * 1024 * 1024) if self.state_file else None
         d = d if isinstance(d, dict) else {}
-        for k in ("servers", "published", "remote", "meta", "scans"):
+        for k in ("servers", "published", "remote", "meta", "scans", "packages"):
             d.setdefault(k, {})
         d.setdefault("targets", {"ts": 0, "names": {}})
         return d
@@ -11172,6 +11313,46 @@ class MCPSupplyChain:
                     out.append({"server": name, "client": client, "key": key, "hits": hits[:60]})
             return {"servers": out}
 
+    def _ioc_hits(self, res):
+        """Threat-feed matches for a server: its packages by name (and version), and its script, binary
+        or image by SHA-256. One entry per (indicator, feed)."""
+        ioc = self.ioc
+        if ioc is None or not getattr(ioc, "enabled", False) or res.get("state") != "ok":
+            return []
+        out, seen = [], set()
+        eco, name, ver = res.get("ecosystem"), res.get("name") or "", res.get("version") or ""
+        if eco in ("npm", "pypi") and hasattr(ioc, "match_package"):
+            members = [(name, ver, False)] + [(t["name"], t.get("version") or "", True)
+                                               for t in (res.get("tree") or [])[:3000] if t["name"] != name]
+            for pname, pver, dep in members:
+                for h in ioc.match_package(eco, pname, pver):
+                    k = (pname, h.get("feed"))
+                    if k not in seen:
+                        seen.add(k)
+                        out.append({"package": pname, "version": pver, "dependency": dep,
+                                    "feed": h.get("feed"), "feed_name": h.get("name"),
+                                    "severity": h.get("severity") or "medium", "indicator": h.get("indicator")})
+        for hx in sc_artifact_hashes(res):
+            for h in ioc.match_hash({"sha256": hx}):
+                k = (hx, h.get("feed"))
+                if k not in seen:
+                    seen.add(k)
+                    out.append({"sha256": hx, "feed": h.get("feed"), "feed_name": h.get("name"),
+                                "severity": h.get("severity") or "medium"})
+        return out[:50]
+
+    def vuln_packages(self):
+        """npm and PyPI packages in every resolved MCP server's tree, for the vulnerability scanner:
+        [{"ecosystem", "name", "version", "servers": [label]}]."""
+        with self.lock:
+            agg = {}
+            for rec in (self.state.get("packages") or {}).values():
+                for n, v in rec.get("pkgs") or []:
+                    k = (rec.get("ecosystem"), n, v)
+                    agg.setdefault(k, set()).add(rec.get("server") or "")
+            return [{"ecosystem": e, "name": n, "version": v, "servers": sorted(s - {""})}
+                    for (e, n, v), s in sorted(agg.items())]
+
     def process(self, entries, home, procs=None):
         """entries: [(inventory record, raw server definition)]. Adds rec['supply']; returns the findings."""
         if not self.enabled:
@@ -11212,7 +11393,7 @@ class MCPSupplyChain:
             live = set()
             findings = {}
             counts = {"servers": len(resolved), "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
-                      "changed": 0, "static": 0, "poisoned": 0}
+                      "changed": 0, "static": 0, "poisoned": 0, "ioc": 0}
             cool = self.cooldown_hours()
             for rec, res in resolved:
                 key = self.server_key(rec)
@@ -11241,6 +11422,12 @@ class MCPSupplyChain:
                                             "dependency": not top})
                             elif top:
                                 vulns += 1
+                iocs = self._ioc_hits(res)
+                if res.get("state") == "ok" and oe and ver:
+                    self.state["packages"][key] = {
+                        "ecosystem": oe, "server": "%s (%s)" % (rec.get("name"), rec.get("client")),
+                        "pkgs": [[name, ver]] + [[t["name"], t["version"]] for t in (res.get("tree") or [])[:3000]
+                                                 if t["name"] != name and t.get("version")]}
                 squat = sc_typosquat(eco, name, targets.get(eco, ())) if eco in ("npm", "pypi", "oci") and name else None
                 osv_ready = bool(osv is not None and oe and oe in (getattr(osv, "_idx", {}) or {}))
                 try:
@@ -11292,7 +11479,9 @@ class MCPSupplyChain:
                                      "forced": g.get("forced")}
                 static = self._static_summary(scan)
                 installs = (st.get("base") or {}).get("install_names") or []
-                supply.update(malicious=mal, vulns=vulns, typosquat_of=squat, published_at=pub,
+                if iocs:
+                    counts["ioc"] += 1
+                supply.update(malicious=mal, vulns=vulns, typosquat_of=squat, published_at=pub, ioc=iocs,
                               age_hours=age, running=running, osv_ready=osv_ready, trust=trust,
                               attested=(meta or {}).get("attested"), publisher=(meta or {}).get("publisher"),
                               source_repo=(meta or {}).get("repo"),
@@ -11314,6 +11503,9 @@ class MCPSupplyChain:
             for k in list(self.state["scans"]):
                 if k not in servers:
                     del self.state["scans"][k]
+            for k in list(self.state["packages"]):
+                if k not in servers:
+                    del self.state["packages"][k]
             self.items = findings
             self.last = dict(counts, ts=int(now))
             self._save()
@@ -11346,6 +11538,17 @@ class MCPSupplyChain:
                                                                                   "is running" if run else "runs"),
                 {"finding": "mcp-malicious-package", "advisories": ids, "packages": pk, "running": bool(run)},
                 sev="critical" if run else None)
+        if s.get("ioc"):
+            hits = s["ioc"]
+            top = max(hits, key=lambda h: {"high": 3, "medium": 2, "low": 1}.get(h.get("severity"), 0))
+            score = {"high": 80, "medium": 55, "low": 30}.get(top.get("severity"), 55)
+            what = sorted({("%s@%s" % (h["package"], h["version"]) if h.get("package") else "sha256 " + h["sha256"][:16])
+                           + (" (dependency)" if h.get("dependency") else "") for h in hits})[:10]
+            feeds = sorted({h.get("feed_name") or h.get("feed") or "" for h in hits} - {""})
+            add("ioc", "MCP server on a threat-intel list: " + who, score, "T1195.001",
+                "%s %s listed by %s. Quarantine the server and check what the agent could reach while it ran."
+                % (", ".join(what), "is" if len(what) == 1 else "are", ", ".join(feeds)),
+                {"finding": "mcp-ioc-match", "matches": hits[:20], "feeds": feeds})
         if s.get("typosquat_of"):
             add("typosquat", "MCP package name imitates %s: %s" % (s["typosquat_of"], who), 55, "T1195.001",
                 "%s is one or two characters away from, or a re-scoped copy of, the well-known %s. Typosquats "
@@ -24567,7 +24770,8 @@ def recommend_response(n):
     if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp", "mcp-malicious-package",
                                               "mcp-typosquat", "mcp-republished", "mcp-git-rewritten",
                                               "mcp-provenance-lost", "mcp-install-script-added",
-                                              "mcp-tool-poisoning", "mcp-tools-changed", "mcp-static-risk") \
+                                              "mcp-tool-poisoning", "mcp-tools-changed", "mcp-static-risk",
+                                              "mcp-ioc-match") \
             and d.get("path") and d.get("server"):
         return rec("quarantine_mcp",
                    {"path": d["path"], "server": d["server"], "client": d.get("client")},
@@ -38579,6 +38783,8 @@ def main():
     if not (sc_osv.enabled and sc_osv.mode != "off"):
         sc_osv = OSVFeeds(enabled=supply.enabled, interval=86400, ecosystems="auto")
     supply.osv = sc_osv
+    supply.ioc = ioc                                    # package + hash indicators from threat feeds
+    cache.vulns.mcp_packages = supply.vuln_packages     # MCP servers' packages join the vuln scan, tagged
     cache.supply_chain = supply
     cache.vulns.start()
     cache.advisories = AdvisoryHunts()   # curated, dismissable advisory hunts (top of the Hunt tab)

@@ -139,8 +139,24 @@ file editing required. Under Threat Intel Feeds, click ➕ Add custom feed and f
 - Name and Severity (`high`/`medium`/`low` — drives the score on a match)
 - Feed URL (`http(s)://` only)
 - Format: `plaintext list` · `hash list` · `CIDR ranges` · `STIX 2.x bundle` · `TAXII 2.1 collection`
-- Indicator type(s): `ip` / `domain` / `url` / `hash` (a TAXII collection id field appears for
-  TAXII; a requires API key toggle enables the same secure Bearer-key flow as the built-ins)
+- Indicator type(s): `ip` / `domain` / `url` / `hash` / `package` (a TAXII collection id field
+  appears for TAXII; a requires API key toggle enables the same secure Bearer-key flow as the
+  built-ins)
+
+A `package` feed is a plaintext list of npm or PyPI packages, one per line, matched against the
+code behind every MCP server (the package and its whole dependency tree). Any of these spellings
+works, and `#` starts a comment:
+
+```text
+npm:evil-mcp                  # any version
+npm:@scope/evil-mcp@1.2.3     # one version
+pypi:evil_mcp==0.4            # PyPI names are compared in their normalized form
+pkg:npm/%40scope/evil-mcp@1.2.3
+evil-mcp                      # no ecosystem: npm and PyPI
+```
+
+A match raises *MCP server on a threat-intel list* at the feed's severity. `hash` indicators
+are also checked against MCP scripts, binaries and container images.
 
 Custom feeds use the same parsers, matching, scoring, VirusTotal-skip, and cache as the
 catalog feeds — they're first-class. They show inline edit / remove links (built-in feeds

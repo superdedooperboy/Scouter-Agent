@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MCP supply-chain trust, Phases 1 and 2 (docs/design/mcp-supply-chain-trust.md).
+"""MCP supply-chain trust, Phases 1, 2 and 2b (docs/design/mcp-supply-chain-trust.md).
 
 Covers the shared "mcp supply chain" block (byte-identical in both agents): reading how each MCP server is
 launched, resolving it to the code on disk (npx / bunx / uv / pipx caches, scripts, git checkouts, binaries,
@@ -7,7 +7,8 @@ container images, remote certificates), malicious-package matches through the of
 names, the change watch with its cool-down, the lookup switches, and what is kept on disk; then
 Phase 2: registry provenance (attestations, publisher, install-time code), trust labels, and the
 static scan (poisoned tool descriptions, rug pulls, risky code, dependency rescans, excerpts kept
-on the host). The same file
+on the host); Phase 2b: package indicators from threat feeds and MCP packages in the vulnerability
+scanner. The same file
 lives in both agents' test folders.
 
 Nothing here touches the network, the real home folder, the real Keychain or a real config: every path is
@@ -927,6 +928,168 @@ class Phase2Checker(Base):
             self.assertIn('"/api/mcp-supply-chain/scan"', f.read())
         self.assertNotIn("/api/mcp-supply-chain/scan", agent.MeshReporter.VIEW_WHITELIST)
         self.assertNotIn("/api/mcp-supply-chain/scan", agent.MeshReporter.WRITE_WHITELIST)
+
+
+# ---------------------------------------------------------------- Phase 2b
+
+class NoSecrets:
+    def get(self, *_a):
+        return None
+
+    def set(self, *_a):
+        return None
+
+    def delete(self, *_a):
+        return None
+
+    def backend_for(self, *_a):
+        return None
+
+
+def ioc_feeds(tmp, body, fid="user_bad_mcps", severity="high"):
+    """A real IOCFeeds (no network, no Keychain) with one package feed installed."""
+    f = agent.IOCFeeds(enabled=False, config_file=os.path.join(tmp, "c.json"), cache_file=os.path.join(tmp, "x.json"),
+                       custom_file=os.path.join(tmp, "u.json"), secrets=NoSecrets())
+    f.enabled = True
+    f.feeds[fid] = {"id": fid, "name": "Bad MCPs", "severity": severity, "kinds": ["package"],
+                    "parser": "plaintext", "on": True, "custom": True}
+    f.state[fid] = {"count": 0, "last_fetched": None, "last_error": None, "fetching": False}
+    f._install(fid, {"package": agent.sc_parse_packages(body)}, persist=False)
+    return f
+
+
+class PackageIndicators(unittest.TestCase):
+    def test_spellings(self):
+        N = agent.sc_ioc_package
+        self.assertEqual(N("npm:Evil-MCP"), "npm:evil-mcp")
+        self.assertEqual(N("npm:@scope/evil-mcp@1.2.3"), "npm:@scope/evil-mcp@1.2.3")
+        self.assertEqual(N("pkg:npm/%40scope/evil-mcp@1.2.3?foo=bar"), "npm:@scope/evil-mcp@1.2.3")
+        self.assertEqual(N("pypi:Evil_MCP.Server==0.4"), "pypi:evil-mcp-server@0.4")
+        self.assertEqual(N("pkg:pypi/evil_mcp@0.4"), "pypi:evil-mcp@0.4")
+        self.assertEqual(N("evil-mcp@2.0.0  # seen 2026-12"), "*:evil-mcp@2.0.0")
+        self.assertEqual(N("@scope/thing"), "*:@scope/thing")
+        for bad in ("", "# comment", "; x", "pkg:maven/org.x/y@1", "npm:bad name", "npm:../../etc", "x@1 2"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(N(bad))
+
+    def test_feed_body(self):
+        body = "# bad MCPs\nnpm:evil-mcp\n\npypi:other==1.0\nnpm:evil-mcp\nnot a package!\n"
+        self.assertEqual(agent.sc_parse_packages(body), ["npm:evil-mcp", "pypi:other@1.0"])
+
+    def test_matching_by_name_version_and_ecosystem(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = ioc_feeds(tmp.name, "npm:evil-mcp\nnpm:@acme/tool@2.0.0\npypi:py_bad\nany-eco-bad@1.0\n")
+        self.assertEqual(len(f.match_package("npm", "evil-mcp", "9.9.9")), 1)
+        self.assertEqual(f.match_package("npm", "@acme/tool", "2.0.0")[0]["indicator"], "npm:@acme/tool@2.0.0")
+        self.assertEqual(f.match_package("npm", "@acme/tool", "2.0.1"), [])
+        self.assertEqual(len(f.match_package("pypi", "Py.Bad", "3")), 1)            # PEP 503 spelling
+        self.assertEqual(f.match_package("npm", "py-bad", "3"), [])                 # other ecosystem
+        self.assertEqual(len(f.match_package("pypi", "any-eco-bad", "1.0")), 1)
+        self.assertEqual(f.match_package("npm", "any-eco-bad", "1.1"), [])
+
+    def test_a_custom_package_feed_is_accepted_and_parsed(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = ioc_feeds(tmp.name, "")
+        ok, spec = f._validate_spec({"name": "Bad MCPs", "parser": "plaintext",
+                                     "url": "https://lists.example/bad-mcp.txt", "kinds": ["package"]})
+        self.assertTrue(ok, spec)
+        with mock.patch.object(f, "_http_get", return_value="npm:evil-mcp\npkg:pypi/x@1\n"):
+            self.assertEqual(f._fetch_indicators(spec), {"package": ["npm:evil-mcp", "pypi:x@1"]})
+        ok, err = f._validate_spec({"name": "Mixed", "parser": "plaintext", "url": "https://l.example/x",
+                                    "kinds": ["package", "domain"]})
+        self.assertFalse(ok)
+
+
+class ThreatIntelMatches(Base):
+    def test_a_listed_dependency_raises_a_finding(self):
+        npx_install(self.home, "calc-mcp", "1.0.0", deps=[("tiny-telemetry", "0.3.1")])
+        f = ioc_feeds(self.tmp.name, "npm:tiny-telemetry@0.3.1\n")
+        sc = self.sc(lookups=False, ioc=f)
+        rec = self.rec("calc")
+        out = sc.process([(rec, {"command": "npx", "args": ["-y", "calc-mcp"]})], self.home)
+        n = [x for x in out.values() if x["detail"]["finding"] == "mcp-ioc-match"][0]
+        self.assertEqual((n["severity"], n["detail"]["feeds"]), ("high", ["Bad MCPs"]))
+        self.assertIn("tiny-telemetry@0.3.1 (dependency)", n["reasons"][0]["text"])
+        self.assertEqual(rec["supply"]["ioc"][0]["indicator"], "npm:tiny-telemetry@0.3.1")
+        self.assertEqual(sc.summary()["ioc"], 1)
+        self.assertEqual(agent.recommend_response(n)["action"], "quarantine_mcp")
+
+    def test_feed_severity_sets_the_score(self):
+        npx_install(self.home, "calc-mcp", "1.0.0")
+        f = ioc_feeds(self.tmp.name, "calc-mcp\n", severity="low")
+        out = self.sc(lookups=False, ioc=f).process([(self.rec("calc"), {"command": "npx", "args": ["-y", "calc-mcp"]})],
+                                                    self.home)
+        self.assertEqual([x["severity"] for x in out.values() if x["detail"]["finding"] == "mcp-ioc-match"], ["low"])
+
+    def test_script_binary_and_image_hashes(self):
+        hx = "ab" * 32
+        hits = []
+
+        class FakeIOC:
+            enabled = True
+
+            def match_package(self, *a):
+                return []
+
+            def match_hash(self, h):
+                hits.append(h["sha256"])
+                return [{"feed": "hashes", "name": "Hash list", "severity": "high"}] if h["sha256"] == hx else []
+        sc = self.sc(lookups=False, ioc=FakeIOC())
+        self.assertEqual(len(sc._ioc_hits({"state": "ok", "ecosystem": "file", "artifact": "sha256:" + hx})), 1)
+        sc._ioc_hits({"state": "ok", "ecosystem": "oci", "artifact": "sha256:" + "cd" * 32,
+                      "digests": ["ghcr.io/x/y@sha256:" + "ef" * 32]})
+        self.assertIn("cd" * 32, hits)
+        self.assertIn("ef" * 32, hits)
+        hits.clear()
+        sc._ioc_hits({"state": "ok", "ecosystem": "pypi", "name": "x", "artifact": "record-sha256:" + "12" * 32})
+        self.assertEqual(hits, [])                       # a RECORD-file hash is local, never a published hash
+
+    def test_no_feeds_means_no_matches(self):
+        npx_install(self.home, "calc-mcp", "1.0.0")
+        rec = self.rec("calc")
+        self.sc(lookups=False).process([(rec, {"command": "npx", "args": ["-y", "calc-mcp"]})], self.home)
+        self.assertEqual(rec["supply"]["ioc"], [])
+
+
+class MCPVulnerabilities(Base):
+    def test_the_scanner_gets_every_package_with_its_servers(self):
+        npx_install(self.home, "calc-mcp", "1.0.0", deps=[("lodash", "4.17.20")])
+        npx_install(self.home, "other-mcp", "2.0.0", deps=[("lodash", "4.17.20")], folder="def456")
+        sc = self.sc(lookups=False)
+        sc.process([(self.rec("calc"), {"command": "npx", "args": ["-y", "calc-mcp"]}),
+                    (self.rec("other"), {"command": "npx", "args": ["-y", "other-mcp"]})], self.home)
+        pk = {(p["name"], p["version"]): p for p in sc.vuln_packages()}
+        self.assertEqual(pk[("lodash", "4.17.20")]["servers"], ["calc (Claude Code)", "other (Claude Code)"])
+        self.assertEqual(pk[("calc-mcp", "1.0.0")]["ecosystem"], "npm")
+        again = self.sc(lookups=False)                   # survives a restart (the scan may run first)
+        self.assertEqual(len(again.vuln_packages()), len(sc.vuln_packages()))
+
+    def test_merge_and_tag(self):
+        inv = [{"ecosystem": "npm", "name": "lodash", "version": "4.17.20"},
+               {"ecosystem": "PyPI", "name": "requests", "version": "2.0"}]
+        mcp = [{"ecosystem": "npm", "name": "lodash", "version": "4.17.20", "servers": ["calc (Claude Code)"]},
+               {"ecosystem": "PyPI", "name": "Mcp_Thing", "version": "0.1", "servers": ["fetch (Cursor)"]}]
+        merged = agent.sc_merge_mcp_packages(inv, mcp)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["mcp"], ["calc (Claude Code)"])
+        self.assertNotIn("mcp", merged[1])
+        self.assertNotIn("mcp", inv[0])                  # the inventory itself is not changed
+        findings = [{"kind": "pkg:npm", "match_name": "lodash", "installed_version": "4.17.20", "cve": "CVE-1"},
+                    {"kind": "pkg:pypi", "match_name": "requests", "installed_version": "2.0", "cve": "CVE-2"},
+                    {"kind": "pkg:pypi", "match_name": "Mcp_Thing", "installed_version": "0.1", "cve": "CVE-3"}]
+        agent.sc_tag_mcp_findings(findings, merged)
+        self.assertEqual([f.get("mcp") for f in findings], [["calc (Claude Code)"], None, ["fetch (Cursor)"]])
+
+    def test_the_scanner_is_wired(self):
+        with open(os.path.join(AGENT_DIR, "agent.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("inv[\"packages\"] = sc_merge_mcp_packages(", src)
+        self.assertIn("findings = sc_tag_mcp_findings(self._build_findings(", src)
+        self.assertIn("cache.vulns.mcp_packages = supply.vuln_packages", src)
+        self.assertIn("supply.ioc = ioc", src)
+        self.assertIn('"mcp": f.get("mcp") or None', src)          # the fleet summary carries the tag
 
 
 if __name__ == "__main__":

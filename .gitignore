@@ -109,6 +109,11 @@ update-stage.json
 .respond-*
 .cmdledger-*
 
+# MCP supply-chain trust: per-server baselines, change history and cached lookups; OSV npm archive
+mcp-supply-chain.json
+mcp-supply-chain.json.tmp
+osv-npm.zip
+
 # Shirudo (Linux): per-boot counter baseline + change log, and the operator's upatch-to-CVE map
 shirudo-state.json
 shirudo-state.json.tmp

@@ -3735,10 +3735,10 @@ function aiRemoteCell(ip,port,geo){
 // Section id by title, so the count tiles can scroll straight to a sub-section (and so the mapping
 // lives in one place instead of on every call site).
 var AISURF_SECID={'Non-human identities':'aisec-nhi','Agent file-reach':'aisec-access','Agent CLIs':'aisec-agents','Local LLM runtimes':'aisec-runtimes','Offensive AI frameworks':'aisec-offensive','Agent skills & sub-agents':'aisec-skills','MCP servers':'aisec-mcp','Agent instruction files':'aisec-context','LLM API egress':'aisec-egress'};
-function aiSurfSection(title,sub,rows,rowFn,heads){
+function aiSurfSection(title,sub,rows,rowFn,heads,extra){
   const _sid=AISURF_SECID[title]||'';
   let h='<div'+(_sid?(' id="'+_sid+'"'):'')+' style="margin-top:14px;scroll-margin-top:8px"><div style="font-weight:700">'+esc(title)+' <span class="hint" style="font-weight:400">· '+rows.length+'</span></div>'+
-    '<div class="hint" style="margin:2px 0 6px;max-width:680px">'+esc(sub)+'</div>';
+    '<div class="hint" style="margin:2px 0 6px;max-width:680px">'+esc(sub)+'</div>'+(extra||'');
   if(!rows.length){ return h+'<div class="hint" style="padding:4px 0">None found.</div></div>'; }
   h+='<div style="overflow-x:auto"><table class="aisurf-tbl">'+
      '<thead><tr>'+heads.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>';
@@ -3751,6 +3751,57 @@ function renderAiSurface(){
   if(!AISURF) box.innerHTML='<div class="hint">Enumerating AI surface…</div>';
   fetch('/api/ai-surface').then(r=>r.json()).then(d=>{ AISURF=d; aiSurfDraw(); })
     .catch(e=>{ box.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; });
+}
+// MCP supply-chain trust (Phase 1): settings line above the MCP table, and the Code column + chips per server.
+function aiSupplyBar(sc){
+  if(!sc||sc.enabled===false) return '<div class="hint" style="margin:0 0 8px">MCP supply-chain checks are off (started with <code>--no-supply-chain</code>).</div>';
+  const osv=sc.osv||{}, intel=(osv.npm||osv.pypi)?'ready':(osv.available?'loading':'unavailable');
+  const look=sc.lookups_active?'on':(sc.lookups?'paused while isolated':'off');
+  return '<div style="margin:0 0 8px;display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;font-size:12px" class="hint">'+
+    '<span><b>Supply chain</b> · '+(sc.resolved||0)+' of '+(sc.servers||0)+' resolved to code</span>'+
+    '<span title="Malicious-package matches come from the offline OSV archive; package names never leave this host for them.">Malicious-package intel: '+esc(intel)+'</span>'+
+    '<span title="Publish times from npm and PyPI, trusted publishers from the MCP Registry, and remote servers\' certificates.">Lookups: '+esc(look)+'</span>'+
+    '<label for="aiSupplyCool" style="display:inline-flex;gap:6px;align-items:center" title="An update younger than this weighs more: most malicious releases are caught within days.">Cool-down '+
+    '<input id="aiSupplyCool" type="number" min="1" max="2160" value="'+(+sc.cooldown_hours||72)+'" style="width:64px"> h</label>'+
+    '<button class="btn" onclick="aiSupplySaveCool()">Save</button><span id="aiSupplyMsg"></span></div>';
+}
+function aiSupplySaveCool(){
+  const el=document.getElementById('aiSupplyCool'), msg=document.getElementById('aiSupplyMsg'); if(!el) return;
+  fetch('/api/mcp-supply-chain',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cooldown_hours:parseInt(el.value,10)})})
+    .then(r=>r.json()).then(d=>{ if(msg) msg.textContent=d.ok?('Saved: '+d.cooldown_hours+' h'):(d.error||'Not saved'); })
+    .catch(e=>{ if(msg) msg.textContent='Not saved: '+e; });
+}
+function aiSupplyCode(p){
+  if(!p) return '<span class="hint">—</span>';
+  if(p.state!=='ok') return '<span class="hint" title="'+esc(p.note||'')+'">'+esc(p.state==='pending'?'not run yet':'unknown')+'</span>';
+  let tip=[];
+  if(p.artifact) tip.push('hash '+p.artifact);
+  if(p.git&&p.git.commit) tip.push('commit '+p.git.commit+(p.git.remote?(' from '+p.git.remote):''));
+  if(p.issuer&&(p.issuer.O||p.issuer.CN)) tip.push('certificate issued by '+(p.issuer.O||p.issuer.CN));
+  if(p.published_at) tip.push('published '+p.published_at);
+  if(p.private_hosts&&p.private_hosts.length) tip.push('private registry: '+p.private_hosts.join(', '));
+  if(p.ecosystem==='remote'&&!(p.issuer&&(p.issuer.O||p.issuer.CN))) return '<span class="hint" title="'+esc(p.note||'')+'">certificate not read</span>';
+  const name=p.ecosystem==='remote'?('cert: '+(p.issuer.O||p.issuer.CN)):(p.name||'');
+  let ver=p.version?(' <code>'+esc(String(p.version).slice(0,24))+'</code>'):'';
+  let extra=[];
+  if(p.tree_size) extra.push(p.tree_size+' pkg'+(p.tree_size>1?'s':''));
+  if(p.age_hours!=null) extra.push(p.age_hours<48?(Math.round(p.age_hours)+'h old'):(Math.round(p.age_hours/24)+'d old'));
+  return '<span title="'+esc(tip.join(' · '))+'" style="word-break:break-word">'+(p.ecosystem==='remote'?'':esc(p.ecosystem||'')+' ')+esc(name)+ver+'</span>'+
+         (extra.length?('<div class="hint">'+esc(extra.join(' · '))+'</div>'):'');
+}
+function aiSupplyChips(p){
+  let f=[]; if(!p) return f;
+  if(p.malicious&&p.malicious.length) f.push(aiChip('malicious package'+(p.running?' · running':''),'var(--sev-critical)'));
+  if(p.typosquat_of) f.push('<span title="Imitates '+esc(p.typosquat_of)+'">'+aiChip('lookalike name','var(--sev-medium)')+'</span>');
+  if(p.changed_recently){
+    const c=(p.changes||[])[0]||{}, k=c.kind;
+    const hot=(k==='republished'||k==='git-rewritten');
+    const label=k==='republished'?'republished':(k==='git-rewritten'?'history rewritten':(k==='remote-issuer'?'issuer changed':'code changed'));
+    const tip=(c.from?(c.from+' → '):'')+(c.to||'')+(c.age_hours!=null?(' · published '+Math.round(c.age_hours)+'h before it arrived'):'');
+    f.push('<span title="'+esc(tip)+'">'+aiChip(label,hot?'var(--sev-high)':'var(--sev-low)')+'</span>');
+  }
+  if(p.pinned==='none'&&p.ecosystem!=='remote') f.push('<span title="No version pinned: every new release runs automatically.">'+aiChip('unpinned','var(--muted)')+'</span>');
+  return f;
 }
 function aiSurfDraw(){
   const box=document.getElementById('aiSurfMain'); if(!box) return;
@@ -3831,9 +3882,9 @@ function aiSurfDraw(){
        return '<td>'+esc(k.name||'')+'</td><td>'+esc(k.kind||'')+'</td><td>'+esc(k.client||'')+'</td><td class="hint" style="word-break:break-all">'+esc(k.path||'')+'</td><td>'+(flags.join(' '))+'</td>';
      }, ['Name','Kind','Agent','Path','']);
   // --- MCP servers ---
-  h+=aiSurfSection('MCP servers','Model Context Protocol servers the agents can call. Env is shown as key names only — never values.',
+  h+=aiSurfSection('MCP servers','Model Context Protocol servers the agents can call. Env is shown as key names only — never values. Code is what the launcher left on disk: the version, its dependencies and a hash, checked against known-malicious packages and lookalike names and watched for changes.',
      (d.mcp||[]), s=>{
-       let flags=[];
+       let flags=aiSupplyChips(s.supply);
        if(s.transport==='remote') flags.push(aiChip('remote','var(--sev-medium)'));
        if(s.fetched) flags.push(aiChip('npx-fetched','var(--sev-medium)'));
        if(s.offensive) flags.push(aiChip('offensive tooling','var(--sev-high)'));
@@ -3842,8 +3893,8 @@ function aiSurfDraw(){
        const detail = s.transport==='remote' ? ('host: '+esc(s.url_host||'—'))
                       : (s.package ? ('pkg: '+esc(s.package)) : ('cmd: '+esc(s.command||'—')));
        const envk=(s.env_keys||[]).length?('<span class="hint" title="'+esc((s.env_keys||[]).join(', '))+'">'+(s.env_keys.length)+' env key'+(s.env_keys.length>1?'s':'')+'</span>'):'<span class="hint">—</span>';
-       return '<td>'+esc(s.name)+'</td><td>'+esc(s.client||'')+'</td><td>'+esc(s.transport||'')+'</td><td class="hint">'+detail+'</td><td>'+envk+'</td><td>'+(flags.join(' ')||'')+'</td>';
-     }, ['Server','Client','Transport','Detail','Env','']);
+       return '<td>'+esc(s.name)+'</td><td>'+esc(s.client||'')+'</td><td>'+esc(s.transport||'')+'</td><td class="hint">'+detail+'</td><td>'+aiSupplyCode(s.supply)+'</td><td>'+envk+'</td><td>'+(flags.join(' ')||'')+'</td>';
+     }, ['Server','Client','Transport','Detail','Code','Env',''], aiSupplyBar(d.supply_chain));
   // --- Instruction files ---
   h+=aiSurfSection('Agent instruction files','Files that steer agent behavior. Recorded as path + SHA-256 + mtime only — contents are never read into Scouter. Each file is also scanned for invisible / bidirectional characters used to smuggle hidden instructions; only counts are kept.',
      (d.context||[]), x=>{

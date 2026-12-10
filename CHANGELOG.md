@@ -267,6 +267,26 @@ agents, versioned independently.
   - New endpoint: `/api/shirudo`. `--no-shirudo` turns it off; `--shirudo-interval` sets the cadence.
   - The status is host-reported and is never labeled attested. TPM attestation isn't performed yet.
 
+- **MCP supply-chain trust, part 1.** Both agents, fully on the endpoint. Each MCP server is resolved
+  to the code that actually runs, checked, and watched, so a malicious package or a poisoned update is
+  caught rather than just named.
+  - Resolution reads what the launcher left on disk: the npx or bun cache and its lockfile, the uv or
+    pipx tool environment, a script's hash and git commit, a binary's hash, a container image's ID
+    (`image inspect` only), or a remote server's certificate issuer. Servers are never started and
+    nothing is fetched or pulled; a server that hasn't run yet shows *not run yet*.
+  - New findings: known-malicious package in the server or a dependency (OSV `MAL-`, offline; critical
+    while running), lookalike package name, code changed, same version republished, upstream git
+    history rewritten, and remote certificate issuer changed.
+  - Updates younger than a cool-down (72 hours by default) weigh more. Set it with
+    `--supply-chain-cooldown-hours` or from the AI Surface tab; a managing server can set it too.
+  - Lookalike names are checked against a bundled list plus trusted publishers from the MCP Registry.
+  - Lookups (publish times, the MCP Registry, certificates) send only public names and pause while the
+    host is isolated. `--no-supply-chain-lookups` turns them off; `--no-supply-chain` turns the checks
+    off. Private-registry packages are never looked up.
+  - The malicious-package, lookalike, republish and rewrite findings recommend `quarantine_mcp`.
+  - AI Surface: a Code column, supply-chain chips and a status line with the cool-down setting.
+  - New endpoint: `/api/mcp-supply-chain`. New state file: `mcp-supply-chain.json`.
+
 ### Changed
 
 - **A shorter README, with guides.** The README went from about 1,900 lines to under 200: an overview,

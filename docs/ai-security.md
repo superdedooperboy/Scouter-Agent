@@ -49,6 +49,64 @@ surrounding text.
 The LLM-egress finding is matched against a built-in list of model API hosts (OpenAI, Anthropic,
 Google, xAI, DeepSeek, Mistral, Qwen, Kimi and others), optionally refreshed from a feed.
 
+### MCP supply chain
+
+Knowing an MCP server's name isn't enough: the same name can run different code tomorrow. Each scan
+resolves every configured server to the code that actually runs, checks it against malicious-package
+intelligence and lookalike names, and watches it for changes. It all runs on the endpoint, with no
+managing server needed.
+
+What a server resolves to:
+
+| Launcher | What Scouter reads |
+|---|---|
+| `npx`, `bunx`, `pnpm dlx` | The version npx or bun left in its cache, the lockfile's dependency tree and integrity hashes |
+| `uvx`, `uv tool run`, `pipx run` | The tool environment's installed version and every package in it |
+| `node`, `python`, `deno` with a script | The script's SHA-256, plus the git checkout's commit and origin if it lives in one |
+| A program | The binary's SHA-256 |
+| `docker`, `podman`, `nerdctl run` | The local image ID and digests, from `image inspect` |
+| A URL | The host, plus the certificate's issuer when lookups are on |
+
+A server that hasn't run yet shows *not run yet*: Scouter never fetches a package or pulls an image
+to find out. It never starts an MCP server and never runs a package's code. Docker is asked about an
+image with `image inspect` only, as the user who controls the `docker` binary. Git checkouts are read
+as files; git itself is never run, because a repository's config can make git run commands.
+
+| Finding | Severity | ATT&CK |
+|---|---|---|
+| Known-malicious package in the server or any dependency (an OSV `MAL-` advisory) | High; critical while it is running | T1195.001 |
+| Package name imitates a well-known MCP server or SDK | Medium | T1195.001 |
+| Server code changed (new version, new commit or new contents) | Low; medium when the new version is younger than the cool-down | T1195.002 |
+| Same version republished with different contents | High | T1195.002 |
+| Upstream git history force-updated under the server | High | T1195.002 |
+| Remote server's certificate now comes from a different issuer | Medium | T1557 |
+
+- **Malicious packages** are matched against the offline OSV archive, the same one vulnerability
+  scanning uses. Every package in each server's tree joins the local index; no package name leaves
+  the host for this check.
+- **Lookalike names** are compared against a list of popular and official MCP servers that ships with
+  the agent. When lookups are on, it adds the current packages of trusted publishers from the MCP
+  Registry (modelcontextprotocol, GitHub, Microsoft, Stripe, Cloudflare and others), refreshed daily.
+  Only trusted namespaces are added: anyone can register in the registry, so a lookalike must never
+  become a protected name. Names inside one npm scope belong to one publisher and are never compared
+  to each other.
+- **The change watch** learns each server on first sight and raises nothing then. A version change
+  alone is low, because unpinned servers update all the time. It becomes medium when the new version
+  was published less than the cool-down before it arrived (72 hours by default), because most
+  malicious releases are caught within days. An update that adds dependencies lists them. A renewed
+  certificate from the same issuer isn't a change.
+- **Lookups** (on by default) ask public registries for a version's publish time (npm, PyPI), ask the
+  MCP Registry for trusted publishers' names, and read a remote server's certificate. They send a
+  public package name and version, or a host name, and nothing else. A package installed from a private
+  registry or a custom index is never looked up. Lookups pause while the host is isolated, and
+  `--no-supply-chain-lookups` turns them off.
+
+Each malicious-package, lookalike, republish and rewrite finding recommends `quarantine_mcp`, which
+pulls the server's entry from its config (reversibly) until it is vetted. Baselines, the change
+history and cached lookups live in `mcp-supply-chain.json`; raw server definitions, which can hold
+tokens in their arguments, are used in memory and never written down. `/api/mcp-supply-chain` returns
+the settings and counts; the per-server detail rides on `/api/ai-surface`.
+
 ### When an agent does something dangerous
 
 An already-flagged dangerous action (credential access, a reverse shell or C2, persistence,
@@ -144,6 +202,9 @@ Excerpts are scrubbed of API keys, tokens, JWTs, credential assignments and URL 
 | `--no-ai-surface` | off | Turn off the AI Surface inventory and its findings. |
 | `--ai-surface-interval N` | `600` | Seconds between AI Surface scans. |
 | `--ai-context-dir DIR` | — | Extra project folder to search for instruction files and skills (repeatable). |
+| `--no-supply-chain` | off | Turn off the MCP supply-chain checks. |
+| `--no-supply-chain-lookups` | off | No registry, MCP Registry or certificate lookups for the supply-chain checks. |
+| `--supply-chain-cooldown-hours N` | `72` | An MCP update younger than this weighs more. The console setting overrides it. |
 | `--llm-endpoint-feed-url URL` | built-in | Feed that refreshes the list of model API hosts. |
 | `--no-llm-endpoint-feed` | off | Use only the built-in list of model API hosts. |
 | `--ai-audit` | off | Read agent transcripts for dangerous executed commands. |

@@ -588,7 +588,7 @@ RULE_FIELD_HINTS = {
                    "tran", "fstype", "image_path", "uuid", "label"],
     "ai-agent": ["name", "cli", "path", "scope", "running"],
     "ai-runtime": ["runtime", "port", "bind", "finding"],
-    "ai-mcp": ["server", "client", "finding", "url_host", "command", "package", "scope"],
+    "ai-mcp": ["server", "client", "finding", "url_host", "command", "package", "scope", "ecosystem", "version"],
     "ai-context": ["path", "client", "finding", "sha256"],
     "ai-egress": ["proc", "provider", "kind", "finding", "raddr", "rport"],
 }
@@ -4325,6 +4325,55 @@ class OSVFeeds:
         self._idx = {}          # osv_eco -> {pkg_lower -> [compact_record, ...]}
         self.wanted = {}        # osv_eco -> set(pkg_lower)
         self.state = {}         # osv_eco -> {records, last_fetched, last_error, fetching}
+        self.extra = {}         # tag -> {osv_eco: set(pkg_lower)}: other collectors' packages (MCP supply chain)
+        self._indexed = {}      # osv_eco -> the names the current index was built for
+        self._extra_busy = False
+        self._extra_tried = {}  # osv_eco -> last background attempt (a failing download is retried hourly)
+
+    def _union(self, osv_eco):
+        """The scanner's own packages plus every other collector's (the caller holds self.lock)."""
+        out = set(self.wanted.get(osv_eco) or ())
+        for sets in self.extra.values():
+            out |= sets.get(osv_eco) or set()
+        return out
+
+    def set_extra(self, tag, packages, fetch=True, background=True):
+        """Index another collector's packages alongside the scanner's. Runs only when the set grew; with
+        fetch False only an archive already on disk is used. Returns True when an index pass started."""
+        if not self.enabled or self.mode == "off":
+            return False
+        want = {}
+        for p in packages or []:
+            key = _OSV_KEY_BY_NAME.get(p.get("ecosystem"))
+            if key and self._wants(key):
+                want.setdefault(OSV_ECOSYSTEMS[key], set()).add(str(p.get("name") or "").lower())
+        now = time.time()
+        with self.lock:
+            self.extra[tag] = want
+            grow = [(k, e) for k, e in OSV_ECOSYSTEMS.items()
+                    if want.get(e) and not want[e] <= self._indexed.get(e, set())
+                    and now - self._extra_tried.get(e, 0) >= 3600]
+            if not grow or self._extra_busy:
+                return False
+            self._extra_busy = True
+            for _, e in grow:
+                self._extra_tried[e] = now
+
+        def work():
+            try:
+                for key, osv_eco in grow:
+                    if fetch:
+                        self._ensure(key, osv_eco)
+                    elif os.path.exists(self._zip_path(key)):
+                        self._index(key, osv_eco)
+            finally:
+                with self.lock:
+                    self._extra_busy = False
+        if background:
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            work()
+        return True
 
     def _wants(self, key):
         if self.mode == "off":
@@ -4348,8 +4397,9 @@ class OSVFeeds:
                 want.setdefault(OSV_ECOSYSTEMS[key], set()).add(str(p.get("name") or "").lower())
         with self.lock:
             self.wanted = want
+            union = {e: self._union(e) for e in OSV_ECOSYSTEMS.values()}
         for key, osv_eco in OSV_ECOSYSTEMS.items():
-            if osv_eco in want and want[osv_eco]:
+            if union.get(osv_eco):
                 self._ensure(key, osv_eco)
             else:
                 with self.lock:
@@ -4388,7 +4438,7 @@ class OSVFeeds:
 
     def _index(self, key, osv_eco):
         with self.lock:
-            wanted = set(self.wanted.get(osv_eco) or ())
+            wanted = self._union(osv_eco)
         if not wanted:
             return
         idx = {}
@@ -4407,6 +4457,7 @@ class OSVFeeds:
             return
         with self.lock:
             self._idx[osv_eco] = idx
+            self._indexed[osv_eco] = wanted
             self.state.setdefault(osv_eco, {})["records"] = sum(len(v) for v in idx.values())
 
     @staticmethod
@@ -4455,7 +4506,7 @@ class OSVFeeds:
     def status(self):
         with self.lock:
             ecos = {e: {"records": self.state.get(e, {}).get("records", 0),
-                        "wanted": len(self.wanted.get(e) or ()),
+                        "wanted": len(self._union(e)),
                         "last_fetched": self.state.get(e, {}).get("last_fetched"),
                         "last_error": self.state.get(e, {}).get("last_error")}
                     for e in OSV_ECOSYSTEMS.values()}
@@ -10543,6 +10594,1215 @@ class LLMEndpointFeed:
                     "updated": self.last_update, "error": self.last_error}
 
 
+# >>> mcp supply chain (shared: byte-identical in both agents, tests/test_mcp_supply_chain.py enforces it)
+# MCP supply-chain trust, Phase 1 (docs/design/mcp-supply-chain-trust.md): resolve every configured MCP
+# server to the code that actually runs (version, artifact hash, dependency tree, git commit, image digest,
+# remote certificate), check it against malicious-package intelligence and a typosquat list, and watch it
+# for changes. Everything runs on the endpoint; a managing server only aggregates.
+#
+# Rules this block keeps:
+# - Never start an MCP server, and never run a package's code. Resolution reads files the launcher already
+#   left on disk (the npx / bunx / uv / pipx caches, a script, a binary, a git checkout). Docker is asked
+#   about an image with `docker image inspect` only, run as the user who controls the docker binary.
+# - No package contents and no file paths leave the host. Malicious-package checks use the offline OSV
+#   archive (OSVFeeds). The optional lookups send a public package name and version to its public
+#   registry (publish time), ask the MCP Registry for trusted publishers' servers, and read a remote MCP
+#   server's TLS certificate. Packages from a private registry are never looked up.
+# - Git checkouts are read as files; git itself is never run (a repository's config can make git run
+#   commands). Reflog author names and emails are never kept.
+
+SC_STATE_FILE = os.path.join(HERE, "mcp-supply-chain.json")
+SC_COOLDOWN_HOURS = 72                 # a version younger than this weighs a change up (see the design doc)
+SC_CHANGE_WINDOW = 7 * 86400           # a change finding stands for a week
+SC_LOOKUP_TTL = 86400                  # registry and certificate answers are reused for a day
+SC_LOOKUPS_PER_CYCLE = 12              # outbound lookups per collection pass (the registry refresh aside)
+SC_HASH_CAP = 256 * 1024 * 1024        # a file bigger than this is identified by size and mtime only
+SC_FETCH_CAP = 32 * 1024 * 1024        # largest registry answer read
+SC_MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
+SC_NPM_REGISTRY = "https://registry.npmjs.org/"
+SC_PYPI_JSON = "https://pypi.org/pypi/%s/%s/json"
+SC_NPM_PUBLIC_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com")
+
+# Typosquat targets that ship with the agent: popular and official MCP servers and SDKs. The MCP Registry
+# adds more at runtime, but only from SC_TRUSTED_NAMESPACES: the registry is open to anyone, so a lookalike
+# that registered itself must never become a protected name.
+SC_KNOWN_MCP = {
+    "npm": (
+        "@modelcontextprotocol/sdk", "@modelcontextprotocol/inspector",
+        "@modelcontextprotocol/server-filesystem", "@modelcontextprotocol/server-memory",
+        "@modelcontextprotocol/server-everything", "@modelcontextprotocol/server-sequential-thinking",
+        "@modelcontextprotocol/server-github", "@modelcontextprotocol/server-gitlab",
+        "@modelcontextprotocol/server-slack", "@modelcontextprotocol/server-postgres",
+        "@modelcontextprotocol/server-puppeteer", "@modelcontextprotocol/server-brave-search",
+        "@modelcontextprotocol/server-google-maps", "@modelcontextprotocol/server-gdrive",
+        "@modelcontextprotocol/server-redis", "@modelcontextprotocol/server-everart",
+        "@modelcontextprotocol/server-aws-kb-retrieval",
+        "@playwright/mcp", "@upstash/context7-mcp", "@notionhq/notion-mcp-server", "@stripe/mcp",
+        "@supabase/mcp-server-supabase", "@cloudflare/mcp-server-cloudflare", "@sentry/mcp-server",
+        "@azure/mcp", "@microsoft/copilot-studio-mcp", "@browsermcp/mcp", "@agentdeskai/browser-tools-mcp",
+        "@heroku/mcp-server", "firecrawl-mcp", "mcp-remote", "exa-mcp-server", "tavily-mcp",
+        "@executeautomation/playwright-mcp-server", "figma-developer-mcp",
+    ),
+    "pypi": (
+        "mcp", "fastmcp", "mcp-server-fetch", "mcp-server-git", "mcp-server-time", "mcp-server-sqlite",
+        "mcp-server-qdrant", "mcp-proxy", "awslabs.aws-documentation-mcp-server", "awslabs.core-mcp-server",
+    ),
+    "oci": (
+        "ghcr.io/github/github-mcp-server", "mcp/github", "mcp/filesystem", "mcp/fetch", "mcp/memory",
+        "mcp/postgres", "mcp/puppeteer", "mcp/sequentialthinking", "mcp/playwright",
+    ),
+}
+SC_TRUSTED_NAMESPACES = (
+    "io.github.modelcontextprotocol", "io.github.github", "com.microsoft", "com.stripe",
+    "com.cloudflare", "io.github.cloudflare", "com.notion", "io.github.makenotion", "com.supabase",
+    "io.github.upstash", "com.atlassian", "io.github.getsentry", "io.github.awslabs", "com.google",
+)
+SC_REGISTRY_TYPES = {"npm": "npm", "pypi": "pypi", "oci": "oci"}
+
+_SC_NPM_FETCHERS = ("npx", "bunx", "pnpx")
+_SC_NPM_RUNNERS = ("pnpm", "bun", "yarn")             # `<runner> dlx|x <pkg>`
+_SC_INTERPRETERS = ("node", "nodejs", "tsx", "ts-node", "bun", "deno")
+_SC_UV_VALUE_FLAGS = ("--with", "-w", "--python", "-p", "--index", "--index-url", "--default-index",
+                      "--extra-index-url", "--find-links", "-f", "--with-editable", "--with-requirements",
+                      "--constraints", "--overrides", "--directory", "--project", "--cache-dir",
+                      "--config-file", "--env-file")
+_SC_UV_INDEX_FLAGS = ("--index", "--index-url", "--default-index", "--extra-index-url", "--find-links", "-f")
+_SC_DOCKER_BOOL = ("--rm", "-i", "-t", "-it", "-ti", "-d", "--detach", "--init", "--privileged",
+                   "--read-only", "--interactive", "--tty", "-P", "--publish-all", "--no-healthcheck",
+                   "--oom-kill-disable", "--quiet", "-q")
+_SC_BIN_DIRS = (".local/bin", "go/bin", ".cargo/bin", ".bun/bin", ".deno/bin")
+_SC_SYS_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/snap/bin",
+                    "/Applications/Docker.app/Contents/Resources/bin")
+
+
+# --- package specs ---------------------------------------------------------------------------------------
+def sc_npm_spec(spec):
+    """(name, version-or-tag) from an npm spec: 'pkg', 'pkg@1.2.3', '@scope/pkg@^2', 'npm:pkg@1'.
+    (None, None) for a path, URL or git spec, which has no registry identity."""
+    s = str(spec or "").strip()
+    if s.startswith("npm:"):
+        s = s[4:]
+    if not s or s.startswith((".", "/", "~")) or "://" in s or s.startswith(("git+", "github:", "file:")):
+        return None, None
+    i = s.find("@", 1) if s.startswith("@") else s.find("@")
+    name, ver = (s[:i], s[i + 1:]) if i > 0 else (s, "")
+    if not re.fullmatch(r"(@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*", name.lower()):
+        return None, None
+    return name, ver
+
+
+def sc_py_spec(spec):
+    """(name, version) from a Python spec as uvx / pipx take it: 'pkg', 'pkg==1.2', 'pkg@1.2', 'pkg[x]>=1'.
+    The version is '' unless it is exact."""
+    s = str(spec or "").strip()
+    if not s or "://" in s or s.startswith(("git+", ".", "/", "~")):
+        return None, None
+    m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", s)
+    if not m:
+        return None, None
+    rest = m.group(3).strip()
+    ver = ""
+    if rest.startswith("=="):
+        ver = rest[2:].strip()
+    elif rest.startswith("@") and not rest.startswith("@ "):
+        ver = rest[1:].strip()
+    elif rest:
+        ver = rest                      # a range such as '>=1.2'
+    return m.group(1), ver
+
+
+def sc_pinned(ecosystem, version):
+    """'exact', 'range' or 'none' for the version a launcher asked for."""
+    v = str(version or "").strip()
+    if ecosystem == "oci":
+        if "@sha256:" in v or v.startswith("sha256:"):
+            return "exact"
+        return "none" if v in ("", "latest") else "range"     # a tag can be moved to another image
+    if not v or v in ("latest", "next", "*"):
+        return "none"
+    if ecosystem == "pypi":
+        return "exact" if re.fullmatch(r"[0-9][0-9A-Za-z.+!-]*", v) else "range"
+    if re.fullmatch(r"v?\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?", v):
+        return "exact"
+    return "range" if re.search(r"\d", v) else "none"          # 'beta' and other dist-tags move
+
+
+def sc_norm_py(name):
+    return re.sub(r"[-_.]+", "-", str(name or "")).lower()
+
+
+def sc_image_ref(ref):
+    """(repository, tag-or-digest) of a container image reference."""
+    r = str(ref or "").strip()
+    if "@" in r:
+        repo, dig = r.split("@", 1)
+        return repo, dig
+    head, _, last = r.rpartition("/")
+    if ":" in last:
+        name, tag = last.rsplit(":", 1)
+        return ((head + "/") if head else "") + name, tag
+    return r, ""
+
+
+# --- what launches the server ----------------------------------------------------------------------------
+def _sc_args(sdef):
+    a = sdef.get("args") if isinstance(sdef.get("args"), list) else []
+    return [str(x) for x in a if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
+
+
+def sc_launch(sdef):
+    """How an MCP server definition starts its code: a dict with 'kind' in npm, pypi, docker, script,
+    module, binary, remote or unknown, and what identifies the code for that kind."""
+    if not isinstance(sdef, dict):
+        return {"kind": "unknown"}
+    url = sdef.get("url") or sdef.get("serverUrl") or ""
+    ttype = str(sdef.get("type") or sdef.get("transport") or "").lower()
+    if url or ttype in ("sse", "http", "streamable-http", "websocket"):
+        return {"kind": "remote", "url": str(url)}
+    command = str(sdef.get("command") or "").strip()
+    args = _sc_args(sdef)
+    base = os.path.basename(command).lower()
+    for ext in (".cmd", ".exe"):
+        if base.endswith(ext):
+            base = base[:-len(ext)]
+    if base in _SC_NPM_FETCHERS or (base in _SC_NPM_RUNNERS and args[:1] in (["dlx"], ["x"])):
+        a = args[1:] if base in _SC_NPM_RUNNERS else args
+        pkg, i = None, 0
+        while i < len(a):
+            x = a[i]
+            if x in ("-p", "--package"):
+                pkg = a[i + 1] if i + 1 < len(a) else None
+                i += 2
+                continue
+            if x.startswith("--package="):
+                pkg = x.split("=", 1)[1]
+            elif x == "--" or x.startswith("-"):
+                pass
+            else:
+                if pkg is None:
+                    pkg = x
+                break
+            i += 1
+        return {"kind": "npm", "fetcher": base, "spec": pkg or ""}
+    if base == "uvx" or (base == "uv" and args[:2] in (["tool", "run"], ["x"])):
+        a = args if base == "uvx" else args[2 if args[:1] == ["tool"] else 1:]
+        frm = first = None
+        index = False
+        i = 0
+        while i < len(a):
+            x = a[i]
+            if x == "--from":
+                frm = a[i + 1] if i + 1 < len(a) else None
+                i += 2
+                continue
+            if x.startswith("--from="):
+                frm = x.split("=", 1)[1]
+            elif x in _SC_UV_VALUE_FLAGS:
+                index = index or x in _SC_UV_INDEX_FLAGS
+                i += 2
+                continue
+            elif x.startswith("-"):
+                index = index or x.split("=", 1)[0] in _SC_UV_INDEX_FLAGS
+            else:
+                first = x
+                break
+            i += 1
+        return {"kind": "pypi", "fetcher": "uvx", "spec": frm or first or "", "custom_index": index}
+    if base == "pipx" and args[:1] == ["run"]:
+        a, spec, app, i, index = args[1:], None, None, 0, False
+        while i < len(a):
+            x = a[i]
+            if x == "--spec":
+                spec = a[i + 1] if i + 1 < len(a) else None
+                i += 2
+                continue
+            if x in ("--index-url", "--pip-args"):
+                index = True
+                i += 2
+                continue
+            if not x.startswith("-"):
+                app = x
+                break
+            i += 1
+        return {"kind": "pypi", "fetcher": "pipx", "spec": spec or app or "", "custom_index": index}
+    if base in ("docker", "podman", "nerdctl") and args[:1] == ["run"]:
+        a, i = args[1:], 0
+        while i < len(a):
+            x = a[i]
+            if x == "--":
+                i += 1
+                continue
+            if x.startswith("-"):
+                if "=" in x or x in _SC_DOCKER_BOOL or re.fullmatch(r"-[a-zA-Z]{2,}", x):
+                    i += 1
+                else:
+                    i += 2
+                continue
+            return {"kind": "docker", "runtime": base, "image": x}
+        return {"kind": "docker", "runtime": base, "image": ""}
+    if base == "deno":
+        for x in args:
+            if x.startswith("npm:"):
+                return {"kind": "npm", "fetcher": "deno", "spec": x}
+    py = re.fullmatch(r"python(3(\.\d+)?)?", base) is not None
+    if py or base in _SC_INTERPRETERS:
+        for j, x in enumerate(args):
+            if py and x == "-m":
+                return {"kind": "module", "module": args[j + 1] if j + 1 < len(args) else ""}
+            if x.startswith("-") or x in ("run", "--"):
+                continue
+            return {"kind": "script", "interpreter": base, "path": x}
+        return {"kind": "unknown"}
+    if command:
+        return {"kind": "binary", "path": command}
+    return {"kind": "unknown"}
+
+
+# --- reading what is on disk -----------------------------------------------------------------------------
+def _sc_json(path, cap=8 * 1024 * 1024):
+    try:
+        if os.path.getsize(path) > cap:
+            return None
+        with open(path, "rb") as f:
+            return json.loads(f.read().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def _sc_read(path, cap=1024 * 1024):
+    try:
+        with open(path, "rb") as f:
+            return f.read(cap).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+_SC_HASH_CACHE = {}
+
+
+def sc_file_sha256(path):
+    """SHA-256 of a regular file, cached by identity; None for anything else or a file past SC_HASH_CAP."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > SC_HASH_CAP:
+        return None
+    key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key in _SC_HASH_CACHE:
+        return _SC_HASH_CACHE[key]
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    if len(_SC_HASH_CACHE) > 512:
+        _SC_HASH_CACHE.clear()
+    _SC_HASH_CACHE[key] = h.hexdigest()
+    return _SC_HASH_CACHE[key]
+
+
+def _sc_tree_digest(items):
+    return hashlib.sha256("\n".join(sorted(items)).encode("utf-8")).hexdigest()
+
+
+def _sc_subdirs(root, limit=500):
+    try:
+        ents = sorted(os.scandir(root), key=lambda e: e.name)[:limit]
+    except OSError:
+        return []
+    return [e.path for e in ents if e.is_dir(follow_symlinks=False)]
+
+
+def sc_resolve_npm(name, want, home):
+    """The version of an npm package that npx / bunx left on disk, with its lockfile tree."""
+    best = None
+    for d in _sc_subdirs(os.path.join(home, ".npm", "_npx")):
+        deps = (_sc_json(os.path.join(d, "package.json")) or {}).get("dependencies") or {}
+        if name not in deps:
+            continue
+        mp = os.path.join(d, "node_modules", *name.split("/"), "package.json")
+        man = _sc_json(mp) or {}
+        ver = str(man.get("version") or "")
+        if not ver or (sc_pinned("npm", want) == "exact" and ver != want.lstrip("v")):
+            continue
+        try:
+            mt = os.path.getmtime(os.path.join(d, "package.json"))   # npx wrote it; tarball mtimes are fixed
+        except OSError:
+            continue
+        if best is None or mt > best[0]:
+            best = (mt, d, ver, mp)
+    if best:
+        _, d, ver, mp = best
+        lock = _sc_json(os.path.join(d, "package-lock.json")) \
+            or _sc_json(os.path.join(d, "node_modules", ".package-lock.json")) or {}
+        pkgs = lock.get("packages") if isinstance(lock.get("packages"), dict) else {}
+        tree, hosts = [], set()
+        for k, v in pkgs.items():
+            if not k or not isinstance(v, dict) or "node_modules/" not in k:
+                continue
+            tree.append({"name": k.rsplit("node_modules/", 1)[1], "version": str(v.get("version") or ""),
+                         "integrity": str(v.get("integrity") or "")})
+            if v.get("resolved"):
+                hosts.add(urllib.parse.urlsplit(str(v["resolved"])).hostname or "")
+        top = pkgs.get("node_modules/" + name) or {}
+        artifact = str(top.get("integrity") or "") or ("sha256:" + (sc_file_sha256(mp) or ""))
+        top_host = urllib.parse.urlsplit(str(top.get("resolved") or "")).hostname or ""
+        return {"state": "ok", "ecosystem": "npm", "name": name, "version": ver, "artifact": artifact,
+                "tree": tree, "public": top_host in SC_NPM_PUBLIC_HOSTS,
+                "private_hosts": sorted(h for h in hosts if h and h not in SC_NPM_PUBLIC_HOSTS)}
+    # bunx keeps one folder per version: ~/.bun/install/cache/<name>@<version>@@@<n>
+    root = os.path.join(home, ".bun", "install", "cache")
+    scope, _, bare = name.rpartition("/")
+    cands = []
+    for d in _sc_subdirs(os.path.join(root, scope) if scope else root, limit=4000):
+        m = re.fullmatch(re.escape(bare) + r"@([^@]+)@@@\d+", os.path.basename(d))
+        if m and (sc_pinned("npm", want) != "exact" or m.group(1) == want.lstrip("v")):
+            mp = os.path.join(d, "package.json")
+            try:
+                cands.append((os.path.getmtime(d), m.group(1), mp))
+            except OSError:
+                pass
+    if cands:
+        _, ver, mp = max(cands)
+        return {"state": "ok", "ecosystem": "npm", "name": name, "version": ver,
+                "artifact": "sha256:" + (sc_file_sha256(mp) or ""), "tree": [], "public": None,
+                "private_hosts": []}
+    return {"state": "pending", "ecosystem": "npm", "name": name,
+            "note": "not in the npx or bunx cache yet; resolved after the server first runs"}
+
+
+def sc_py_site_dirs(home):
+    """site-packages folders of the environments uv, uvx and pipx keep for tools."""
+    envs = []
+    cache = os.path.join(home, ".cache", "uv")
+    for bucket in _sc_subdirs(cache, limit=64):
+        if re.match(r"(environments|archive|builds)-v\d+$", os.path.basename(bucket)):
+            envs += _sc_subdirs(bucket, limit=400)
+    for root in (os.path.join(home, ".local", "share", "uv", "tools"),
+                 os.path.join(home, ".local", "pipx", "venvs"), os.path.join(home, ".local", "pipx", ".cache"),
+                 os.path.join(home, ".local", "share", "pipx", "venvs"),
+                 os.path.join(home, ".local", "share", "pipx", ".cache")):
+        envs += _sc_subdirs(root, limit=400)
+    out = []
+    for env in envs[:1200]:
+        out += glob.glob(os.path.join(glob.escape(env), "lib", "python3*", "site-packages"))
+    return out
+
+
+def sc_resolve_pypi(name, want, home, custom_index=False):
+    """The installed version of a Python tool package in a uv / pipx environment, with that environment's
+    packages as its tree."""
+    norm = sc_norm_py(name)
+    exact = sc_pinned("pypi", want) == "exact"
+    best = None
+    for site in sc_py_site_dirs(home):
+        try:
+            names = os.listdir(site)
+        except OSError:
+            continue
+        for di in names:
+            if not di.endswith(".dist-info") or "-" not in di:
+                continue
+            dname, ver = di[:-len(".dist-info")].rsplit("-", 1)
+            if sc_norm_py(dname) != norm or (exact and ver != want):
+                continue
+            p = os.path.join(site, di)
+            try:
+                mt = os.path.getmtime(p)
+            except OSError:
+                continue
+            if best is None or mt > best[0]:
+                best = (mt, site, ver, p)
+    if not best:
+        return {"state": "pending", "ecosystem": "pypi", "name": name,
+                "note": "not in a uv or pipx environment yet; resolved after the server first runs"}
+    _, site, ver, dist = best
+    tree = []
+    try:
+        names = sorted(os.listdir(site))
+    except OSError:
+        names = []
+    for di in names[:3000]:
+        if di.endswith(".dist-info") and "-" in di:
+            dname, dver = di[:-len(".dist-info")].rsplit("-", 1)
+            tree.append({"name": sc_norm_py(dname), "version": dver,
+                         "integrity": "sha256:" + (sc_file_sha256(os.path.join(site, di, "RECORD")) or "")})
+    record = sc_file_sha256(os.path.join(dist, "RECORD"))
+    return {"state": "ok", "ecosystem": "pypi", "name": name, "version": ver,
+            "artifact": "record-sha256:" + (record or ""), "tree": tree,
+            "public": not (custom_index or sc_py_custom_index(home)), "private_hosts": []}
+
+
+def sc_py_custom_index(home):
+    """True when pip or uv is pointed at a package index other than PyPI, so names stay private."""
+    for k in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX",
+              "UV_EXTRA_INDEX_URL"):
+        if os.environ.get(k):
+            return True
+    for p in (os.path.join(home, ".config", "pip", "pip.conf"), os.path.join(home, ".pip", "pip.conf"),
+              os.path.join(home, "Library", "Application Support", "pip", "pip.conf"), "/etc/pip.conf",
+              os.path.join(home, ".config", "uv", "uv.toml"), "/etc/uv/uv.toml"):
+        t = _sc_read(p, 256 * 1024)
+        if t and re.search(r"(?m)^\s*(index-url|extra-index-url|index|default-index|\[\[index\]\])", t):
+            return True
+    return False
+
+
+def _sc_git_dir(start):
+    d = start if os.path.isdir(start) else os.path.dirname(start)
+    for _ in range(10):
+        g = os.path.join(d, ".git")
+        if os.path.isdir(g):
+            return g
+        if os.path.isfile(g):
+            t = (_sc_read(g, 4096) or "").strip()
+            if t.startswith("gitdir:"):
+                gd = t.split(":", 1)[1].strip()
+                return gd if os.path.isabs(gd) else os.path.normpath(os.path.join(d, gd))
+            return None
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return None
+
+
+def _sc_redact_url(url):
+    u = str(url or "").strip()
+    try:
+        sp = urllib.parse.urlsplit(u)
+        if sp.scheme and "@" in sp.netloc:
+            return urllib.parse.urlunsplit((sp.scheme, sp.netloc.rsplit("@", 1)[1], sp.path, "", ""))
+    except ValueError:
+        return ""
+    return u
+
+
+def sc_git_info(path):
+    """The checkout a path lives in, read from the .git folder: origin URL (credentials removed), branch,
+    commit, and upstream rewrites (fetch reflog lines that say 'forced-update'). Never runs git."""
+    gd = _sc_git_dir(path)
+    if not gd:
+        return None
+    common = gd
+    cd = (_sc_read(os.path.join(gd, "commondir"), 4096) or "").strip()
+    if cd:
+        common = cd if os.path.isabs(cd) else os.path.normpath(os.path.join(gd, cd))
+    head = (_sc_read(os.path.join(gd, "HEAD"), 4096) or "").strip()
+    ref, commit = None, None
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        commit = (_sc_read(os.path.join(common, ref), 4096) or "").strip() or None
+        if not commit:
+            for line in (_sc_read(os.path.join(common, "packed-refs"), 4 * 1024 * 1024) or "").splitlines():
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == ref:
+                    commit = parts[0].strip()
+                    break
+    elif re.fullmatch(r"[0-9a-f]{40,64}", head):
+        commit = head
+    remote, section = "", None
+    for line in (_sc_read(os.path.join(common, "config"), 256 * 1024) or "").splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            section = s
+        elif section == '[remote "origin"]' and re.match(r"url\s*=", s):
+            remote = _sc_redact_url(s.split("=", 1)[1])
+    forced = []
+    branch = ref.rsplit("/", 1)[-1] if ref else None
+    logs = [os.path.join(common, "logs", "refs", "remotes", "origin", branch)] if branch else []
+    logs += glob.glob(os.path.join(glob.escape(os.path.join(common, "logs", "refs", "remotes", "origin")), "*"))
+    seen = set()
+    for lp in logs:
+        if lp in seen:
+            continue
+        seen.add(lp)
+        try:
+            with open(lp, "rb") as f:
+                f.seek(max(0, os.path.getsize(lp) - 65536))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            meta, _, msg = line.partition("\t")
+            if "forced-update" not in msg:
+                continue
+            m = re.search(r"> (\d{9,11}) [+-]\d{4}$", meta)
+            parts = meta.split(" ")
+            forced.append({"ts": int(m.group(1)) if m else 0, "ref": os.path.basename(lp),
+                           "from": parts[0][:12] if parts else "", "to": parts[1][:12] if len(parts) > 1 else ""})
+    forced.sort(key=lambda x: x["ts"])
+    return {"remote": remote, "ref": ref, "commit": commit, "forced": forced[-5:]}
+
+
+def sc_resolve_script(path, sdef, home):
+    p = os.path.expanduser(str(path or ""))
+    if p.startswith("~"):
+        p = os.path.join(home, p[2:])
+    if not os.path.isabs(p):
+        p = os.path.join(str(sdef.get("cwd") or home), p)
+    p = os.path.normpath(p)
+    digest = sc_file_sha256(p)
+    if not digest:
+        return {"state": "unresolvable", "ecosystem": "file", "name": os.path.basename(p),
+                "note": "script not found or not readable"}
+    out = {"state": "ok", "ecosystem": "file", "name": os.path.basename(p), "path": p,
+           "version": "", "artifact": "sha256:" + digest, "tree": []}
+    g = sc_git_info(p)
+    if g:
+        out["ecosystem"] = "git"
+        out["git"] = g
+        out["version"] = (g.get("commit") or "")[:12]
+    return out
+
+
+def sc_which(cmd, home):
+    if os.path.isabs(cmd):
+        return cmd if os.path.isfile(cmd) else None
+    if "/" in cmd:
+        return None
+    for d in [os.path.join(home, x) for x in _SC_BIN_DIRS] + list(_SC_SYS_BIN_DIRS):
+        p = os.path.join(d, cmd)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def sc_resolve_binary(cmd, home):
+    p = sc_which(os.path.expanduser(str(cmd or "")), home)
+    if not p:
+        return {"state": "unresolvable", "ecosystem": "binary", "name": os.path.basename(str(cmd or "")),
+                "note": "program not found"}
+    real = os.path.realpath(p)
+    digest = sc_file_sha256(real)
+    out = {"state": "ok" if digest else "unresolvable", "ecosystem": "binary", "name": os.path.basename(p),
+           "path": real, "version": "", "artifact": ("sha256:" + digest) if digest else "", "tree": []}
+    g = sc_git_info(real)
+    if g:
+        out["git"] = g
+    return out
+
+
+def sc_resolve_docker(image, runtime, home, run_cmd=None):
+    repo, tag = sc_image_ref(image)
+    out = {"state": "pending", "ecosystem": "oci", "name": repo, "version": tag, "tree": [],
+           "pinned": sc_pinned("oci", tag)}
+    exe = sc_which(runtime or "docker", home)
+    if not image or not exe:
+        out["note"] = "container runtime not found"
+        return out
+    rc, so, _ = pqc_run_tool([exe, "image", "inspect", image], timeout=10, run_cmd=run_cmd)
+    try:
+        info = (json.loads(so) or [{}])[0] if rc == 0 else None
+    except (ValueError, IndexError, TypeError):
+        info = None
+    if not isinstance(info, dict) or not info.get("Id"):
+        out["note"] = "image not pulled yet, or the container runtime is not running"
+        return out
+    out.update(state="ok", artifact=str(info["Id"]),
+               digests=[str(d) for d in (info.get("RepoDigests") or [])][:4])
+    return out
+
+
+# --- remote servers: read the certificate only -----------------------------------------------------------
+def _sc_tlv(buf, pos):
+    tag = buf[pos]
+    ln = buf[pos + 1]
+    hdr = 2
+    if ln & 0x80:
+        n = ln & 0x7F
+        ln = int.from_bytes(buf[pos + 2:pos + 2 + n], "big")
+        hdr = 2 + n
+    return tag, pos + hdr, pos + hdr + ln
+
+
+def sc_der_issuer(der):
+    """{'O': ..., 'CN': ...} of a certificate's issuer, from its DER bytes (no crypto library needed)."""
+    out = {}
+    try:
+        _, s, _ = _sc_tlv(der, 0)               # Certificate
+        _, p, _ = _sc_tlv(der, s)               # tbsCertificate
+        t, a, b = _sc_tlv(der, p)
+        if t == 0xA0:                           # [0] version
+            p = b
+        for _ in range(2):                      # serialNumber, signature algorithm
+            _, _, p = _sc_tlv(der, p)
+        _, s, e = _sc_tlv(der, p)               # issuer Name
+        while s < e:
+            _, rs, re_ = _sc_tlv(der, s)        # RelativeDistinguishedName (SET)
+            q = rs
+            while q < re_:
+                _, as_, ae = _sc_tlv(der, q)    # AttributeTypeAndValue (SEQUENCE)
+                _, os_, oe = _sc_tlv(der, as_)
+                oid = bytes(der[os_:oe])
+                _, vs, ve = _sc_tlv(der, oe)
+                key = {b"\x55\x04\x03": "CN", b"\x55\x04\x0a": "O"}.get(oid)
+                if key:
+                    out[key] = bytes(der[vs:ve]).decode("utf-8", "replace")[:120]
+                q = ae
+            s = re_
+    except (IndexError, ValueError):
+        return out
+    return out
+
+
+def sc_resolve_remote(url, cert_fetch=None):
+    sp = urllib.parse.urlsplit(str(url or ""))
+    host = sp.hostname or ""
+    out = {"state": "ok" if host else "unresolvable", "ecosystem": "remote", "name": host, "version": "",
+           "tree": [], "host": host, "scheme": sp.scheme}
+    if not host or sp.scheme not in ("https", "wss"):
+        return out
+    port = sp.port or 443
+    out["port"] = port
+    if cert_fetch is None:
+        return out
+    try:
+        der = cert_fetch(host, port)
+    except Exception as e:  # noqa: BLE001
+        out["cert_error"] = str(e)[:120]
+        return out
+    if der:
+        out["cert_sha256"] = hashlib.sha256(der).hexdigest()
+        out["issuer"] = sc_der_issuer(der)
+        out["artifact"] = "cert-sha256:" + out["cert_sha256"]
+    return out
+
+
+# --- typosquats ------------------------------------------------------------------------------------------
+def sc_edit_distance(a, b, limit):
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > limit:
+            return limit + 1
+        prev = cur
+    return prev[-1]
+
+
+def _sc_squash(n):
+    return re.sub(r"[-_.]+", "-", n.lower())
+
+
+_SC_GENERIC_RE = re.compile(r"(^|-)(mcp|server|sdk|client|tools?)(?=-|$)|-")
+
+
+def sc_typosquat(ecosystem, name, targets):
+    """The well-known name this one imitates, or None. A known name never matches itself."""
+    n = _sc_squash(str(name or ""))
+    if ecosystem == "oci":
+        n = _sc_squash(sc_image_ref(name)[0])
+    known = {}
+    for t in targets:
+        known.setdefault(_sc_squash(t), t)            # compare squashed, report the real name
+    if not n or n in known:
+        return None
+    nscope = n.split("/", 1)[0] if n.startswith("@") and "/" in n else ""
+    for t in sorted(known):
+        if t.startswith("@") and "/" in t:
+            tscope, tb = t.split("/", 1)
+            if nscope == tscope:
+                continue                           # one publisher owns a scope; its own names are not squats
+            nb = n.split("/", 1)[1] if nscope else n
+            if nb == tb and len(_SC_GENERIC_RE.sub("", tb)) >= 4:
+                return known[t]                          # an official scoped name copied under another scope
+        if len(t) < 6:
+            continue
+        lim = 1 if len(t) < 12 else 2
+        if sc_edit_distance(n, t, lim) <= lim:
+            return known[t]
+    return None
+
+
+# --- the collector ---------------------------------------------------------------------------------------
+def sc_http_get(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read(SC_FETCH_CAP + 1)
+    if len(data) > SC_FETCH_CAP:
+        raise ValueError("answer larger than %d bytes" % SC_FETCH_CAP)
+    return data
+
+
+def sc_default_cert_fetch(host, port):
+    der, _ = pqc_fetch_served_cert(host, port, sni=host)
+    return der
+
+
+def sc_is_malicious(hit):
+    ids = [str(hit.get("id") or "")] + [str(a) for a in (hit.get("aliases") or [])]
+    return any(i.startswith("MAL-") for i in ids) or str(hit.get("title") or "").lower().startswith("malicious")
+
+
+def _sc_osv_eco(eco):
+    return {"npm": "npm", "pypi": "PyPI"}.get(eco)
+
+
+def _sc_osv_names(eco, name):
+    if eco != "pypi":
+        return [name]
+    n = sc_norm_py(name)
+    return list(dict.fromkeys([n, n.replace("-", "_"), n.replace("-", ".")]))
+
+
+class MCPSupplyChain:
+    """Phase 1 of MCP supply-chain trust. process() is called by the AI-surface collector with each server's
+    inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
+    and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE."""
+
+    def __init__(self, enabled=True, lookups=True, cooldown_hours=SC_COOLDOWN_HOURS, state_file=SC_STATE_FILE,
+                 osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None):
+        self.enabled = enabled
+        self.lookups = lookups
+        self.cli_cooldown = cooldown_hours
+        self.state_file = state_file
+        self.osv = osv
+        self.fetch = fetch or sc_http_get
+        self.cert_fetch = cert_fetch or sc_default_cert_fetch
+        self.run_cmd = run_cmd
+        self.is_isolated = is_isolated or (lambda: False)
+        self.clock = clock or time.time
+        self.lock = threading.Lock()
+        self.items = {}
+        self.last = {"servers": 0, "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
+                     "changed": 0, "ts": None}
+        self.state = self._load()
+
+    # -- persistence --
+    def _load(self):
+        d = _sc_json(self.state_file, 64 * 1024 * 1024) if self.state_file else None
+        d = d if isinstance(d, dict) else {}
+        for k in ("servers", "published", "remote"):
+            d.setdefault(k, {})
+        d.setdefault("targets", {"ts": 0, "names": {}})
+        return d
+
+    def _save(self):
+        if not self.state_file:
+            return
+        tmp = self.state_file + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.state, f, separators=(",", ":"))
+            os.replace(tmp, self.state_file)
+        except OSError:
+            pass
+
+    def cooldown_hours(self):
+        v = self.state.get("cooldown_hours")
+        return int(v) if isinstance(v, int) and v > 0 else int(self.cli_cooldown)
+
+    def set_cooldown(self, hours):
+        try:
+            h = int(hours)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "hours must be a whole number"}
+        if not 1 <= h <= 24 * 90:
+            return {"ok": False, "error": "hours must be between 1 and 2160"}
+        with self.lock:
+            self.state["cooldown_hours"] = h
+            self._save()
+        return {"ok": True, "cooldown_hours": h}
+
+    # -- outbound lookups --
+    def _isolated(self):
+        try:
+            return bool(self.is_isolated())
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _lookups_ok(self):
+        return bool(self.enabled and self.lookups and not self._isolated())
+
+    def targets(self):
+        names = {k: set(v) for k, v in SC_KNOWN_MCP.items()}
+        for eco, extra in (self.state["targets"].get("names") or {}).items():
+            names.setdefault(eco, set()).update(extra)
+        return names
+
+    def refresh_targets(self, now):
+        """Add trusted publishers' packages from the MCP Registry to the typosquat targets, once a day."""
+        if now - float(self.state["targets"].get("ts") or 0) < SC_LOOKUP_TTL:
+            return
+        got, ok = {}, False
+        for ns in SC_TRUSTED_NAMESPACES:
+            url = SC_MCP_REGISTRY + "?" + urllib.parse.urlencode({"search": ns, "version": "latest", "limit": 100})
+            try:
+                data = json.loads(self.fetch(url).decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                continue
+            ok = True
+            for x in data.get("servers") or []:
+                srv = (x or {}).get("server") or {}
+                if not str(srv.get("name") or "").startswith(ns + "/"):
+                    continue                       # search matches substrings; keep the exact namespace
+                for p in srv.get("packages") or []:
+                    eco = SC_REGISTRY_TYPES.get(str(p.get("registryType") or "").lower())
+                    ident = str(p.get("identifier") or "")
+                    if eco and ident:
+                        got.setdefault(eco, set()).add(sc_image_ref(ident)[0] if eco == "oci" else ident)
+        if ok:
+            self.state["targets"] = {"ts": now, "names": {k: sorted(v) for k, v in got.items()}}
+
+    def published_at(self, eco, name, version, budget):
+        """ISO publish time of a public package version, cached for good (it never changes)."""
+        key = "%s|%s|%s" % (eco, name, version)
+        if key in self.state["published"]:
+            return self.state["published"][key]
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        when = None
+        try:
+            if eco == "npm":
+                doc = json.loads(self.fetch(SC_NPM_REGISTRY + urllib.parse.quote(name, safe="@")).decode("utf-8", "replace"))
+                when = ((doc or {}).get("time") or {}).get(version)
+            elif eco == "pypi":
+                doc = json.loads(self.fetch(SC_PYPI_JSON % (urllib.parse.quote(name), urllib.parse.quote(version)))
+                                 .decode("utf-8", "replace"))
+                times = sorted(str(u.get("upload_time_iso_8601") or "") for u in (doc or {}).get("urls") or []
+                               if u.get("upload_time_iso_8601"))
+                when = times[0] if times else None
+        except Exception:  # noqa: BLE001
+            return None
+        self.state["published"][key] = when
+        return when
+
+    # -- per server --
+    @staticmethod
+    def server_key(rec):
+        return "%s|%s|%s" % (rec.get("client") or "", rec.get("name") or "", rec.get("source") or "")
+
+    def resolve(self, sdef, home, budget, now):
+        launch = sc_launch(sdef)
+        kind = launch["kind"]
+        if kind == "npm":
+            name, want = sc_npm_spec(launch.get("spec"))
+            if not name:
+                return {"state": "unresolvable", "ecosystem": "npm", "name": str(launch.get("spec") or ""),
+                        "note": "not a registry package (path, URL or git spec)", "launcher": launch.get("fetcher")}
+            r = sc_resolve_npm(name, want, home)
+            r.update(launcher=launch.get("fetcher"), requested=want, pinned=sc_pinned("npm", want))
+            return r
+        if kind == "pypi":
+            name, want = sc_py_spec(launch.get("spec"))
+            if not name:
+                return {"state": "unresolvable", "ecosystem": "pypi", "name": str(launch.get("spec") or ""),
+                        "note": "not a registry package (path, URL or git spec)", "launcher": launch.get("fetcher")}
+            r = sc_resolve_pypi(name, want, home, launch.get("custom_index"))
+            r.update(launcher=launch.get("fetcher"), requested=want, pinned=sc_pinned("pypi", want))
+            return r
+        if kind == "docker":
+            r = sc_resolve_docker(launch.get("image"), launch.get("runtime"), home, self.run_cmd)
+            r["launcher"] = launch.get("runtime")
+            return r
+        if kind == "script":
+            r = sc_resolve_script(launch.get("path"), sdef, home)
+            r["launcher"] = launch.get("interpreter")
+            return r
+        if kind == "binary":
+            return sc_resolve_binary(launch.get("path"), home)
+        if kind == "remote":
+            host = urllib.parse.urlsplit(str(launch.get("url") or "")).hostname or ""
+            cached = self.state["remote"].get(host)
+            if cached and now - float(cached.get("ts") or 0) < SC_LOOKUP_TTL:
+                return dict(cached["res"])
+            if host and self._lookups_ok() and budget[0] > 0:
+                budget[0] -= 1
+                r = sc_resolve_remote(launch.get("url"), self.cert_fetch)
+                if r.get("cert_sha256"):
+                    self.state["remote"][host] = {"ts": now, "res": r}
+                return r
+            if cached:
+                return dict(cached["res"])
+            r = sc_resolve_remote(launch.get("url"), None)
+            r["note"] = "certificate not read (lookups are off or the host is isolated)"
+            return r
+        if kind == "module":
+            return {"state": "unresolvable", "ecosystem": "python-module", "name": launch.get("module") or "",
+                    "note": "python -m: the module's environment is not known from the config"}
+        return {"state": "unresolvable", "ecosystem": "unknown", "name": "", "note": "launcher not recognized"}
+
+    @staticmethod
+    def _snapshot(res):
+        """The part of a resolution the change watch compares."""
+        g = res.get("git") or {}
+        return {"ecosystem": res.get("ecosystem"), "name": res.get("name"), "version": res.get("version") or "",
+                "artifact": res.get("artifact") or "", "tree_sha256": res.get("tree_sha256") or "",
+                "tree_names": sorted({t["name"] for t in res.get("tree") or []})[:3000],
+                "commit": g.get("commit") or "", "forced_ts": max([f["ts"] for f in g.get("forced") or []] or [0]),
+                "issuer_o": (res.get("issuer") or {}).get("O") or "",
+                "issuer_cn": (res.get("issuer") or {}).get("CN") or ""}
+
+    def _changes(self, old, new, now):
+        """Change events between two snapshots of the same server."""
+        out = []
+        if old.get("ecosystem") != new.get("ecosystem") or old.get("name") != new.get("name"):
+            out.append({"kind": "identity", "from": "%s %s" % (old.get("ecosystem"), old.get("name")),
+                        "to": "%s %s" % (new.get("ecosystem"), new.get("name"))})
+            return out
+        if new["version"] and old.get("version") and new["version"] != old["version"] \
+                and new["ecosystem"] in ("npm", "pypi", "oci", "git"):
+            added = sorted(set(new["tree_names"]) - set(old.get("tree_names") or []))
+            out.append({"kind": "version" if new["ecosystem"] != "git" else "commit",
+                        "from": old["version"], "to": new["version"], "added_deps": added[:20],
+                        "added_count": len(added)})
+        elif new["artifact"] and old.get("artifact") and new["artifact"] != old["artifact"] \
+                and new["ecosystem"] != "remote":           # certificates rotate; the issuer is compared below
+            same_ver = new["ecosystem"] in ("npm", "pypi") and new["version"] == old.get("version")
+            out.append({"kind": "republished" if same_ver else "content", "from": old["artifact"][:24],
+                        "to": new["artifact"][:24], "version": new["version"]})
+        if new["forced_ts"] and new["forced_ts"] > int(old.get("forced_ts") or 0):
+            out.append({"kind": "git-rewritten", "to": new["commit"][:12], "when": new["forced_ts"]})
+        if new["ecosystem"] == "remote" and old.get("issuer_o") is not None and new["issuer_o"] \
+                and old.get("issuer_o") and new["issuer_o"] != old["issuer_o"]:
+            out.append({"kind": "remote-issuer", "from": old["issuer_o"], "to": new["issuer_o"]})
+        for c in out:
+            c["ts"] = int(now)
+        return out
+
+    def process(self, entries, home, procs=None):
+        """entries: [(inventory record, raw server definition)]. Adds rec['supply']; returns the findings."""
+        if not self.enabled:
+            return {}
+        now = self.clock()
+        lookups = self._lookups_ok()
+        budget = [SC_LOOKUPS_PER_CYCLE if lookups else 0]
+        with self.lock:
+            if lookups:
+                self.refresh_targets(now)
+            targets = self.targets()
+            resolved = []
+            for rec, sdef in entries:
+                try:
+                    res = self.resolve(sdef, home, budget, now)
+                except Exception as e:  # noqa: BLE001
+                    res = {"state": "unresolvable", "ecosystem": "unknown", "name": "", "note": str(e)[:120]}
+                if res.get("tree"):
+                    res["tree_sha256"] = _sc_tree_digest("%s@%s %s" % (t["name"], t["version"], t["integrity"])
+                                                         for t in res["tree"])
+                resolved.append((rec, res))
+            # Malicious-package intelligence, offline: every name in every tree joins the OSV index.
+            osv = self.osv if (self.osv is not None and getattr(self.osv, "enabled", False)) else None
+            wanted = []
+            for _, res in resolved:
+                oe = _sc_osv_eco(res.get("ecosystem"))
+                if oe and res.get("state") == "ok":
+                    for pname in [res["name"]] + [t["name"] for t in res.get("tree") or []]:
+                        wanted += [{"ecosystem": oe, "name": x} for x in _sc_osv_names(res["ecosystem"], pname)]
+            if osv is not None and wanted:
+                try:
+                    # the archive holds every advisory and reveals nothing about this host; only isolation stops it
+                    osv.set_extra("mcp", wanted, fetch=not self._isolated())
+                except Exception:  # noqa: BLE001
+                    pass
+            servers = self.state["servers"]
+            live = set()
+            findings = {}
+            counts = {"servers": len(resolved), "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
+                      "changed": 0}
+            for rec, res in resolved:
+                key = self.server_key(rec)
+                live.add(key)
+                st = servers.setdefault(key, {"first_seen": int(now), "changes": []})
+                counts["resolved" if res.get("state") == "ok" else "pending"] += 1
+                eco, name, ver = res.get("ecosystem"), res.get("name") or "", res.get("version") or ""
+                # intelligence
+                mal, vulns = [], 0
+                oe = _sc_osv_eco(eco)
+                if osv is not None and oe and res.get("state") == "ok":
+                    members = [(name, ver, True)] + [(t["name"], t["version"], False) for t in res.get("tree") or []
+                                                     if t["name"] != name]
+                    for pname, pver, top in members:
+                        hits, seen_ids = [], set()
+                        for alias in (_sc_osv_names(eco, pname) if pver else []):
+                            try:
+                                got = osv.match(oe, alias, pver)
+                            except Exception:  # noqa: BLE001
+                                got = []
+                            hits += [h for h in got if h.get("id") not in seen_ids]
+                            seen_ids |= {h.get("id") for h in got}
+                        for h in hits:
+                            if sc_is_malicious(h):
+                                mal.append({"package": pname, "version": pver, "id": h.get("id"),
+                                            "dependency": not top})
+                            elif top:
+                                vulns += 1
+                squat = sc_typosquat(eco, name, targets.get(eco, ())) if eco in ("npm", "pypi", "oci") and name else None
+                osv_ready = bool(osv is not None and oe and oe in (getattr(osv, "_idx", {}) or {}))
+                # change watch (first sight learns; an unresolved pass keeps the last baseline)
+                if res.get("state") == "ok" and not (eco == "remote" and not res.get("cert_sha256")):
+                    snap = self._snapshot(res)
+                    if st.get("base"):
+                        for c in self._changes(st["base"], snap, now):
+                            if c["kind"] == "version" and eco in ("npm", "pypi") and res.get("public"):
+                                when = self.published_at(eco, name, c["to"], budget)
+                                c["published_at"] = when
+                                age = _sc_age_hours(when, now)
+                                c["age_hours"] = None if age is None else round(age, 1)
+                            st["changes"] = (st.get("changes") or [])[-49:] + [c]
+                    elif eco in ("npm", "pypi") and res.get("public") and ver and lookups:
+                        self.published_at(eco, name, ver, budget)   # show the running version's age
+                    st["base"] = snap
+                st["last_seen"] = int(now)
+                running = _sc_running(res, procs)
+                pub = self.state["published"].get("%s|%s|%s" % (eco, name, ver)) if ver else None
+                recent = [c for c in st.get("changes") or [] if now - c.get("ts", 0) <= SC_CHANGE_WINDOW]
+                supply = {k: res.get(k) for k in ("state", "ecosystem", "name", "version", "pinned", "launcher",
+                                                  "requested", "artifact", "note", "public", "host", "issuer",
+                                                  "cert_sha256", "path", "digests", "private_hosts")
+                          if res.get(k) not in (None, "", [])}
+                if res.get("tree") is not None:
+                    supply["tree_size"] = len(res.get("tree") or [])
+                if res.get("tree_sha256"):
+                    supply["tree_sha256"] = res["tree_sha256"]
+                if res.get("git"):
+                    g = res["git"]
+                    supply["git"] = {"remote": g.get("remote"), "ref": g.get("ref"), "commit": g.get("commit"),
+                                     "forced": g.get("forced")}
+                supply.update(malicious=mal, vulns=vulns, typosquat_of=squat, published_at=pub,
+                              age_hours=_sc_age_hours(pub, now), running=running, osv_ready=osv_ready,
+                              changes=list(reversed(st.get("changes") or []))[:10], changed_recently=bool(recent))
+                rec["supply"] = supply
+                counts["malicious"] += 1 if mal else 0
+                counts["typosquats"] += 1 if squat else 0
+                counts["changed"] += 1 if recent else 0
+                findings.update(self._findings(rec, supply, recent))
+            for k in list(servers):
+                if k not in live and now - float(servers[k].get("last_seen") or 0) > 30 * 86400:
+                    del servers[k]            # gone from every config for a month
+            self.items = findings
+            self.last = dict(counts, ts=int(now))
+            self._save()
+            return dict(findings)
+
+    def _findings(self, rec, s, recent):
+        out = {}
+        ident = "%s|%s|%s" % (rec.get("client"), rec.get("name"), rec.get("source"))
+        tag = "ai:mcpsc:" + hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
+        base = {"source": "MCP supply chain", "category": "ai-mcp", "server": rec.get("name"),
+                "client": rec.get("client"), "path": rec.get("source"), "scope": rec.get("scope"),
+                "ecosystem": s.get("ecosystem"), "package": s.get("name"), "version": s.get("version"),
+                "pinned": s.get("pinned")}
+        who = "%s (%s)" % (rec.get("name"), rec.get("client"))
+
+        def add(suffix, label, score, mitre, text, extra, sev=None):
+            n = {"id": "%s:%s" % (tag, suffix), "type": "ai-mcp", "label": label, "score": score,
+                 "severity": sev or severity_for(score), "reasons": [reason(text, mitre, score)],
+                 "detail": dict(base, **extra)}
+            out[n["id"]] = n
+
+        if s.get("malicious"):
+            ids = sorted({m["id"] for m in s["malicious"]})
+            pk = sorted({"%s@%s%s" % (m["package"], m["version"], " (dependency)" if m["dependency"] else "")
+                         for m in s["malicious"]})
+            run = s.get("running")
+            add("malicious", "Known-malicious package in MCP server: " + who, 95 if run else 80, "T1195.001",
+                "OSV lists %s as malicious (%s). This MCP server %s it under an AI agent. Remove the server "
+                "and treat any credential the agent could reach as exposed." % (", ".join(pk), ", ".join(ids),
+                                                                                  "is running" if run else "runs"),
+                {"finding": "mcp-malicious-package", "advisories": ids, "packages": pk, "running": bool(run)},
+                sev="critical" if run else None)
+        if s.get("typosquat_of"):
+            add("typosquat", "MCP package name imitates %s: %s" % (s["typosquat_of"], who), 55, "T1195.001",
+                "%s is one or two characters away from, or a re-scoped copy of, the well-known %s. Typosquats "
+                "are a common way to get malicious code run by an agent. Check the publisher before trusting it."
+                % (s.get("name"), s["typosquat_of"]),
+                {"finding": "mcp-typosquat", "imitates": s["typosquat_of"]})
+        cool = self.cooldown_hours()
+        last = max([c.get("ts", 0) for c in recent] or [0])
+        for c in [c for c in recent if c.get("ts", 0) == last]:   # everything the latest pass saw
+            if c["kind"] in ("version", "commit", "content"):
+                young = c.get("age_hours") is not None and c["age_hours"] < cool
+                score = 50 if young else 20
+                more = ""
+                if c.get("added_count"):
+                    more = " The update added %d dependenc%s: %s." % (
+                        c["added_count"], "y" if c["added_count"] == 1 else "ies", ", ".join(c.get("added_deps") or []))
+                if young:
+                    more += " This version was published %.0f hours before it arrived, inside the %d-hour " \
+                            "cool-down window when most malicious releases are still undiscovered." % (c["age_hours"], cool)
+                add("changed:%d" % c["ts"], "MCP server code changed: " + who, score, "T1195.002",
+                    "The code behind this MCP server changed (%s → %s).%s Unpinned servers pick up every new "
+                    "release automatically; pin the version you have vetted." % (c.get("from"), c.get("to"), more),
+                    {"finding": "mcp-code-changed", "change": c, "cooldown_hours": cool})
+            elif c["kind"] == "republished":
+                add("republished:%d" % c["ts"], "MCP package republished under the same version: " + who, 75,
+                    "T1195.002",
+                    "Version %s of %s now has different contents than before. npm and PyPI do not allow a "
+                    "version to be replaced, so this points to a tampered cache or mirror." % (c.get("version"), s.get("name")),
+                    {"finding": "mcp-republished", "change": c})
+            elif c["kind"] == "git-rewritten":
+                add("rewritten:%d" % c["ts"], "MCP server's upstream git history was rewritten: " + who, 75,
+                    "T1195.002",
+                    "A fetch force-updated the branch this MCP server runs from (now at %s). Upstream history "
+                    "being rewritten is how a compromised repository slips in changes; review the new commits "
+                    "before the agent runs them." % c.get("to"),
+                    {"finding": "mcp-git-rewritten", "change": c})
+            elif c["kind"] == "remote-issuer":
+                add("issuer:%d" % c["ts"], "Remote MCP server's certificate issuer changed: " + who, 50, "T1557",
+                    "The certificate %s presents is now issued by %s (was %s). Confirm the server did not change "
+                    "hands or get routed somewhere else." % (s.get("host") or s.get("name"), c.get("to"), c.get("from")),
+                    {"finding": "mcp-remote-changed", "change": c})
+        return out
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.items.values())
+
+    def summary(self):
+        with self.lock:
+            osv = self.osv if (self.osv is not None and getattr(self.osv, "enabled", False)) else None
+            idx = (getattr(osv, "_idx", None) or {}) if osv is not None else {}
+            return dict(self.last, enabled=self.enabled, lookups=bool(self.lookups),
+                        lookups_active=self._lookups_ok(), cooldown_hours=self.cooldown_hours(),
+                        targets=sum(len(v) for v in self.targets().values()),
+                        targets_refreshed=self.state["targets"].get("ts") or None,
+                        osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx})
+
+
+def _sc_age_hours(iso, now):
+    if not iso:
+        return None
+    try:
+        t = calendar.timegm(time.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+    return max(0.0, (now - t) / 3600.0)
+
+
+def _sc_running(res, procs):
+    """True when a running process command line names this server's code."""
+    if not procs:
+        return False
+    eco, name = res.get("ecosystem"), res.get("name") or ""
+    needles = []
+    if eco == "npm" and name:
+        needles = ["node_modules/" + name + "/", "_npx", name]
+    elif eco == "pypi" and name:
+        needles = [name, sc_norm_py(name).replace("-", "_")]
+    elif res.get("path"):
+        needles = [res["path"]]
+    elif eco == "oci" and name:
+        needles = [name]
+    needles = [n for n in needles if n and len(n) >= 4 and n != "_npx"] or []
+    if not needles:
+        return False
+    for p in (procs.values() if isinstance(procs, dict) else procs):
+        cl = str((p or {}).get("cmdline") or "")
+        if any(n in cl for n in needles):
+            return True
+    return False
+# <<< mcp supply chain
+
+
 class AISurfaceCollector:
     """Read-only inventory of the host's AI surface — agent CLIs, local LLM runtimes, MCP
     servers, and agent instruction files — plus a best-effort LLM-egress baseline. Mirrors
@@ -10558,9 +11818,10 @@ class AISurfaceCollector:
 
     def __init__(self, enabled=True, interval=600, endpoints=None, context_roots=None,
                  baseline_file=AI_SURFACE_BASELINE_FILE, history=None,
-                 policy_file=AGENT_ACCESS_POLICY_FILE):
+                 policy_file=AGENT_ACCESS_POLICY_FILE, supply=None):
         self.enabled = enabled
         self.interval = max(60, interval)
+        self.supply = supply              # MCPSupplyChain (optional): resolves each MCP server to its code
         self.endpoints = endpoints        # LLMEndpointFeed (optional)
         self.history = history            # HistoryDB (optional) — P3 uses dns_events for IP→domain
         self.policy_file = policy_file    # P6 operator policy (optional); reloaded each scan
@@ -11026,7 +12287,7 @@ class AISurfaceCollector:
         return sorted(found.values(), key=lambda r: r["name"].lower())
 
     # -- C3: MCP servers (read-only parse; env KEY NAMES only, url HOST only) --
-    def _gather_mcp(self):
+    def _gather_mcp(self, raw=None):
         servers = []
         for path, client, scope in _mcp_config_paths():
             if not os.path.isfile(path):
@@ -11049,7 +12310,10 @@ class AISurfaceCollector:
                 for sname, sdef in block.items():
                     if not isinstance(sdef, dict):
                         continue
-                    servers.append(self._mcp_record(sname, sdef, client, scope, path, writable))
+                    rec = self._mcp_record(sname, sdef, client, scope, path, writable)
+                    servers.append(rec)
+                    if raw is not None:
+                        raw.append((rec, sdef))   # in memory for this scan only (args/env can hold tokens)
         return servers
 
     def _mcp_record(self, sname, sdef, client, scope, path, writable):
@@ -11211,7 +12475,8 @@ class AISurfaceCollector:
         runtimes = self._gather_runtimes(procs, net)
         offensive = self._gather_offensive(procs, net)
         skills = ai_skill_inventory(_ai_home(), _ai_project_roots() + list(self.extra_roots))
-        mcp = self._gather_mcp()
+        mcp_raw = []
+        mcp = self._gather_mcp(mcp_raw) if self.supply is not None else self._gather_mcp()
         context = self._gather_context()
         nhi = self._annotate_scopes(self._gather_nhi(mcp))
         # the AI inventory is the allow-list for the egress baseline: a catalogued agent/runtime/
@@ -11594,7 +12859,19 @@ class AISurfaceCollector:
                      "client": k["client"], "path": k["path"], "sha256": k.get("sha256", ""), "hidden": h})
                 items[n["id"]] = n
 
+        # MCP supply-chain trust (Phase 1): resolve each server to the code that runs, check it against
+        # malicious-package intelligence and lookalike names, and watch it for changes.
+        supply = {"enabled": False}
+        if self.supply is not None and self.supply.enabled:
+            try:
+                items.update(self.supply.process(mcp_raw, _ai_home(), procs))
+            except Exception as e:  # noqa: BLE001
+                print("[!] MCP supply-chain check failed: %s" % e, file=sys.stderr)
+            supply = self.supply.summary()
+        mcp_raw.clear()
+
         inv = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "supply_chain": supply,
                "agents": agents, "runtimes": runtimes, "offensive": offensive, "mcp": mcp,
                "skills": skills,
                "context": context, "egress": egress, "nhi": nhi, "access": access, "dest": dest,
@@ -11611,6 +12888,9 @@ class AISurfaceCollector:
                           "hidden_instructions": sum(1 for c in context if c.get("hidden")),
                           "changed_context": sum(1 for c in context if c.get("changed")),
                           "new_mcp": sum(1 for s in mcp if s.get("new_since_baseline")),
+                          "mcp_malicious": sum(1 for s in mcp if (s.get("supply") or {}).get("malicious")),
+                          "mcp_typosquats": sum(1 for s in mcp if (s.get("supply") or {}).get("typosquat_of")),
+                          "mcp_changed": sum(1 for s in mcp if (s.get("supply") or {}).get("changed_recently")),
                           "exposed_identities": sum(1 for r in nhi if r.get("path") and (r.get("writable")
                                                     or (r.get("secret_bearing") and r.get("world_readable")))),
                           "new_identities": sum(1 for r in nhi if r.get("new_since_baseline")),
@@ -23082,7 +24362,8 @@ def recommend_response(n):
                    "Move the file to a locked quarantine folder (reversible) rather than deleting it.")
     # An untrusted MCP server (reached over the network, or fetched-and-run on each launch): pull its
     # one entry out of the config — reversibly — so the agent stops launching it, pending review.
-    if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp") \
+    if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp", "mcp-malicious-package",
+                                              "mcp-typosquat", "mcp-republished", "mcp-git-rewritten") \
             and d.get("path") and d.get("server"):
         return rec("quarantine_mcp",
                    {"path": d["path"], "server": d["server"], "client": d.get("client")},
@@ -29717,6 +30998,10 @@ def make_handler(cache):
                 ais = getattr(cache, "ai_surface", None)
                 geo = cache.enrich.geo if cache.enrich else None   # geo-enrich egress raddrs (offline)
                 self._send_json(ais.detail(geo=geo) if ais else {"enabled": False})
+            elif path == "/api/mcp-supply-chain":
+                # MCP supply-chain trust: settings and counts. The per-server detail rides /api/ai-surface.
+                sc = getattr(cache, "supply_chain", None)
+                self._send_json(sc.summary() if sc else {"enabled": False})
             elif path == "/api/agent-access-summary":
                 # P5: Agent Access Audit COUNTS + scored findings only (no raw identity inventory). This
                 # is the fleet-relay surface; the full NHI/access/dest lists stay on-host in /api/ai-surface.
@@ -30324,6 +31609,23 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "vulnerability scanning disabled"}, status=400)
                 else:
                     self._send_json(vs.set_remediation(sig, status, note=note, by=by))
+            elif u.path == "/api/mcp-supply-chain":
+                # Cool-down window for MCP updates. On the Mesh write whitelist so a site can set its own;
+                # the endpoint keeps the value and applies it without any server.
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_c = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+                try:
+                    payload = json.loads(raw_c) if raw_c else {}
+                except ValueError:
+                    payload = {}
+                sc = getattr(cache, "supply_chain", None)
+                if not sc:
+                    res = {"ok": False, "error": "MCP supply-chain checks unavailable"}
+                elif not isinstance(payload, dict) or "cooldown_hours" not in payload:
+                    res = {"ok": False, "error": "nothing to change"}
+                else:
+                    res = sc.set_cooldown(payload.get("cooldown_hours"))
+                self._send_json(res, status=200 if res.get("ok") else 400)
             elif u.path == "/api/pqc-probe":
                 # The one switch for ALL outbound PQC activity (probes, cert name-learning, DNS lookups).
                 # On the Mesh write whitelist: the Mesh is the authority for a managed host. Turning it ON
@@ -32306,7 +33608,7 @@ class MeshReporter:
                       "/api/alert-history", "/api/ai-analysis", "/api/health", "/api/sensors",
                       "/api/export", "/api/ioc-feeds", "/api/geoip", "/api/respond", "/api/ai",
                       "/api/auth-map", "/api/vulns",
-                      "/api/ai-surface", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc", "/api/cbom", "/api/shirudo",
+                      "/api/ai-surface", "/api/mcp-supply-chain", "/api/ai-audit-summary", "/api/ai-sessions", "/api/dns", "/api/pqc", "/api/cbom", "/api/shirudo",
                       "/api/agent-access-summary"}   # + AI surface, AI-audit COUNTS (never /api/ai-audit excerpts), AI SESSION forensics (full, operator monitoring), DNS status/recent & Agent-Access counts
     VIEW_MAX_BYTES = 6 * 1024 * 1024          # cap a relayed view body (stays under the mesh ingest cap)
     # POST endpoints the mesh may drive on demand for REMOTE MANAGEMENT — only when the operator opted
@@ -32317,7 +33619,8 @@ class MeshReporter:
     WRITE_WHITELIST = {"/api/decoys", "/api/triage", "/api/triage-bulk", "/api/incidents", "/api/incidents-bulk", "/api/incident-members", "/api/incident-note", "/api/export",
                        "/api/ioc-feeds", "/api/ioc-key", "/api/geoip", "/api/ai-config", "/api/ai-key",
                        "/api/notify", "/api/rules", "/api/rules-test", "/api/suppressions", "/api/respond",
-                       "/api/detection-fidelity/accept", "/api/vulns", "/api/pqc-probe"}   # + response posture + vuln remediation
+                       "/api/detection-fidelity/accept", "/api/vulns", "/api/pqc-probe",
+                       "/api/mcp-supply-chain"}   # + response posture + vuln remediation
 
     def __init__(self, cache, secrets=None, settings_file=None):
         self.cache = cache
@@ -33850,7 +35153,7 @@ SERVICE_STATE_FILES = (
     "ai-settings.json", "alert-lifecycle.json", "alerts.jsonl", "export-settings.json",
     "geoip-db.csv.gz", "geoip-settings.json", "incidents.json", "ioc-cache.json",
     "ioc-custom-feeds.json", "ioc-feeds.json", "mesh-settings.json", "ntfy-settings.json",
-    "persist-baseline.json", "ai-surface-baseline.json", "response-audit.log", "response-playbook.json",
+    "persist-baseline.json", "ai-surface-baseline.json", "mcp-supply-chain.json", "response-audit.log", "response-playbook.json",
     "response-settings.json", "response-state.json", "rules.json", "shell-baseline.json",
     "suppressions.json", "tcc-baseline.json", "triage.json", "update-check.json", "vt-cache.json",
     "vt-settings.json", "vt-usage.json", "vr-client.config.yaml", "vr-client.writeback.yaml",
@@ -35890,6 +37193,15 @@ def main():
     ap.add_argument("--no-ai-surface", action="store_true",
                     help="disable the AI-surface inventory (agent CLIs, LLM runtimes, MCP servers, "
                          "instruction files + LLM-egress baseline)")
+    ap.add_argument("--no-supply-chain", action="store_true",
+                    help="disable MCP supply-chain checks (resolving each MCP server to its code, malicious-"
+                         "package and lookalike-name checks, change watch)")
+    ap.add_argument("--no-supply-chain-lookups", action="store_true",
+                    help="MCP supply-chain checks make no lookups of their own: no publish times from npm or "
+                         "PyPI, no MCP Registry names, no remote-server certificates. The offline OSV archive "
+                         "still downloads, as for vulnerability scanning; it sends nothing about this host")
+    ap.add_argument("--supply-chain-cooldown-hours", type=int, default=SC_COOLDOWN_HOURS, metavar="HOURS",
+                    help="an MCP update younger than this weighs more (default %d)" % SC_COOLDOWN_HOURS)
     ap.add_argument("--ai-surface-interval", type=int, default=600,
                     help="seconds between AI-surface inventory scans (default 600)")
     ap.add_argument("--ai-context-dir", action="append", default=[], metavar="DIR",
@@ -36184,7 +37496,10 @@ def main():
         feed_url=args.llm_endpoint_feed_url or None,
         cache_file=os.path.join(HERE, "llm-endpoints.json"))
     llm_endpoints.start()
-    aisurf = AISurfaceCollector(enabled=not args.no_ai_surface,
+    supply = MCPSupplyChain(enabled=not args.no_supply_chain, lookups=not args.no_supply_chain_lookups,
+                            cooldown_hours=args.supply_chain_cooldown_hours,
+                            is_isolated=lambda: True)    # no lookups until the Responder has loaded its state
+    aisurf = AISurfaceCollector(enabled=not args.no_ai_surface, supply=supply,
                                 interval=args.ai_surface_interval, endpoints=llm_endpoints,
                                 context_roots=tuple(args.ai_context_dir or ()), history=history)
     aisurf.start()
@@ -36232,6 +37547,7 @@ def main():
     # but only if the user's launch_policy is "restore" (default "scouting" = always boot read-only).
     responder = Responder(locked=args.no_response, vr=vr, triage=triage, lifecycle=lifecycle, ai=ai,
                           launch_policy=args.launch_policy)
+    supply.is_isolated = lambda: bool((getattr(responder, "isolation", None) or {}).get("active"))
     if not args.no_response and args.auto_response is not None:   # explicit CLI override only
         responder.set_auto_mode(args.auto_response)
     if not args.no_response and args.ai_auto is not None:
@@ -36296,6 +37612,12 @@ def main():
                               dpkg_index=getattr(fs_sig, "dpkg", None),
                               alert_severity=args.vuln_alert_severity, on_alert=_vuln_on_alert,
                               kev=cache.kev, ia=cache.ia)
+    # Malicious-package checks for MCP servers share the scanner's offline OSV index, or keep their own.
+    sc_osv = cache.vulns.osv
+    if not (sc_osv.enabled and sc_osv.mode != "off"):
+        sc_osv = OSVFeeds(enabled=supply.enabled, interval=86400, ecosystems="auto")
+    supply.osv = sc_osv
+    cache.supply_chain = supply
     cache.vulns.start()
     cache.advisories = AdvisoryHunts()   # curated, dismissable advisory hunts (top of the Hunt tab)
     cache.assess = CompromiseAssessment(vr, responder=responder)   # on-demand local compromise-assessment sweep (VQL)

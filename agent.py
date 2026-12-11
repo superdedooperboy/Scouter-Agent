@@ -12022,7 +12022,7 @@ class MCPSupplyChain:
                 continue
             who = ev.get("by")
             where = _sc_home_rel(ev["root"], home)
-            cmd = _sc_home_cmd(ev.get("cmd"), home)
+            cmd = _sc_home_cmd(ev.get("cmd"), home)[:200]     # shortened first, so a long home path costs nothing
             age = ev.get("age_hours")
             when = ("%d h" % round(age)) if age is not None and age < 48 else ("%d days" % round((age or 0) / 24))
             add("%s|%s|%s" % (ev["root"], ev["name"], ev["version"]), "young",
@@ -13085,7 +13085,7 @@ def sc_install_events(execs, procs):
             except Exception:  # noqa: BLE001
                 agent = None
         out.append({"ts": p.get("ts"), "ecosystem": hit[0], "packages": hit[1], "agent": agent,
-                    "cmd": re.sub(r"(?i)(://)[^/@\s]+@", r"\1", str(p.get("cmdline") or ""))[:200]})
+                    "cmd": re.sub(r"(?i)(://)[^/@\s]+@", r"\1", str(p.get("cmdline") or ""))[:500]})
     return out
 
 

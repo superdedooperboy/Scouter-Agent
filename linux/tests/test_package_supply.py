@@ -243,6 +243,21 @@ class Installs(Base):
         self.assertNotIn(self.home, json.dumps(n))
         self.assertIn(self.home, sc.state["survey"]["events"][-1]["cmd"])     # the host's own record keeps it
 
+    def test_a_long_home_path_does_not_cut_the_command(self):
+        self.home = os.path.join(self.tmp.name, "h" * 160)
+        self.nvm = os.path.join(self.home, ".nvm", "versions", "node", "v22.1.0", "lib", "node_modules")
+        npm_pkg(self.nvm, "base-tool", "1.0.0")
+        sc = self.sc()
+        self.survey(sc)
+        npm_pkg(self.nvm, "@scope/fresh-pkg", "0.1.0")
+        self.published(sc, "npm", "@scope/fresh-pkg", "0.1.0", hours_ago=6)
+        t = sc.clock()
+        npm = os.path.join(self.home, ".nvm", "versions", "node", "v22.1.0", "bin", "npm")
+        hist = FakeHistory([{"pid": 12, "ppid": 1, "exe": npm, "cmdline": "%s install -g @scope/fresh-pkg" % npm,
+                             "ts": t - 58}])
+        n = [x for x in self.survey(sc, history=hist).values() if x["detail"]["finding"] == "pkg-young-install"][0]
+        self.assertEqual(n["detail"]["command"], "~/.nvm/versions/node/v22.1.0/bin/npm install -g @scope/fresh-pkg")
+
     def test_a_fresh_release_installed_by_hand_is_a_low_note(self):
         sc = self.sc()
         self.survey(sc)

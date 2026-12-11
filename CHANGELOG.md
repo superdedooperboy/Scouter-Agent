@@ -366,6 +366,29 @@ agents, versioned independently.
   - Saving the policy starts a rescan at once rather than waiting for the next 10-minute pass.
   - The Linux console's response panel now offers the MCP actions (quarantine, restore, pin and
     unpin) on MCP findings, as the macOS console does.
+- **MCP supply-chain trust, part 5: the same checks beyond MCPs.** Both agents, on the endpoint,
+  read from disk only (nothing is run).
+  - Every global and per-user package folder is surveyed: npm, nvm, fnm, asdf, volta, n, bun and
+    pnpm roots, Python user and system sites, and pipx and uv tool environments. Each npm package's
+    nested tree is read and cached until its folder changes.
+  - New finding *Known-malicious package installed* (T1195.001): an OSV `MAL-` match anywhere in a
+    tree, from the same offline index as the MCP checks. High, or critical while a process runs
+    from the package.
+  - Installs and updates are watched. Each one is matched to the install command that put it on
+    disk and to the coding agent that ran it, by ancestry (from the endpoint sensor's exec history
+    and the live process list). New finding *Package published inside the cool-down window* (T1195.002):
+    low when installed by hand, medium when a coding agent ran the install. Publish times come
+    from npm and PyPI only when lookups are on, and never for a private registry or index.
+  - Git checkouts of tools in the usual project folders (`~/src`, `~/code`, `~/projects`,
+    `~/Developer`, `~/tools` and others, plus `/opt`) are watched without running git. New findings
+    *Upstream history rewritten for a cloned tool* (a force-push of the default branch fetched here;
+    medium, high while it runs) and *Cloned tool now pulls from a different origin* (medium). Rewrites
+    of other branches and ordinary new commits are recorded without a finding.
+  - The AI Surface has a *Packages & cloned tools* section with counts and the full inventory:
+    package folders, installs with the agent and command, and checkouts with their origin. The
+    inventory is served at `/api/package-supply` to this console only; `/api/ai-surface` carries
+    counts, so a managing server sees the counts and the findings.
+  - `--no-package-supply` turns this part off; `--no-supply-chain` turns off all of it.
 
 ### Changed
 

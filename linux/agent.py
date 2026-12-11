@@ -589,6 +589,7 @@ RULE_FIELD_HINTS = {
     "ai-agent": ["name", "cli", "path", "scope", "running"],
     "ai-runtime": ["runtime", "port", "bind", "finding"],
     "ai-mcp": ["server", "client", "finding", "url_host", "command", "package", "scope", "ecosystem", "version"],
+    "ai-package": ["finding", "ecosystem", "package", "version", "root", "agent", "remote", "path"],
     "ai-context": ["path", "client", "finding", "sha256"],
     "ai-egress": ["proc", "provider", "kind", "finding", "raddr", "rport"],
 }
@@ -11766,14 +11767,18 @@ def sc_tag_mcp_findings(findings, packages):
 
 
 class MCPSupplyChain:
-    """MCP supply-chain trust (Phases 1 to 4). process() is called by the AI-surface collector with each server's
+    """MCP supply-chain trust (Phases 1 to 5). process() is called by the AI-surface collector with each server's
     inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
     and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE. observe() (Phase 3)
-    binds running processes to those servers and checks what each one reaches, reads and starts."""
+    binds running processes to those servers and checks what each one reaches, reads and starts. survey() (Phase 5)
+    applies the same checks to the packages installed outside MCP configs and to git checkouts of tools."""
 
     def __init__(self, enabled=True, lookups=True, cooldown_hours=SC_COOLDOWN_HOURS, state_file=SC_STATE_FILE,
-                 osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None, ioc=None):
+                 osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None, ioc=None,
+                 packages=True):
         self.enabled = enabled
+        self.packages = packages           # Phase 5: global / per-user packages and git checkouts of tools
+        self.pkg_items = {}
         self.ioc = ioc                     # IOCFeeds: package and hash indicators from threat feeds
         self.lookups = lookups
         self.cli_cooldown = cooldown_hours
@@ -12505,6 +12510,310 @@ class MCPSupplyChain:
                         osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx},
                         scanned=len(self.state.get("scans") or {}), policy=self.policy_view())
 
+    # -- Phase 5: beyond MCPs --
+    def survey(self, home, procs=None, history=None, git_roots=("/opt",), system=True):
+        """Check the packages installed outside MCP configs and the git checkouts of tools. Returns findings
+        (type ai-package): a known-malicious package anywhere in a global or per-user tree, a package an
+        install put on disk that was published inside the cool-down window (weighed up when a coding agent
+        ran the install), and a tool checkout whose upstream default branch was rewritten or whose origin
+        changed. The full inventory stays on this host (package_inventory)."""
+        if not (self.enabled and self.packages):
+            return {}
+        now = self.clock()
+        lookups = self._lookups_ok()
+        budget = [SC_LOOKUPS_PER_CYCLE if lookups else 0]
+        mbudget = [SC_PKG_MANIFESTS_PER_PASS]
+        with self.lock:
+            sv = self.state.setdefault("survey", {})
+            old_roots = json.loads(json.dumps(sv.get("roots") or {}))
+            old_repos = dict(sv.get("repos") or {})
+            prev_ts = float(sv.get("ts") or 0)
+        execs = []
+        if history is not None and hasattr(history, "recent_execs"):
+            try:
+                execs = history.recent_execs(max(prev_ts - 300, now - 3600) if prev_ts else now - 3600)
+            except Exception:  # noqa: BLE001
+                execs = []
+
+        # 1. inventory, read from disk (a package's tree is re-read only when its folder changed)
+        roots = {}
+        for path, listing in sc_npm_roots(home, system):
+            prior = (old_roots.get(path) or {}).get("tops") or {}
+            named = None
+            if listing:
+                named = set(((_sc_json(listing) or {}).get("dependencies") or {}).keys())
+            entries = {}
+            for d in _sc_pkg_dirs(path):
+                stamp = _sc_stamp(os.path.join(d, "package.json"), os.path.join(d, "node_modules"))
+                rel = os.path.relpath(d, path)
+                was = prior.get(rel)
+                if was and was.get("stamp") == stamp:
+                    entries[rel] = was
+                    continue
+                if mbudget[0] <= 0:
+                    if was:
+                        entries[rel] = was          # out of budget this pass: keep what was read before
+                    continue
+                mbudget[0] -= 1
+                name, ver = _sc_manifest(d)
+                if not (name and ver):
+                    continue
+                top = True if named is None else name in named
+                tree = sc_npm_tree(d, mbudget) if named is None else []
+                entries[rel] = {"n": name, "v": ver, "stamp": stamp, "top": top, "tree": tree}
+            roots[path] = {"eco": "npm", "first": (old_roots.get(path) or {}).get("first") or int(now),
+                           "tops": entries}
+        for site, tool in sc_py_roots(home, system):
+            entries = {}
+            for name, ver in sc_py_dists(site).items():
+                entries[name] = {"n": name, "v": ver, "top": tool is None or name == tool, "tree": []}
+            roots[site] = {"eco": "pypi", "first": (old_roots.get(site) or {}).get("first") or int(now),
+                           "tops": entries, "tool": tool}
+
+        # 2. installs seen since the last pass, with the coding agent that ran each one
+        installs = sc_install_events(execs, procs)
+        for i in installs:
+            if i.get("ts") is None:
+                i["ts"] = int(now)
+
+        # 3. what changed in each root seen before (a root seen for the first time is learned quietly)
+        cool = self.cooldown_hours()
+        npm_private = sc_npm_custom_registry(home)
+        py_private = sc_py_custom_index(home)
+        events = []
+        self.lock.acquire()                 # pkg_meta reads and fills the shared lookup cache
+        try:
+            self._pkg_events(roots, old_roots, installs, prev_ts, now, cool, npm_private, py_private, budget, events)
+        finally:
+            self.lock.release()
+        # 4. malicious-package intelligence, offline, over every member of every tree
+        osv = self.osv if (self.osv is not None and getattr(self.osv, "enabled", False)) else None
+        malicious = []
+        if osv is not None:
+            wanted, seen_w = [], set()
+            for r in roots.values():
+                oe = _sc_osv_eco(r["eco"])
+                for e in r["tops"].values():
+                    for pname in [e["n"]] + [t[0] for t in e.get("tree") or []]:
+                        for x in _sc_osv_names(r["eco"], pname):
+                            if (oe, x) not in seen_w:
+                                seen_w.add((oe, x))
+                                wanted.append({"ecosystem": oe, "name": x})
+            try:
+                osv.set_extra("packages", wanted, fetch=not self._isolated())
+            except Exception:  # noqa: BLE001
+                pass
+            for path, r in roots.items():
+                oe = _sc_osv_eco(r["eco"])
+                for rel, e in r["tops"].items():
+                    hits = []
+                    for pname, pver, dep in [(e["n"], e["v"], False)] + [(t[0], t[1], True) for t in e.get("tree") or []]:
+                        for alias in _sc_osv_names(r["eco"], pname):
+                            try:
+                                got = osv.match(oe, alias, pver)
+                            except Exception:  # noqa: BLE001
+                                got = []
+                            for h in got:
+                                if sc_is_malicious(h) and not any(x["id"] == h.get("id") and x["package"] == pname
+                                                                  for x in hits):
+                                    hits.append({"package": pname, "version": pver, "id": h.get("id"),
+                                                 "dependency": dep})
+                    if hits:
+                        where = os.path.join(path, rel) if r["eco"] == "npm" else (
+                            os.path.dirname(os.path.dirname(os.path.dirname(path))) if r.get("tool") else path)
+                        pids = sorted(pid for pid, p in (procs or {}).items()
+                                      if where and where in str(p.get("cmdline") or ""))[:10]
+                        malicious.append({"root": path, "ecosystem": r["eco"], "name": e["n"], "version": e["v"],
+                                          "top": e.get("top"), "hits": hits[:20], "pids": pids, "where": where})
+
+        # 5. git checkouts of tools: origin, commit, and rewrites of the upstream default branch
+        repos = {}
+        for repo in sc_git_repos(home, git_roots):
+            try:
+                g = sc_git_info(repo) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            default = sc_git_default(repo)
+            refs = (default,) if default else ("main", "master")
+            forced = [f for f in g.get("forced") or [] if f.get("ref") in refs]
+            snap = {"remote": g.get("remote") or "", "commit": g.get("commit") or "", "default": default,
+                    "forced_ts": max([int(f.get("ts") or 0) for f in forced] or [0]),
+                    "forced": forced[-3:]}
+            base = old_repos.get(repo) or {}
+            changes = list(base.get("changes") or [])
+            if base:
+                if base.get("remote") and snap["remote"] and _sc_remote_key(base["remote"]) != _sc_remote_key(snap["remote"]):
+                    changes.append({"ts": int(now), "kind": "remote", "from": base["remote"], "to": snap["remote"]})
+                if snap["forced_ts"] > int(base.get("forced_ts") or 0):
+                    last = forced[-1] if forced else {}
+                    changes.append({"ts": int(now), "kind": "rewritten", "ref": last.get("ref"),
+                                    "from": last.get("from"), "to": last.get("to"), "when": snap["forced_ts"]})
+                if base.get("commit") and snap["commit"] and base["commit"] != snap["commit"]:
+                    changes.append({"ts": int(now), "kind": "commit", "from": base["commit"][:12],
+                                    "to": snap["commit"][:12]})
+            snap["first"] = base.get("first") or int(now)
+            snap["changes"] = changes[-20:]
+            repos[repo] = snap
+
+        with self.lock:
+            sv = self.state.setdefault("survey", {})
+            sv["ts"] = int(now)
+            sv["roots"] = roots
+            sv["repos"] = repos
+            sv["events"] = ((sv.get("events") or []) + events)[-SC_PKG_EVENTS:]
+            sv["installs"] = ((sv.get("installs") or []) + [i for i in installs if i.get("packages") or i.get("agent")])[-100:]
+            sv["malicious"] = malicious
+            findings = self._pkg_findings(sv, home, procs, now)
+            self.pkg_items = findings
+            self._save()
+        return dict(findings)
+
+    def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, npm_private, py_private, budget, events):
+        """Install / update events for the roots seen before (caller holds the lock)."""
+        for path, r in roots.items():
+            if path not in old_roots:
+                continue
+            before = {e.get("n"): e.get("v") for e in ((old_roots[path].get("tops") or {}).values()) if e.get("top")}
+            for e in r["tops"].values():
+                if not e.get("top"):
+                    continue
+                name, ver = e["n"], e["v"]
+                was = before.get(name)
+                if was == ver:
+                    continue
+                ev = {"ts": int(now), "kind": "updated" if was else "added", "ecosystem": r["eco"], "name": name,
+                      "version": ver, "from": was, "root": path}
+                cands = [i for i in installs if i["ecosystem"] == r["eco"]
+                         and (not i["packages"] or name in i["packages"] or sc_norm_py(name) in i["packages"])
+                         and float(i.get("ts") or 0) >= prev_ts - 300]
+                cands.sort(key=lambda i: (i.get("agent") is None, -(float(i.get("ts") or 0))))
+                if cands:
+                    ev["by"], ev["cmd"] = cands[0].get("agent"), cands[0].get("cmd")
+                private = npm_private if r["eco"] == "npm" else py_private
+                if not private:
+                    meta = self.pkg_meta(r["eco"], name, ver, budget) or {}
+                    age = _sc_age_hours(meta.get("published_at"), now)
+                    ev["published_at"] = meta.get("published_at")
+                    ev["age_hours"] = None if age is None else round(age, 1)
+                    ev["young"] = age is not None and age < cool
+                    if meta.get("install"):
+                        ev["install_script"] = True
+                events.append(ev)
+
+    def _pkg_findings(self, sv, home, procs, now):
+        out = {}
+
+        def add(ident, suffix, label, score, mitre, text, detail, sev=None):
+            tag = "ai:pkgsc:" + hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
+            n = {"id": "%s:%s" % (tag, suffix), "type": "ai-package", "label": label, "score": score,
+                 "severity": sev or severity_for(score), "reasons": [reason(text, mitre, score)],
+                 "detail": dict({"source": "Package supply chain", "category": "ai-package"}, **detail)}
+            out[n["id"]] = n
+
+        for m in sv.get("malicious") or []:
+            ids = sorted({h["id"] for h in m["hits"]})
+            pk = sorted({"%s@%s%s" % (h["package"], h["version"], " (dependency)" if h["dependency"] else "")
+                         for h in m["hits"]})
+            where = _sc_home_rel(m["root"], home)
+            run = bool(m.get("pids"))
+            add("%s|%s|%s" % (m["root"], m["name"], m["version"]), "malicious",
+                "Known-malicious package installed: %s@%s" % (m["name"], m["version"]), 95 if run else 80, "T1195.001",
+                "OSV lists %s as malicious (%s). It is installed in %s%s. Remove it, check what ran it, and treat "
+                "credentials this account can reach as exposed." % (", ".join(pk), ", ".join(ids), where,
+                                                                     " and is running now" if run else ""),
+                {"finding": "pkg-malicious", "ecosystem": m["ecosystem"], "package": m["name"], "version": m["version"],
+                 "root": where, "advisories": ids, "packages": pk[:20], "running": run, "pids": m.get("pids") or [],
+                 "path": m.get("where")}, sev="critical" if run else None)
+        for ev in sv.get("events") or []:
+            if now - float(ev.get("ts") or 0) > SC_CHANGE_WINDOW or not ev.get("young"):
+                continue
+            who = ev.get("by")
+            where = _sc_home_rel(ev["root"], home)
+            age = ev.get("age_hours")
+            when = ("%d h" % round(age)) if age is not None and age < 48 else ("%d days" % round((age or 0) / 24))
+            add("%s|%s|%s" % (ev["root"], ev["name"], ev["version"]), "young",
+                ("Coding agent (%s) installed a package published %s ago: %s@%s" % (who, when, ev["name"], ev["version"]))
+                if who else ("Package published %s ago was installed: %s@%s" % (when, ev["name"], ev["version"])),
+                50 if who else 30, "T1195.002",
+                "%s@%s was %s in %s%s. It was published %s ago, inside the %d-hour cool-down window, when most "
+                "malicious releases are still undiscovered.%s%s" % (
+                    ev["name"], ev["version"], "updated from " + ev["from"] if ev.get("from") else "installed", where,
+                    (" by %s" % who) if who else "", when, self.cooldown_hours(),
+                    " It runs an install script." if ev.get("install_script") else "",
+                    (" Command: %s" % ev["cmd"]) if ev.get("cmd") else ""),
+                {"finding": "pkg-young-install", "ecosystem": ev["ecosystem"], "package": ev["name"],
+                 "version": ev["version"], "from": ev.get("from"), "root": where, "agent": who,
+                 "age_hours": age, "published_at": ev.get("published_at"), "command": ev.get("cmd"),
+                 "install_script": bool(ev.get("install_script"))})
+        for repo, r in (sv.get("repos") or {}).items():
+            where = _sc_home_rel(repo, home)
+            pids = sorted(pid for pid, p in (procs or {}).items() if repo + "/" in str(p.get("cmdline") or ""))[:10]
+            for c in r.get("changes") or []:
+                if now - float(c.get("ts") or 0) > SC_CHANGE_WINDOW:
+                    continue
+                if c["kind"] == "rewritten":
+                    add("%s|rewritten|%s" % (repo, c.get("when")), "rewritten",
+                        "Upstream history rewritten for a cloned tool: %s" % where, 70 if pids else 50, "T1195.002",
+                        "The default branch (%s) of %s was force-pushed upstream (%s → %s) and fetched here. A rewritten "
+                        "default branch is how a compromised maintainer account replaces code people already trust. "
+                        "Compare the new commits before running it%s." % (
+                            c.get("ref"), r.get("remote") or where, c.get("from"), c.get("to"),
+                            "; it is running now" if pids else ""),
+                        {"finding": "git-tool-rewritten", "ecosystem": "git", "path": where, "remote": r.get("remote"),
+                         "ref": c.get("ref"), "commit": (r.get("commit") or "")[:12], "running": bool(pids),
+                         "pids": pids})
+                elif c["kind"] == "remote":
+                    add("%s|remote|%s" % (repo, c.get("to")), "remote",
+                        "Cloned tool now pulls from a different origin: %s" % where, 45, "T1195.002",
+                        "The origin of %s changed from %s to %s. Updates now come from a different place; confirm "
+                        "the change was intended." % (where, c.get("from"), c.get("to")),
+                        {"finding": "git-tool-remote-changed", "ecosystem": "git", "path": where,
+                         "remote": c.get("to"), "remote_from": c.get("from")})
+        return out
+
+    def packages_summary(self):
+        """Counts only: what rides /api/ai-surface (and so reaches a managing server)."""
+        if not (self.enabled and self.packages):
+            return {"enabled": False}
+        with self.lock:
+            sv = self.state.get("survey") or {}
+            now = self.clock()
+            recent = [e for e in sv.get("events") or [] if now - float(e.get("ts") or 0) <= SC_CHANGE_WINDOW]
+            roots = sv.get("roots") or {}
+            repos = sv.get("repos") or {}
+            return {"enabled": True, "ts": sv.get("ts"),
+                    "roots": len(roots), "npm_roots": sum(1 for r in roots.values() if r.get("eco") == "npm"),
+                    "py_roots": sum(1 for r in roots.values() if r.get("eco") == "pypi"),
+                    "packages": sum(len(r.get("tops") or {}) + sum(len(e.get("tree") or []) for e in (r.get("tops") or {}).values())
+                                    for r in roots.values()),
+                    "malicious": len(sv.get("malicious") or []),
+                    "installs_7d": len(recent), "agent_installs_7d": sum(1 for e in recent if e.get("by")),
+                    "young_7d": sum(1 for e in recent if e.get("young")),
+                    "repos": len(repos),
+                    "rewritten_7d": sum(1 for r in repos.values() for c in r.get("changes") or []
+                                        if c.get("kind") == "rewritten" and now - float(c.get("ts") or 0) <= SC_CHANGE_WINDOW),
+                    "remote_changed_7d": sum(1 for r in repos.values() for c in r.get("changes") or []
+                                             if c.get("kind") == "remote" and now - float(c.get("ts") or 0) <= SC_CHANGE_WINDOW)}
+
+    def package_inventory(self, home):
+        """The full inventory, for this host's own console only (paths, remotes and commands stay here)."""
+        with self.lock:
+            sv = json.loads(json.dumps(self.state.get("survey") or {}))
+        rel = lambda p: _sc_home_rel(p, home)   # noqa: E731
+        roots = [{"root": rel(p), "ecosystem": r.get("eco"), "tool": r.get("tool"),
+                  "top": sum(1 for e in (r.get("tops") or {}).values() if e.get("top")),
+                  "members": len(r.get("tops") or {}) + sum(len(e.get("tree") or []) for e in (r.get("tops") or {}).values())}
+                 for p, r in sorted((sv.get("roots") or {}).items())]
+        events = [dict(e, root=rel(e.get("root"))) for e in reversed(sv.get("events") or [])][:100]
+        repos = [{"path": rel(p), "remote": r.get("remote"), "commit": (r.get("commit") or "")[:12],
+                  "default": r.get("default"), "changes": list(reversed(r.get("changes") or []))[:10]}
+                 for p, r in sorted((sv.get("repos") or {}).items())]
+        mal = [dict(m, root=rel(m.get("root")), where=rel(m.get("where"))) for m in sv.get("malicious") or []]
+        return {"ok": True, "enabled": bool(self.enabled and self.packages), "ts": sv.get("ts"),
+                "cooldown_hours": self.cooldown_hours(), "roots": roots, "events": events,
+                "installs": list(reversed(sv.get("installs") or []))[:50], "repos": repos, "malicious": mal,
+                "summary": self.packages_summary()}
+
     # -- Phase 4: policy --
     def policy(self):
         """The MCP policy this endpoint runs: allowlist (parsed entries and the lines they came from),
@@ -13222,6 +13531,293 @@ def sc_allow_verdict(entries, rec, s):
             return "approved", e.get("line")
     return "version", "on the MCP allowlist, but not this %s (%s)" % (
         "version" if ver else "build", ver or "hash does not match")
+
+# -- Phase 5: beyond MCPs --------------------------------------------------------------------------------------
+# The same resolve, check and watch steps for the packages installed outside any MCP config: global and per-user
+# npm roots (npm, nvm, fnm, asdf, volta, n, bun, pnpm), Python user sites, system sites and tool environments
+# (pipx, uv tools), and git checkouts of tools in the usual project folders. Everything is read from disk;
+# nothing is run. Malicious-package matches use the same offline OSV index as the MCP checks.
+SC_PKG_MANIFESTS_PER_PASS = 20000      # package.json files read per pass (a package's tree is cached until it changes)
+SC_PKG_DEPTH = 8                       # nested node_modules levels followed
+SC_PKG_TREE_CAP = 5000                 # members kept per top-level package
+SC_PKG_EVENTS = 200                    # install / update events kept
+SC_GIT_ROOT_NAMES = ("src", "code", "Code", "projects", "Projects", "dev", "Dev", "Developer", "git", "github",
+                     "GitHub", "repos", "Repos", "tools", "Tools", "work", "workspace", "Workspace", "go/src")
+SC_GIT_REPOS_MAX = 400
+SC_INSTALL_RE = re.compile(
+    r"(?:^|[\s/])(?:(?P<js>npm|pnpm|yarn|bun)(?:\.cmd)?(?:\s+(?:-g|--global|global))?\s+"
+    r"(?P<jsv>i|install|add|update|up|upgrade)\b"
+    r"|(?P<py>pip3?(?:\.\d+)?|uv\s+pip|python3?(?:\.\d+)?\s+-m\s+pip)\s+(?P<pyv>install)\b"
+    r"|(?P<uvt>uv\s+tool|pipx)\s+(?P<uvv>install|upgrade|inject|reinstall)\b"
+    r"|(?P<uva>uv)\s+(?P<uvav>add)\b)")
+
+
+def _sc_ident(path):
+    """(device, inode) of a folder, or None: one folder reached by two names counts once."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    import stat as _stat
+    return (st.st_dev, st.st_ino) if _stat.S_ISDIR(st.st_mode) else None
+
+
+def _sc_home_rel(path, home):
+    p = str(path or "")
+    h = str(home or "").rstrip("/")
+    return ("~" + p[len(h):]) if h and (p == h or p.startswith(h + "/")) else p
+
+
+def sc_npm_roots(home, system=True):
+    """Global and per-user node_modules folders that exist: [(path, package.json listing its top packages or None)]."""
+    h = lambda *p: os.path.join(home, *p)       # noqa: E731
+    cands = (["/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules", "/usr/lib/node_modules"]
+             if system else []) + [
+             h(".npm-global", "lib", "node_modules"), h(".npm-packages", "lib", "node_modules"),
+             h(".local", "lib", "node_modules"), h("n", "lib", "node_modules"),
+             h(".bun", "install", "global", "node_modules")]
+    for parts in ((".nvm", "versions", "node", "*", "lib", "node_modules"),
+                  (".fnm", "node-versions", "*", "installation", "lib", "node_modules"),
+                  (".local", "share", "fnm", "node-versions", "*", "installation", "lib", "node_modules"),
+                  (".asdf", "installs", "nodejs", "*", "lib", "node_modules"),
+                  (".volta", "tools", "image", "packages", "*", "lib", "node_modules"),
+                  ("Library", "pnpm", "global", "*", "node_modules"),
+                  (".local", "share", "pnpm", "global", "*", "node_modules")):
+        cands += sorted(glob.glob(os.path.join(glob.escape(home), *parts)))[:24]
+    out, seen = [], set()
+    for c in cands:
+        ident = _sc_ident(c)
+        if not ident or ident in seen:
+            continue
+        seen.add(ident)
+        listing = os.path.join(os.path.dirname(c), "package.json")     # bun and pnpm keep a flat folder
+        out.append((c, listing if os.path.basename(os.path.dirname(c)) != "lib" and os.path.isfile(listing)
+                    else None))
+    return out
+
+
+def sc_py_roots(home, system=True):
+    """Python package folders outside MCP environments: [(path, tool name or None)]. A tool environment
+    (pipx, uv tools) names its tool; its other distributions are that tool's dependencies."""
+    out = []
+    for pat in (os.path.join(glob.escape(home), "Library", "Python", "*", "lib", "python", "site-packages"),
+                os.path.join(glob.escape(home), ".local", "lib", "python3*", "site-packages")) + ((
+                "/usr/local/lib/python3*/site-packages", "/opt/homebrew/lib/python3*/site-packages",
+                "/Library/Frameworks/Python.framework/Versions/*/lib/python3*/site-packages",
+                "/usr/lib/python3/dist-packages", "/usr/local/lib/python3*/dist-packages") if system else ()):
+        out += [(p, None) for p in sorted(glob.glob(pat))[:12]]
+    for root in (os.path.join(home, ".local", "share", "uv", "tools"), os.path.join(home, ".local", "pipx", "venvs"),
+                 os.path.join(home, ".local", "share", "pipx", "venvs")):
+        for env in _sc_subdirs(root, limit=400):
+            for site in glob.glob(os.path.join(glob.escape(env), "lib", "python3*", "site-packages"))[:2]:
+                out.append((site, sc_norm_py(os.path.basename(env))))
+    seen, res = set(), []
+    for p, tool in out:
+        ident = _sc_ident(p)
+        if ident and ident not in seen:
+            seen.add(ident)
+            res.append((p, tool))
+    return res
+
+
+def sc_py_dists(site):
+    """{normalized name: version} for the distributions in one site-packages folder (from folder names only)."""
+    out = {}
+    try:
+        names = os.listdir(site)
+    except OSError:
+        return out
+    for di in names[:6000]:
+        base = di[:-len(".dist-info")] if di.endswith(".dist-info") else \
+            (di[:-len(".egg-info")] if di.endswith(".egg-info") else None)
+        if not base or "-" not in base:
+            continue
+        parts = base.split("-")
+        if len(parts) < 2 or not parts[1][:1].isdigit():
+            continue
+        out[sc_norm_py(parts[0])] = parts[1]
+    return out
+
+
+def _sc_pkg_dirs(nm):
+    """Package folders directly inside a node_modules folder (scoped packages included)."""
+    out = []
+    for d in _sc_subdirs(nm, limit=4000):
+        b = os.path.basename(d)
+        if b.startswith("."):
+            continue
+        if b.startswith("@"):
+            out += [x for x in _sc_subdirs(d, limit=2000) if not os.path.basename(x).startswith(".")]
+        else:
+            out.append(d)
+    return out
+
+
+def _sc_manifest(d):
+    man = _sc_json(os.path.join(d, "package.json"), 2 * 1024 * 1024) or {}
+    return str(man.get("name") or ""), str(man.get("version") or "")
+
+
+def sc_npm_tree(pkg_dir, budget, depth=SC_PKG_DEPTH):
+    """[[name, version], ...] for every package nested under a package folder's own node_modules."""
+    out, stack = [], [(os.path.join(pkg_dir, "node_modules"), 1)]
+    while stack and budget[0] > 0 and len(out) < SC_PKG_TREE_CAP:
+        nm, lvl = stack.pop()
+        if lvl > depth or not os.path.isdir(nm):
+            continue
+        for d in _sc_pkg_dirs(nm):
+            if budget[0] <= 0:
+                break
+            budget[0] -= 1
+            name, ver = _sc_manifest(d)
+            if name and ver:
+                out.append([name, ver])
+            stack.append((os.path.join(d, "node_modules"), lvl + 1))
+    return out
+
+
+def _sc_stamp(*paths):
+    st = []
+    for p in paths:
+        try:
+            s = os.stat(p)
+            st.append([s.st_mtime_ns, s.st_size, s.st_ino])
+        except OSError:
+            st.append(None)
+    return st
+
+
+def sc_install_cmd(cmdline):
+    """(ecosystem, [package names]) when a command line installs or updates packages, else None. An empty
+    list means the command named no package (npm update -g, pip install -r ...)."""
+    c = str(cmdline or "")
+    m = SC_INSTALL_RE.search(c)
+    if not m:
+        return None
+    eco = "npm" if m.group("js") else "pypi"
+    rest = c[m.end():]
+    names, skip = [], False
+    for tok in rest.split()[:40]:
+        if tok in ("&&", "||", ";", "|"):
+            break
+        if skip:
+            skip = False
+            continue
+        if tok.startswith("-"):
+            skip = tok in ("-r", "--requirement", "-c", "--constraint", "-e", "--editable", "--index-url", "-i",
+                           "--extra-index-url", "--registry", "--prefix", "--target", "-t", "--with", "--python",
+                           "-p", "--from", "--spec")
+            continue
+        if eco == "npm":
+            n, _ = sc_npm_spec(tok)
+        else:
+            n, _ = sc_py_spec(tok)
+            n = sc_norm_py(n) if n else None
+        if n:
+            names.append(n)
+    return eco, names[:20]
+
+
+def sc_install_events(execs, procs):
+    """Package installs seen in the exec history and the live process list, each with the coding agent it ran
+    under (by ancestry, as the lineage correlation finds it), or None."""
+    by_pid = {}
+    for e in execs or []:
+        by_pid[e.get("pid")] = {"ppid": e.get("ppid"), "exe": e.get("exe"), "cmdline": e.get("cmdline"),
+                                "ts": e.get("ts")}
+    for pid, p in (procs or {}).items():
+        by_pid.setdefault(pid, {"ppid": p.get("ppid"), "exe": p.get("exe"), "cmdline": p.get("cmdline"),
+                                "ts": None})
+    ancestor = globals().get("ai_ancestor_of")
+    out, seen = [], set()
+    for pid, p in list(by_pid.items()):
+        hit = sc_install_cmd(p.get("cmdline"))
+        if not hit:
+            continue
+        sig = (str(p.get("cmdline"))[:200], p.get("ts"))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        chain, cur = [], p.get("ppid")
+        for _ in range(16):
+            q = by_pid.get(cur)
+            if not q or cur in (0, 1, None):
+                break
+            exe = str(q.get("exe") or "") or str(q.get("cmdline") or "").split(" ", 1)[0]
+            chain.append((os.path.basename(exe), str(q.get("cmdline") or "")))
+            cur = q.get("ppid")
+        agent = None
+        if ancestor is not None and chain:
+            try:
+                agent = (ancestor(chain) or {}).get("agent")
+            except Exception:  # noqa: BLE001
+                agent = None
+        out.append({"ts": p.get("ts"), "ecosystem": hit[0], "packages": hit[1], "agent": agent,
+                    "cmd": re.sub(r"(?i)(://)[^/@\s]+@", r"\1", str(p.get("cmdline") or ""))[:200]})
+    return out
+
+
+def sc_git_repos(home, extra_roots=("/opt",)):
+    """Git checkouts in the usual project and tool folders, up to two levels down."""
+    roots = [os.path.join(home, *r.split("/")) for r in SC_GIT_ROOT_NAMES] + list(extra_roots or ())
+    out, seen, seen_roots = [], set(), set()
+    for root in roots:
+        rid = _sc_ident(root)
+        if not rid or rid in seen_roots:        # ~/Tools and ~/tools are one folder on a case-insensitive volume
+            continue
+        seen_roots.add(rid)
+        level = [root]
+        for _ in range(2):
+            nxt = []
+            for d in level:
+                for sub in _sc_subdirs(d, limit=300):
+                    if os.path.basename(sub).startswith("."):
+                        continue
+                    if os.path.exists(os.path.join(sub, ".git")):
+                        rp = _sc_ident(sub)
+                        if rp and rp not in seen:
+                            seen.add(rp)
+                            out.append(sub)
+                            if len(out) >= SC_GIT_REPOS_MAX:
+                                return out
+                    else:
+                        nxt.append(sub)
+            level = nxt
+    return out
+
+
+def sc_git_default(path):
+    """The upstream default branch of a checkout (origin/HEAD), else None."""
+    gd = _sc_git_dir(path)
+    if not gd:
+        return None
+    common = gd
+    cd = (_sc_read(os.path.join(gd, "commondir"), 4096) or "").strip()
+    if cd:
+        common = cd if os.path.isabs(cd) else os.path.normpath(os.path.join(gd, cd))
+    t = (_sc_read(os.path.join(common, "refs", "remotes", "origin", "HEAD"), 4096) or "").strip()
+    return t.rsplit("/", 1)[-1] if t.startswith("ref:") else None
+
+
+def _sc_remote_key(url):
+    """host/owner/repo of a remote URL, lower-case, without scheme, user or .git, for comparisons."""
+    u = str(url or "").strip().lower()
+    m = re.match(r"^[a-z0-9.+-]+://(?:[^@/]*@)?([^/:]+)(?::\d+)?/(.+)$", u) or re.match(r"^(?:[^@]+@)?([^:/]+):(.+)$", u)
+    if not m:
+        return u
+    return "%s/%s" % (m.group(1), re.sub(r"\.git$", "", m.group(2).strip("/")))
+
+
+def sc_npm_custom_registry(home):
+    """True when npm is pointed at a registry other than the public one, so package names stay private."""
+    if os.environ.get("NPM_CONFIG_REGISTRY") or os.environ.get("npm_config_registry"):
+        return True
+    for p in (os.path.join(home, ".npmrc"), "/etc/npmrc", "/usr/local/etc/npmrc", "/opt/homebrew/etc/npmrc"):
+        for line in (_sc_read(p, 256 * 1024) or "").splitlines():
+            m = re.match(r"\s*(?:@[^:\s]+:)?registry\s*=\s*(\S+)", line)
+            if m and urllib.parse.urlsplit(m.group(1)).hostname not in SC_NPM_PUBLIC_HOSTS:
+                return True
+    return False
 # <<< mcp supply chain
 
 
@@ -14310,6 +14906,12 @@ class AISurfaceCollector:
             except Exception as e:  # noqa: BLE001
                 print("[!] MCP supply-chain check failed: %s" % e, file=sys.stderr)
             supply = self.supply.summary()
+            # Phase 5: the same checks for packages installed outside MCP configs, and git checkouts of tools
+            try:
+                items.update(self.supply.survey(_ai_home(), procs, self.history))
+            except Exception as e:  # noqa: BLE001
+                print("[!] package supply-chain check failed: %s" % e, file=sys.stderr)
+            supply["packages"] = self.supply.packages_summary()
         mcp_raw.clear()
 
         inv = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -32550,6 +33152,12 @@ def make_handler(cache):
                 # findings carry counts and locations).
                 sc = getattr(cache, "supply_chain", None)
                 self._send_json(sc.scan_details() if sc else {"servers": []})
+            elif path == "/api/package-supply":
+                # Phase 5 inventory: package roots, install events with the commands that ran them, and git
+                # checkouts with their remotes. Local console only, like the scan excerpts: a managing server
+                # gets the counts in /api/ai-surface and the findings, never this list.
+                sc = getattr(cache, "supply_chain", None)
+                self._send_json(sc.package_inventory(_ai_home()) if sc else {"ok": False, "enabled": False})
             elif path == "/api/agent-access-summary":
                 # P5: Agent Access Audit COUNTS + scored findings only (no raw identity inventory). This
                 # is the fleet-relay surface; the full NHI/access/dest lists stay on-host in /api/ai-surface.
@@ -38755,6 +39363,9 @@ def main():
                     help="MCP supply-chain checks make no lookups of their own: no publish times from npm or "
                          "PyPI, no MCP Registry names, no remote-server certificates. The offline OSV archive "
                          "still downloads, as for vulnerability scanning; it sends nothing about this host")
+    ap.add_argument("--no-package-supply", action="store_true",
+                    help="skip the supply-chain checks of packages installed outside MCP configs (global and "
+                         "per-user npm and Python packages) and of git checkouts of tools")
     ap.add_argument("--supply-chain-cooldown-hours", type=int, default=SC_COOLDOWN_HOURS, metavar="HOURS",
                     help="an MCP update younger than this weighs more (default %d)" % SC_COOLDOWN_HOURS)
     ap.add_argument("--ai-surface-interval", type=int, default=600,
@@ -39052,6 +39663,7 @@ def main():
         cache_file=os.path.join(HERE, "llm-endpoints.json"))
     llm_endpoints.start()
     supply = MCPSupplyChain(enabled=not args.no_supply_chain, lookups=not args.no_supply_chain_lookups,
+                            packages=not args.no_package_supply,
                             cooldown_hours=args.supply_chain_cooldown_hours,
                             is_isolated=lambda: True)    # no lookups until the Responder has loaded its state
     aisurf = AISurfaceCollector(enabled=not args.no_ai_surface, supply=supply,

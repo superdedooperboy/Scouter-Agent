@@ -3773,6 +3773,58 @@ function aiSupplyBar(sc){
     '<div id="aiSupplyScan" style="display:none;margin:0 0 10px"></div>'+
     '<div id="aiSupplyPolicy" style="display:none;margin:0 0 10px"></div>';
 }
+function aiPkgSection(p){
+  let h='<div id="aisec-packages" style="margin-top:14px;scroll-margin-top:8px"><div style="font-weight:700">Packages &amp; cloned tools</div>'+
+    '<div class="hint" style="margin:2px 0 6px;max-width:680px">Global and per-user npm and Python packages (npm, nvm, bun, pnpm, pipx, uv tools, user and system sites) and git checkouts of tools in your project folders. Each package tree is checked against known-malicious releases offline; installs are watched for releases younger than the cool-down window, and for the coding agent that ran them; each checkout is watched for a rewritten default branch or a changed origin. Read from disk only; nothing is run.</div>';
+  if(!p||p.enabled===false) return h+'<div class="hint">Off (started with <code>--no-package-supply</code> or <code>--no-supply-chain</code>).</div></div>';
+  if(!p.ts) return h+'<div class="hint">Not surveyed yet.</div></div>';
+  const t=(n,l,hot)=>'<span style="margin-right:14px">'+(hot&&n?'<b style="color:var(--sev-high)">'+n+'</b>':'<b>'+n+'</b>')+' '+esc(l)+'</span>';
+  h+='<div style="font-size:12px;margin:0 0 6px;font-variant-numeric:tabular-nums">'+
+    t(p.packages||0,'packages in '+(p.roots||0)+' folder'+(p.roots===1?'':'s'))+t(p.malicious||0,'known malicious',1)+
+    t(p.installs_7d||0,'installs or updates this week')+t(p.agent_installs_7d||0,'by a coding agent',1)+
+    t(p.young_7d||0,'inside the cool-down window',1)+t(p.repos||0,'cloned tools')+t(p.rewritten_7d||0,'rewritten upstream',1)+
+    t(p.remote_changed_7d||0,'origin changed',1)+'</div>'+
+    '<button class="btn" id="aiPkgBtn" onclick="aiPkgToggle()">Show inventory</button>'+
+    '<div id="aiPkgBox" style="display:none;margin-top:8px"></div></div>';
+  return h;
+}
+function aiPkgToggle(){
+  const box=document.getElementById('aiPkgBox'), btn=document.getElementById('aiPkgBtn'); if(!box) return;
+  if(box.style.display!=='none'){ box.style.display='none'; if(btn) btn.textContent='Show inventory'; return; }
+  box.style.display=''; if(btn) btn.textContent='Hide inventory';
+  box.innerHTML='<div class="hint">Loading…</div>';
+  fetch('/api/package-supply').then(r=>r.json()).then(d=>{
+    if(!d||!d.ok){ box.innerHTML='<div class="hint">Unavailable.</div>'; return; }
+    const tbl=(heads,rows)=>'<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr>'+heads.map(x=>'<th>'+esc(x)+'</th>').join('')+
+      '</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+    const sub=s=>'<div style="font-weight:700;font-size:12px;margin:10px 0 4px">'+s+'</div>';
+    const ago=ts=>{ if(!ts) return '—'; const s=Date.now()/1000-ts; return s<3600?Math.max(1,Math.round(s/60))+' min ago':s<172800?Math.round(s/3600)+' h ago':Math.round(s/86400)+' days ago'; };
+    let h='';
+    if((d.malicious||[]).length){
+      h+=sub('Known-malicious packages');
+      h+=tbl(['Package','Folder','Advisories','Running'],d.malicious.map(m=>'<tr><td><code>'+esc(m.name+'@'+m.version)+'</code></td><td class="hint" style="word-break:break-all">'+esc(m.root)+'</td><td>'+
+        esc((m.hits||[]).map(x=>x.id+' · '+x.package+'@'+x.version).join('; '))+'</td><td>'+((m.pids||[]).length?aiChip('running','var(--sev-critical)'):'<span class="hint">no</span>')+'</td></tr>'));
+    }
+    h+=sub('Installs and updates');
+    h+=(d.events||[]).length?tbl(['When','Package','Change','By','Published','Folder'],d.events.slice(0,40).map(e=>{
+        const age=e.age_hours!=null?(e.age_hours<48?Math.round(e.age_hours)+' h before':Math.round(e.age_hours/24)+' days before'):'—';
+        return '<tr><td style="white-space:nowrap">'+esc(ago(e.ts))+'</td><td><code>'+esc(e.name+'@'+e.version)+'</code></td><td>'+esc(e.kind==='updated'?('from '+(e.from||'?')):'added')+'</td>'+
+          '<td'+(e.cmd?(' title="'+esc(e.cmd)+'"'):'')+'>'+(e.by?aiChip(e.by,'var(--sev-medium)'):'<span class="hint">'+(e.cmd?'a person or script':'unknown')+'</span>')+'</td>'+
+          '<td>'+(e.young?aiChip(age,'var(--sev-high)'):'<span class="hint">'+esc(age)+'</span>')+'</td><td class="hint" style="word-break:break-all">'+esc(e.root)+'</td></tr>'; }))
+      :'<div class="hint">No installs or updates seen since the first survey.</div>';
+    h+=sub('Cloned tools');
+    h+=(d.repos||[]).length?tbl(['Folder','Origin','Commit','Last change'],d.repos.map(r=>{
+        const c=(r.changes||[])[0];
+        const last=!c?'<span class="hint">—</span>':(c.kind==='rewritten'?aiChip('default branch rewritten '+ago(c.ts),'var(--sev-high)'):
+          c.kind==='remote'?aiChip('origin changed '+ago(c.ts),'var(--sev-medium)'):'<span class="hint">new commit '+esc(ago(c.ts))+'</span>');
+        return '<tr><td class="hint" style="word-break:break-all">'+esc(r.path)+'</td><td style="word-break:break-all">'+esc(r.remote||'—')+'</td><td><code>'+esc(r.commit||'—')+'</code></td><td>'+last+'</td></tr>'; }))
+      :'<div class="hint">No git checkouts found in the usual project folders.</div>';
+    h+=sub('Package folders');
+    h+=tbl(['Folder','Ecosystem','Top-level','All packages'],(d.roots||[]).map(r=>'<tr><td class="hint" style="word-break:break-all">'+esc(r.root)+(r.tool?(' <span class="hint">('+esc(r.tool)+')</span>'):'')+
+      '</td><td>'+esc(r.ecosystem==='pypi'?'Python':'npm')+'</td><td style="font-variant-numeric:tabular-nums">'+r.top+'</td><td style="font-variant-numeric:tabular-nums">'+r.members+'</td></tr>'));
+    box.innerHTML=h+'<div class="hint" style="margin-top:6px">This list stays on this host; a managing server receives the counts and findings only.</div>';
+  }).catch(e=>{ box.innerHTML='<div class="hint">Error: '+esc(''+e)+'</div>'; });
+}
 let AI_SUPPLY_POLICY=null;
 function aiSupplyPolicyLine(p, unapproved){
   AI_SUPPLY_POLICY=p||null;
@@ -3996,6 +4048,8 @@ function aiSurfDraw(){
        const envk=(s.env_keys||[]).length?('<span class="hint" title="'+esc((s.env_keys||[]).join(', '))+'">'+(s.env_keys.length)+' env key'+(s.env_keys.length>1?'s':'')+'</span>'):'<span class="hint">—</span>';
        return '<td>'+esc(s.name)+'</td><td>'+esc(s.client||'')+'</td><td>'+esc(s.transport||'')+'</td><td class="hint">'+detail+'</td><td>'+aiSupplyCode(s.supply)+'</td><td>'+envk+'</td><td>'+(flags.join(' ')||'')+'</td>';
      }, ['Server','Client','Transport','Detail','Code','Env',''], aiSupplyBar(d.supply_chain));
+  // --- Packages and cloned tools (MCP supply chain, part 5) ---
+  h+=aiPkgSection(d.supply_chain&&d.supply_chain.packages);
   // --- Instruction files ---
   h+=aiSurfSection('Agent instruction files','Files that steer agent behavior. Recorded as path + SHA-256 + mtime only — contents are never read into Scouter. Each file is also scanned for invisible / bidirectional characters used to smuggle hidden instructions; only counts are kept.',
      (d.context||[]), x=>{

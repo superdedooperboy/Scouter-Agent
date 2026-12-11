@@ -455,6 +455,18 @@ agents, versioned independently.
 
 ### Fixed
 
+- **The package and MCP supply-chain readers can't be stalled by a planted file.** Both agents. Found
+  while preparing the audit brief; never released.
+  - Every file the supply-chain checks read (MCP configs, package manifests, lockfiles, Yarn and conda
+    files, git metadata, files they hash) is now opened without blocking and read only when the opened
+    descriptor is a regular file. A FIFO left where a manifest is expected used to hang the AI Surface
+    collector for good, and a device was read without end. A root agent reads Homebrew's prefix, which
+    an ordinary admin user owns.
+  - The Yarn Plug'n'Play and `pyproject.toml` parsers are now linear. A crafted `.pnp.cjs` or
+    `pyproject.toml` in a cloned repository made their regular expressions backtrack quadratically
+    (about 4 s for 125 KB, and far longer within the read caps). `pyproject.toml` arrays are now
+    tracked by bracket depth, so comments after an opening bracket no longer hide the dependencies.
+
 - **AI Assist works with OpenAI's newer models.** Both agents. Models such as the o-series, GPT-5 and
   GPT-6.2 Sol reject `max_tokens` with "model API error 400" and want `max_completion_tokens`, while
   Ollama, LM Studio, vLLM and most gateways only accept `max_tokens`.

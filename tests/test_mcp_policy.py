@@ -288,7 +288,7 @@ class Responding(unittest.TestCase):
         r.ledger = {}
         r.mode = "defensive"
         cfg = self.cfg
-        r._mcp_config_file_set = staticmethod(lambda: {os.path.realpath(cfg)})
+        r._mcp_config_file_set = lambda: {os.path.realpath(cfg)}
         self.r = r
 
     def load(self):

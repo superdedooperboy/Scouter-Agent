@@ -680,6 +680,76 @@ class Conda(Base):
                          ("conda", "scipy", "added", "claude", False))
 
 
+class Hardening(Base):
+    """Files the survey reads sit in folders other software writes (projects, cloned repositories, Homebrew's
+    prefix): a FIFO or device where a file is expected is skipped, and the text parsers stay linear."""
+
+    @staticmethod
+    def finishes(fn, seconds=5):
+        import threading
+        out = []
+        t = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+        t.start()
+        t.join(seconds)
+        return out
+
+    def unblock(self, fifo):
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+    def test_fifo_and_device_are_skipped_by_every_reader(self):
+        d = os.path.join(self.tmp.name, "f")
+        os.makedirs(d)
+        fifo = os.path.join(d, "package.json")
+        os.mkfifo(fifo)
+        try:
+            for fn in (lambda: agent._sc_json(fifo), lambda: agent._sc_read(fifo),
+                       lambda: agent.sc_file_sha256(fifo), lambda: agent._sc_json("/dev/zero"),
+                       lambda: agent._sc_read("/dev/zero", 4096)):
+                self.assertEqual(self.finishes(fn), [None])
+        finally:
+            self.unblock(fifo)
+
+    def test_a_fifo_in_a_project_does_not_stall_the_survey(self):
+        app = os.path.join(self.home, "src", "app")
+        os.makedirs(os.path.join(app, "node_modules"))
+        os.mkfifo(os.path.join(app, "package.json"))
+        os.mkfifo(os.path.join(app, "node_modules", ".package-lock.json"))
+        g = git_repo(os.path.join(self.home, "src", "tool"))
+        os.remove(os.path.join(g, "logs", "refs", "remotes", "origin", "main"))
+        os.mkfifo(os.path.join(g, "logs", "refs", "remotes", "origin", "main"))
+        sc = self.sc()
+        try:
+            self.assertEqual(len(self.finishes(lambda: self.survey(sc), 10)), 1)
+        finally:
+            for f in (os.path.join(app, "package.json"), os.path.join(app, "node_modules", ".package-lock.json"),
+                      os.path.join(g, "logs", "refs", "remotes", "origin", "main")):
+                self.unblock(f)
+
+    def test_crafted_pnp_file_parses_in_linear_time(self):
+        import time
+        app = os.path.join(self.tmp.name, "app")
+        write(os.path.join(app, ".pnp.cjs"), "packageRegistryData" + "[null, [[null, {" * 60000)
+        t0 = time.time()
+        agent.sc_yarn_pnp(os.path.join(app, ".pnp.cjs"))
+        self.assertLess(time.time() - t0, 2.0)
+
+    def test_crafted_pyproject_parses_in_linear_time(self):
+        import time
+        write(os.path.join(self.tmp.name, "py", "pyproject.toml"), "[project]\n" + "a = [\n" * 150000)
+        t0 = time.time()
+        agent.sc_py_direct(os.path.join(self.tmp.name, "py"))
+        self.assertLess(time.time() - t0, 2.0)
+
+    def test_pyproject_arrays_with_comments_and_brackets(self):
+        write(os.path.join(self.tmp.name, "py", "pyproject.toml"),
+              '[project]\ndependencies = [  # runtime\n  "rich[jupyter]>=13",  # [not a bracket]\n  "httpx",\n]\n'
+              'keywords = ["requests"]\n[dependency-groups]\ndev = ["pytest"]\n')
+        self.assertEqual(agent.sc_py_direct(os.path.join(self.tmp.name, "py")), {"rich", "httpx", "pytest"})
+
+
 class Privacy(Base):
     def test_summary_is_counts_and_inventory_stays_local(self):
         npm_pkg(self.nvm, "tool", "1.0.0", deps=[("dep", "1.0.0")])

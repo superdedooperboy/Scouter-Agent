@@ -10074,19 +10074,43 @@ def sc_launch(sdef):
 
 
 # --- reading what is on disk -----------------------------------------------------------------------------
-def _sc_json(path, cap=8 * 1024 * 1024):
+def _sc_open_regular(path):
+    """A binary file object for `path` only when it is a regular file, else None. The open never blocks and
+    the type is checked on the opened descriptor: a FIFO or device planted where a manifest, config, lockfile
+    or git file is expected (in a project, a cloned repository, or a folder another user owns) is skipped
+    instead of stalling the collector or being read without end."""
     try:
-        if os.path.getsize(path) > cap:
-            return None
-        with open(path, "rb") as f:
-            return json.loads(f.read().decode("utf-8", "replace"))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            return os.fdopen(fd, "rb")
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def _sc_json(path, cap=8 * 1024 * 1024):
+    f = _sc_open_regular(path)
+    if f is None:
+        return None
+    try:
+        with f:
+            if os.fstat(f.fileno()).st_size > cap:
+                return None
+            return json.loads(f.read(cap + 1).decode("utf-8", "replace"))
     except (OSError, ValueError):
         return None
 
 
 def _sc_read(path, cap=1024 * 1024):
+    f = _sc_open_regular(path)
+    if f is None:
+        return None
     try:
-        with open(path, "rb") as f:
+        with f:
             return f.read(cap).decode("utf-8", "replace")
     except OSError:
         return None
@@ -10107,10 +10131,17 @@ def sc_file_sha256(path):
     if key in _SC_HASH_CACHE:
         return _SC_HASH_CACHE[key]
     h = hashlib.sha256()
+    f = _sc_open_regular(path)          # re-checked on the descriptor: the path may have been swapped
+    if f is None:
+        return None
     try:
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        with f:
+            left = SC_HASH_CAP + 1
+            for chunk in iter(lambda: f.read(min(1024 * 1024, max(left, 0))), b""):
+                left -= len(chunk)
                 h.update(chunk)
+            if left <= 0:
+                return None
     except OSError:
         return None
     if len(_SC_HASH_CACHE) > 512:
@@ -10344,10 +10375,13 @@ def sc_git_info(path):
         if lp in seen:
             continue
         seen.add(lp)
+        f = _sc_open_regular(lp)
+        if f is None:
+            continue
         try:
-            with open(lp, "rb") as f:
-                f.seek(max(0, os.path.getsize(lp) - 65536))
-                text = f.read().decode("utf-8", "replace")
+            with f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                text = f.read(65536).decode("utf-8", "replace")
         except OSError:
             continue
         for line in text.splitlines():
@@ -13168,14 +13202,29 @@ def sc_py_direct(proj):
             if line and not line.startswith("-"):
                 spec(line)
     text = _sc_read(os.path.join(proj, "pyproject.toml"), 1024 * 1024) or ""
-    heads = [(m.start(), m.group(1).strip()) for m in re.finditer(r"(?m)^\s*\[([^\[\]]+)\]\s*$", text)]
-    for m in re.finditer(r"(?ms)^\s*([A-Za-z0-9_.-]+)\s*=\s*\[(.*?)\]\s*(?:#[^\n]*)?$", text):
-        sec = ([h for pos, h in heads if pos < m.start()] or [""])[-1]
-        key = m.group(1)
-        if (sec == "project" and key == "dependencies") or (sec == "tool.uv" and key == "dev-dependencies") or \
-                sec in ("project.optional-dependencies", "dependency-groups", "tool.pdm.dev-dependencies"):
-            for q in re.findall(r"[\"']([^\"']+)[\"']", m.group(2)):
-                spec(q)
+    sec, key, buf, depth = "", None, [], 0           # one pass over the lines; arrays tracked by bracket depth
+    for line in text.splitlines()[:50000]:
+        if key is None:
+            s = line.strip()
+            hm = re.match(r"\[([^\[\]]+)\]\s*(?:#.*)?$", s)
+            if hm:
+                sec = hm.group(1).strip()
+                continue
+            km = re.match(r"([A-Za-z0-9_.-]+)\s*=\s*\[(.*)$", s)
+            if not km:
+                continue
+            key, rest, buf, depth = km.group(1), km.group(2), [], 1
+        else:
+            rest = line
+        bare = re.sub(r"\"[^\"]*\"|'[^']*'", "", rest).split("#", 1)[0]      # quotes out first, then a comment
+        depth += bare.count("[") - bare.count("]")
+        buf.append(rest)
+        if depth <= 0 or len(buf) > 2000:
+            if (sec == "project" and key == "dependencies") or (sec == "tool.uv" and key == "dev-dependencies") or \
+                    sec in ("project.optional-dependencies", "dependency-groups", "tool.pdm.dev-dependencies"):
+                for q in re.findall(r"[\"']([^\"']+)[\"']", "\n".join(buf)):
+                    spec(q)
+            key = None
     for section in ("pyproject.toml", "Pipfile"):
         body = text if section == "pyproject.toml" else (_sc_read(os.path.join(proj, "Pipfile"), 512 * 1024) or "")
         cur = False
@@ -13252,9 +13301,13 @@ def sc_yarn_pnp(path):
     if i < 0:
         return members, tops
     body = text[i:]
-    root = re.search(r"\[\s*null\s*,[\s\\]*\[[\s\\]*\[\s*null\s*,[\s\\]*\{(.*?)\"linkType\"", body, re.S)
-    if root:
-        for dn, dr in re.findall(r"\[\s*\"((?:@[^\"/]+/)?[^\"@][^\"]*)\"\s*,[\s\\]*\"([^\"]+)\"\s*\]", root.group(1)):
+    # The workspace root is the first entry, [null, [[null, {...}]]]. Found with plain string searches in a
+    # bounded window (a regex with a lazy span here backtracks quadratically on a crafted file).
+    j = body.find("[null")
+    head = re.match(r"\[\s*null\s*,[\s\\]*\[[\s\\]*\[\s*null\s*,[\s\\]*\{", body[j:j + 256]) if j >= 0 else None
+    end = body.find('"linkType"', j, j + 4 * 1024 * 1024) if head else -1
+    if end > 0:
+        for dn, dr in re.findall(r"\[\s*\"((?:@[^\"/]+/)?[^\"@][^\"]*)\"\s*,[\s\\]*\"([^\"]+)\"\s*\]", body[j:end]):
             v = _sc_npm_ref_version(dr)
             if v:
                 tops[dn] = (dn, v)

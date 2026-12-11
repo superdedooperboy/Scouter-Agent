@@ -5328,6 +5328,16 @@ function aiSupplyChips(p){
   else if(p.trust==='new') f.push('<span title="This version is younger than the cool-down.">'+aiChip('new release','var(--sev-low)')+'</span>');
   if(p.install_scripts) f.push('<span title="Packages in this tree run code when installed.">'+aiChip('install script','var(--muted)')+'</span>');
   if(p.pinned==='none'&&p.ecosystem!=='remote') f.push('<span title="No version pinned: every new release runs automatically.">'+aiChip('unpinned','var(--muted)')+'</span>');
+  const rt=p.runtime;
+  if(rt){
+    const n=rt.counts||{}, list=(t,a)=>(a&&a.length)?(t+': '+a.join(', ')):'';
+    const tip=[rt.bound?('Running as pid '+(rt.pids||[]).join(', ')):'Not running now',
+      rt.learning?'Learning what it normally does (first day of running).':'Baseline learned: new destinations, shells and download tools are flagged.',
+      list('Destinations',rt.destinations),list('Programs started',rt.programs),list('Credential stores read',rt.credential_stores)].filter(Boolean).join('\n');
+    if(rt.bound) f.push('<span title="'+esc(tip)+'">'+aiChip(rt.learning?'running · learning':'running','var(--good)')+'</span>');
+    else f.push('<span title="'+esc(tip)+'">'+aiChip('seen running','var(--muted)')+'</span>');
+    if(n.credential_stores) f.push('<span title="'+esc((rt.credential_stores||[]).join(', '))+'">'+aiChip('read credentials ×'+n.credential_stores,'var(--sev-high)')+'</span>');
+  }
   return f;
 }
 function aiSurfDraw(){

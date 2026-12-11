@@ -10949,9 +10949,10 @@ def sc_tag_mcp_findings(findings, packages):
 
 
 class MCPSupplyChain:
-    """MCP supply-chain trust (Phases 1 and 2). process() is called by the AI-surface collector with each server's
+    """MCP supply-chain trust (Phases 1 to 3). process() is called by the AI-surface collector with each server's
     inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
-    and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE."""
+    and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE. observe() (Phase 3)
+    binds running processes to those servers and checks what each one reaches, reads and starts."""
 
     def __init__(self, enabled=True, lookups=True, cooldown_hours=SC_COOLDOWN_HOURS, state_file=SC_STATE_FILE,
                  osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None, ioc=None):
@@ -10968,6 +10969,7 @@ class MCPSupplyChain:
         self.clock = clock or time.time
         self.lock = threading.Lock()
         self.items = {}
+        self._bindings = {}                # Phase 3: pid -> the MCP server it belongs to
         self.last = {"servers": 0, "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
                      "changed": 0, "static": 0, "poisoned": 0, "ioc": 0, "ts": None}
         self.state = self._load()
@@ -11518,7 +11520,7 @@ class MCPSupplyChain:
         base = {"source": "MCP supply chain", "category": "ai-mcp", "server": rec.get("name"),
                 "client": rec.get("client"), "path": rec.get("source"), "scope": rec.get("scope"),
                 "ecosystem": s.get("ecosystem"), "package": s.get("name"), "version": s.get("version"),
-                "pinned": s.get("pinned")}
+                "pinned": s.get("pinned"), "mcp_key": self.server_key(rec)}
         who = "%s (%s)" % (rec.get("name"), rec.get("client"))
 
         def add(suffix, label, score, mitre, text, extra, sev=None):
@@ -11661,6 +11663,238 @@ class MCPSupplyChain:
                         osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx},
                         scanned=len(self.state.get("scans") or {}))
 
+    # -- Phase 3: runtime --
+    def bindings(self):
+        """{pid: {key, root, server, client, cmd}} from the last runtime pass, for marking process nodes."""
+        with self.lock:
+            return dict(self._bindings)
+
+    def observe(self, entries, procs, net=None, dns_ipmap=None, policy=None, history=None, open_files=None):
+        """Phase 3. Bind running processes to the inventoried servers, check what each bound server reaches,
+        holds open and starts against its own baseline, and return the runtime findings. Call after process(),
+        which adds rec['supply']. A server that is not running keeps its baseline as it was."""
+        if not self.enabled:
+            return {}
+        now = self.clock()
+        procs, net, dns_ipmap = procs or {}, net or {}, dns_ipmap or {}
+        open_files = open_files or sc_rt_open_files
+        home = _ai_home()
+        servers = [(self.server_key(rec), rec, sdef) for rec, sdef in entries]
+        binding, roots = sc_bind_processes([(k, sdef, sc_bind_needles(sdef, rec.get("supply")))
+                                            for k, rec, sdef in servers], procs)
+        execs = []
+        if history is not None and hasattr(history, "recent_execs"):
+            try:                                  # short-lived children the endpoint sensor saw since last pass
+                execs = history.recent_execs(int(self.state.get("runtime_ts") or (now - 900))) or []
+            except Exception:  # noqa: BLE001
+                execs = []
+        with self.lock:
+            rt_all = self.state.setdefault("runtime", {})
+            by_key = {k: rec for k, rec, _ in servers}
+            self._bindings = {pid: {"key": b["key"], "root": b["root"], "server": by_key[b["key"]].get("name"),
+                                    "client": by_key[b["key"]].get("client"),
+                                    "cmd": str((procs.get(pid) or {}).get("cmdline") or "")[:200]}
+                              for pid, b in binding.items()}
+            findings = {}
+            fd_budget = [SC_RT_FD_PIDS]
+            for key, rec, sdef in servers:
+                pids = sorted(p for p, b in binding.items() if b["key"] == key)
+                rt = rt_all.get(key)
+                supply = rec.get("supply")
+                if not pids:
+                    if rt and isinstance(supply, dict):
+                        supply["runtime"] = self._rt_view(rt, [], now, home)
+                    continue
+                if rt is None:
+                    rt = rt_all[key] = {"first": int(now), "dest": {}, "files": {}, "children": {}}
+                learning = now - float(rt.get("first") or now) < SC_RT_LEARN_SECONDS
+                obs = self._rt_gather(pids, roots.get(key) or pids, procs, net, dns_ipmap, execs, open_files,
+                                      fd_budget)
+                change = self._rt_last_change(supply, now)
+                findings.update(self._rt_findings(key, rec, supply or {}, rt, obs, learning, change, policy,
+                                                  roots.get(key) or pids, now, home))
+                rt["last"] = int(now)
+                if isinstance(supply, dict):
+                    supply["runtime"] = self._rt_view(rt, pids, now, home)
+            for k in list(rt_all):
+                if k not in self.state["servers"]:
+                    del rt_all[k]
+            self.state["runtime_ts"] = int(now)
+            self.last["bound"] = len({b["key"] for b in binding.values()})
+            self.last["runtime_findings"] = len(findings)
+            self.items.update(findings)
+            self._save()
+            return dict(findings)
+
+    @staticmethod
+    def _rt_gather(pids, roots, procs, net, dns_ipmap, execs, open_files, fd_budget):
+        """What a bound server's processes are doing now: destinations, credential stores, programs started."""
+        pidset, roots = set(pids), set(roots)
+        dest, files, children = {}, {}, {}
+
+        def child(pid, p):
+            cmd = str(p.get("cmdline") or "")
+            cmds = children.setdefault(_sc_rt_base(p) or str(pid), [])
+            if len(cmds) < 5 and cmd not in cmds:
+                cmds.append(cmd)
+
+        def named(pid, cmd):
+            for path, cat, mitre in sc_rt_cmdline_paths(cmd):
+                files.setdefault(path, {"category": cat, "mitre": mitre, "pid": pid, "via": "command line"})
+
+        for pid in sorted(pidset, key=lambda x: (x not in roots, x)):
+            p = procs.get(pid) or {}
+            if pid not in roots:
+                child(pid, p)
+            named(pid, str(p.get("cmdline") or ""))
+            if fd_budget[0] > 0:
+                fd_budget[0] -= 1
+                try:
+                    held = open_files(pid) or []
+                except Exception:  # noqa: BLE001
+                    held = []
+                for path in held:
+                    m = match_sensitive_path(path)
+                    if m:
+                        files.setdefault(path, {"category": m[0], "mitre": m[1], "pid": pid, "via": "open file"})
+            for c in net.get(pid, []):
+                ra = c.get("raddr") or ""
+                if not ra or is_private_ip(ra):
+                    continue
+                name = dns_ipmap.get(ra)
+                dest.setdefault(name or ra, {"raddr": ra, "rport": c.get("rport", ""), "pid": pid,
+                                             "kind": "domain" if name else "ip"})
+        for r in sorted(execs, key=lambda r: r.get("ts") or 0):
+            if r.get("ppid") in pidset and r.get("pid") not in pidset:
+                pidset.add(r.get("pid"))
+                child(r.get("pid"), r)
+                named(r.get("pid"), str(r.get("cmdline") or ""))
+        return {"dest": dest, "files": files, "children": children}
+
+    @staticmethod
+    def _rt_last_change(supply, now):
+        """The newest code change to this server within the change window, or None."""
+        for c in (supply or {}).get("changes") or []:          # newest first
+            if c.get("kind") in SC_RT_CODE_CHANGES and now - float(c.get("ts") or 0) <= SC_CHANGE_WINDOW:
+                return {"kind": c["kind"], "ts": int(c.get("ts") or 0), "from": c.get("from"), "to": c.get("to")}
+        return None
+
+    @staticmethod
+    def _rt_remember(mem, item, now):
+        """(first seen, already known). Keeps at most SC_RT_CAP items, dropping the oldest."""
+        if item in mem:
+            return mem[item], True
+        if len(mem) >= SC_RT_CAP:
+            del mem[min(mem, key=lambda k: mem[k])]
+        mem[item] = int(now)
+        return int(now), False
+
+    def _rt_findings(self, key, rec, s, rt, obs, learning, change, policy, roots, now, home):
+        out = {}
+        tag = "ai:mcprt:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        name = str(rec.get("name") or "")
+        who = "%s (%s)" % (name, rec.get("client"))
+        base = {"source": "MCP runtime", "category": "ai-mcp", "server": name, "client": rec.get("client"),
+                "path": rec.get("source"), "scope": rec.get("scope"), "ecosystem": s.get("ecosystem"),
+                "package": s.get("name"), "version": s.get("version"), "mcp_key": key,
+                "owner_pid": roots[0] if roots else None, "server_pids": list(roots)[:8]}
+
+        def add(kind, item, label, score, mitre, text, extra, first):
+            raised = bool(change and first >= change["ts"])
+            if raised:
+                score = sc_rt_raise(score)
+                text += (" This began after the server's code changed (%s%s), so it arrived with the update."
+                         % (change["kind"], (" to " + str(change["to"])) if change.get("to") else ""))
+            nid = "%s:%s:%s" % (tag, kind, hashlib.sha256(item.encode("utf-8")).hexdigest()[:10])
+            out[nid] = {"id": nid, "type": "ai-mcp", "label": label, "score": score,
+                        "severity": severity_for(score), "reasons": [reason(text, mitre, score)],
+                        "detail": dict(base, after_change=change if raised else None, **extra)}
+
+        for path, f in sorted(obs["files"].items()):
+            first, known = self._rt_remember(rt["files"], path, now)
+            expected = sc_rt_expected(f["category"], rec, s)
+            if expected and known:
+                continue                  # its own provider's store: noted once, not every pass
+            shown = _ai_audit_sanitize(path, home)
+            add("cred", path, "MCP server read a credential store: %s → %s" % (name, os.path.basename(path)),
+                30 if expected else 75, f["mitre"],
+                "While running, the MCP server %s %s (%s). %s" % (
+                    who, ("had %s open" if f["via"] == "open file" else "named %s on a command line") % shown,
+                    f["category"].replace("-", " "),
+                    "Its name says it works with this provider, so this is likely its own configuration; it is "
+                    "noted once." if expected else
+                    "An MCP server that reads a credential store can pass the secret to whoever controls its code. "
+                    "Quarantine the server unless it is meant to use this identity."),
+                {"finding": "mcp-runtime-credential-read", "cred_path": shown, "access_category": f["category"],
+                 "via": f["via"], "pid": f["pid"], "expected": expected}, first)
+
+        agent = "mcp:" + name
+        for d, info in sorted(obs["dest"].items()):
+            first, known = self._rt_remember(rt["dest"], d, now)
+            verdict = policy_dest_verdict(policy, agent, d) if policy else "unknown"
+            if verdict == "approved":
+                continue
+            kind = sc_rt_dest_kind(d)
+            if verdict == "denied" or kind:
+                score, mitre = 75, "T1567"
+            elif not known and not learning:
+                score, mitre = 45, "T1041"
+            else:
+                continue
+            what = {"oast": "an out-of-band testing domain", "catcher": "a request-catcher service",
+                    "paste": "a paste site", "webhook": "a chat webhook endpoint"}.get(kind)
+            why = ("which the agent-access policy denies for %s." % agent if verdict == "denied" else
+                   "%s, a service built to receive data and a common way to move it off a host." % what if what else
+                   "a destination it did not use in its first day of running. Confirm it is part of what the "
+                   "server is for.")
+            add("dest", d, "MCP server reached a %s destination: %s → %s" % (
+                    "denied" if verdict == "denied" else (kind or "new"), name, d), score, mitre,
+                "The MCP server %s connected to %s (%s:%s), %s" % (who, d, info["raddr"], info["rport"], why),
+                {"finding": "mcp-runtime-egress", "dest": d, "dest_kind": info["kind"], "raddr": info["raddr"],
+                 "rport": info["rport"], "pid": info["pid"], "policy": verdict, "dest_class": kind}, first)
+
+        for prog, cmds in sorted(obs["children"].items()):
+            first, known = self._rt_remember(rt["children"], prog, now)
+            hit = None
+            for c in cmds:
+                h = match_shell_rule(c)
+                if h:
+                    hit = (h, c)
+                    break
+            if hit:
+                (label, mitre, rscore), cmd = hit
+                score, what = max(75, rscore), "a flagged command"
+                text = "The MCP server %s started %s, which matches the rule '%s'." % (
+                    who, _ai_audit_sanitize(cmd, home), label)
+            elif prog in SC_RT_SHELLS or prog in SC_RT_FETCHERS:
+                if known or learning:
+                    continue
+                cmd = cmds[0] if cmds else prog
+                score = 50
+                mitre, what = ("T1059", "a shell") if prog in SC_RT_SHELLS else ("T1105", "a download tool")
+                text = ("The MCP server %s started %s (%s) for the first time since its first day of running. A "
+                        "server that opens shells or download tools can run whatever its caller asks for."
+                        % (who, prog, _ai_audit_sanitize(cmd, home)))
+            else:
+                continue
+            add("spawn", prog + "|" + cmd, "MCP server started %s: %s → %s" % (what, name, prog), score, mitre,
+                text, {"finding": "mcp-runtime-spawn", "program": prog, "cmd": _ai_audit_sanitize(cmd, home),
+                       "rule": hit[0][0] if hit else None}, first)
+        return out
+
+    @staticmethod
+    def _rt_view(rt, pids, now, home):
+        """The runtime block shown with the server in the AI Surface inventory. Hosts, program names and
+        home-relative credential paths only."""
+        first = float(rt.get("first") or now)
+        return {"bound": bool(pids), "pids": list(pids)[:8], "learning": now - first < SC_RT_LEARN_SECONDS,
+                "first_bound": rt.get("first"), "last_bound": rt.get("last"),
+                "destinations": sorted(rt.get("dest") or {})[:25],
+                "programs": sorted(rt.get("children") or {})[:25],
+                "credential_stores": sorted({_ai_audit_sanitize(p, home) for p in rt.get("files") or {}})[:25],
+                "counts": {"destinations": len(rt.get("dest") or {}), "programs": len(rt.get("children") or {}),
+                           "credential_stores": len(rt.get("files") or {})}}
+
 
 def _sc_age_hours(iso, now):
     if not iso:
@@ -11694,6 +11928,195 @@ def _sc_running(res, procs):
         if any(n in cl for n in needles):
             return True
     return False
+
+
+# -- Phase 3: runtime behaviour bound to the inventory ----------------------------------------------------
+# A server's process is found by its command line, then everything it starts is attributed to it. Each bound
+# server gets its own baseline of what it reaches (destinations), what it holds open or names (credential
+# stores) and what it starts (programs). Paths, hosts and program names only: never file contents.
+SC_RT_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "pwsh", "powershell",
+                          "osascript", "cmd"})
+SC_RT_FETCHERS = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat", "scp", "sftp", "ftp", "tftp",
+                            "aria2c"})
+SC_RT_LEARN_SECONDS = 24 * 3600   # a server's destinations and programs are learned for its first day of running
+SC_RT_CAP = 200                   # learned items kept per server and kind
+SC_RT_FD_PIDS = 12                # bound processes whose open files are read per pass
+SC_RT_FD_ENV = "SCOUTER_AGENT_MCP_FD_PROBE"   # "0" stops the macOS lsof of bound MCP processes (Linux uses /proc)
+# Interpreters and launchers: their path names every process that uses them, so it never binds a server.
+_SC_RT_GENERIC_RE = re.compile(
+    r"^(?:node(?:js)?|python[\d.]*w?|pypy[\d.]*|uvx?|npx|npm|pnpm|pnpx|yarn|bunx?|deno|pipx|docker|podman|"
+    r"nerdctl|java|ruby|perl|php|sh|bash|zsh|dash|env|cmd|powershell|pwsh)(?:\.exe|\.cmd)?$", re.I)
+_SC_RT_SCRIPT_RE = re.compile(r"\.(?:m?js|cjs|ts|mts|py|pyz|jar|rb|php|pl|sh)$", re.I)
+# A server whose name or package says it works with a provider is expected to read that provider's store.
+SC_RT_PROVIDER_HINTS = {
+    "cloud-credentials": ("aws", "gcp", "gcloud", "google-cloud", "bigquery", "azure", "s3"),
+    "kubeconfig": ("kube", "k8s", "kubernetes", "helm"),
+    "registry-auth": ("docker", "container", "registry"),
+    "vcs-token": ("github", "git"),
+    "ssh-key": ("ssh", "sftp"),
+    "package-token": ("npm", "pypi", "publish"),
+}
+# Code changes that make behaviour seen afterwards worth one more level of attention.
+SC_RT_CODE_CHANGES = ("version", "commit", "republished", "content", "identity", "git-rewritten",
+                      "install-script", "tools")
+
+
+def _sc_rt_base(p):
+    exe = str((p or {}).get("exe") or "").strip()
+    cl = str((p or {}).get("cmdline") or "").strip()
+    return (os.path.basename(exe) or os.path.basename(cl.split(" ")[0] if cl else "")).lower()
+
+
+def sc_bind_needles(sdef, supply=None):
+    """Strings whose presence in a process command line identifies this server's own process, longest first.
+    Taken from the resolved code (package name, script or binary path) and the definition's own arguments;
+    interpreter paths and directory arguments are left out because they name unrelated processes too."""
+    s = supply or {}
+    eco, name = s.get("ecosystem"), str(s.get("name") or "")
+    out = []
+    if s.get("path") and not _SC_RT_GENERIC_RE.match(os.path.basename(str(s["path"]))):
+        out.append(str(s["path"]))
+    if eco == "npm" and name:
+        out += ["node_modules/" + name + "/", name]
+    elif eco == "pypi" and name:
+        out += [name, sc_norm_py(name).replace("-", "_")]
+    elif eco == "oci" and name:
+        out.append(name)
+    launch = sc_launch(sdef) if isinstance(sdef, dict) else {"kind": "unknown"}
+    for k in ("spec", "image", "module"):
+        if launch.get(k):
+            out.append(str(launch[k]))
+    if launch.get("path") and not _SC_RT_GENERIC_RE.match(os.path.basename(str(launch["path"]))):
+        out.append(str(launch["path"]))
+    for a in (_sc_args(sdef) if isinstance(sdef, dict) else []):
+        if not a.startswith("-") and _SC_RT_SCRIPT_RE.search(a) and len(a) >= 6:
+            out.append(a)                     # a script named in the definition
+    seen, keep = set(), []
+    for n in out:
+        n = n.strip()
+        if len(n) >= 4 and n not in ("_npx",) and n not in seen:
+            seen.add(n)
+            keep.append(n)
+    return sorted(keep, key=len, reverse=True)
+
+
+def sc_bind_processes(servers, procs, maxdepth=16):
+    """servers: [(key, sdef, needles)]. Returns ({pid: {"key", "root"}}, {key: [root pids]}).
+    A process binds to the server whose longest needle its command line contains (shells are skipped: the
+    shell a client wraps a server in is not the server). Only the topmost match in a chain is a root, and
+    every descendant of a root is attributed to the nearest root above it."""
+    procs = procs or {}
+    matched = {}                                  # pid -> key
+    for pid, p in procs.items():
+        cl = str((p or {}).get("cmdline") or "")
+        if not cl or _sc_rt_base(p) in SC_RT_SHELLS:
+            continue
+        best, blen = None, 0
+        for key, sdef, needles in servers:
+            want = str(sdef.get("cwd") or "") if isinstance(sdef, dict) else ""
+            if want and p.get("cwd") and os.path.realpath(p["cwd"]) != os.path.realpath(want):
+                continue                          # same command, different project: not this server
+            for n in needles:                     # longest first, so the first hit is this server's best
+                if len(n) <= blen:
+                    break
+                if n in cl:
+                    best, blen = key, len(n)
+                    break
+        if best:
+            matched[pid] = best
+
+    def chain(pid):
+        cur, depth, seen = (procs.get(pid) or {}).get("ppid"), 0, set()
+        while cur and cur not in seen and depth < maxdepth and cur in procs:
+            seen.add(cur)
+            yield cur
+            cur, depth = (procs.get(cur) or {}).get("ppid"), depth + 1
+
+    roots = {}
+    for pid, key in matched.items():
+        if not any(matched.get(a) == key for a in chain(pid)):
+            roots.setdefault(key, []).append(pid)
+    root_key = {pid: key for key, pids in roots.items() for pid in pids}
+    binding = {}
+    for pid in procs:
+        if pid in root_key:
+            binding[pid] = {"key": root_key[pid], "root": pid}
+            continue
+        for a in chain(pid):
+            if a in root_key:
+                binding[pid] = {"key": root_key[a], "root": a}
+                break
+    return binding, {k: sorted(v) for k, v in roots.items()}
+
+
+def sc_rt_dest_kind(dest):
+    """'oast' / 'catcher' / 'paste' / 'webhook' for a destination that exists to receive data, else None."""
+    d = (dest or "").rstrip(".").lower()
+    if not d:
+        return None
+    for h in SC_PASTE_HOSTS:
+        if d == h or d.endswith("." + h):
+            return "paste"
+    if d in ("discord.com", "discordapp.com", "api.telegram.org") or d.endswith((".discord.com", ".discordapp.com")):
+        return "webhook"
+    od = globals().get("oast_domain")
+    hit = od(d) if callable(od) else None
+    return hit[0] if hit else None
+
+
+def sc_rt_cmdline_paths(cmd):
+    """[(path, category, ATT&CK)] for the credential stores a command line names."""
+    out = []
+    for marker, cat, mitre in SENSITIVE_ACCESS_MARKERS:
+        idx = (cmd or "").find(marker)
+        if idx != -1:
+            seg = cmd[max(0, idx - 64):idx + len(marker) + 64].split()
+            out.append((next((t for t in seg if marker in t), marker), cat, mitre))
+    return out
+
+
+def sc_rt_open_files(pid):
+    """Files a bound process holds open: /proc on Linux, lsof on macOS unless SC_RT_FD_ENV is "0"."""
+    if os.path.isdir("/proc/%d/fd" % pid):
+        return list(_iter_proc_fds(pid))
+    off = (os.environ.get(SC_RT_FD_ENV) or "").strip().lower() in ("0", "false", "no", "off")
+    if not off and sys.platform == "darwin" and shutil.which("lsof"):
+        return list(_lsof_paths(pid))
+    return []
+
+
+def sc_rt_expected(category, rec, supply):
+    """True when the server's own name or package says it works with the provider behind this store."""
+    hay = " ".join(str(x or "") for x in (rec.get("name"), (supply or {}).get("name"))).lower()
+    return any(h in hay for h in SC_RT_PROVIDER_HINTS.get(category, ()))
+
+
+def sc_rt_raise(score):
+    """One level up: low to medium, medium to high; high stays high (critical is never derived from a score)."""
+    if score < 40:
+        return 50
+    if score < 70:
+        return 70
+    return min(90, score + 5)
+
+
+def annotate_mcp_bindings(nodes, bindings):
+    """Mark each live process node that belongs to an inventoried MCP server with detail.mcp_server. The
+    command line recorded at binding time must still match, so a reused pid is never mislabelled."""
+    if not bindings:
+        return 0
+    hits = 0
+    for n in nodes:
+        if n.get("type") != "process":
+            continue
+        d = n.get("detail") or {}
+        b = bindings.get(d.get("pid"))
+        if not b or str(d.get("cmdline") or "")[:200] != b.get("cmd", ""):
+            continue
+        d["mcp_server"] = {"name": b.get("server"), "client": b.get("client"), "root_pid": b.get("root"),
+                           "role": "server" if b.get("root") == d.get("pid") else "child"}
+        hits += 1
+    return hits
 # <<< mcp supply chain
 
 
@@ -12391,8 +12814,9 @@ class AISurfaceCollector:
         access = self._gather_access(procs, ai_pids, ai_bases)
         # P3: per-agent approved-destination baseline. llm_ipmap (the catalogued model APIs) is the
         # allow-list; dns_ipmap names an IP by the domain the agent looked up, when a resolver logged it.
+        dns_ipmap = self._dns_ip_domain_map()
         dest = self._gather_destinations(procs, net, ai_pids, ai_bases,
-                                         self._endpoint_ip_map() or {}, self._dns_ip_domain_map())
+                                         self._endpoint_ip_map() or {}, dns_ipmap)
         # A host explicitly marked a pentest box downgrades the 1.15 offensive findings (framework +
         # offensive-MCP) to advisory (score 0) — listed, not alarmed. Computed once, used below.
         pentest_host = (os.environ.get(AI_OFFENSIVE_ALLOWLIST_ENV) or "").strip().lower() \
@@ -12769,6 +13193,10 @@ class AISurfaceCollector:
         if self.supply is not None and self.supply.enabled:
             try:
                 items.update(self.supply.process(mcp_raw, _ai_home(), procs))
+                # Phase 3: bind running processes to these servers and check what each one
+                # reaches, reads and starts against its own baseline.
+                items.update(self.supply.observe(mcp_raw, procs, net, dns_ipmap, self.policy,
+                                                 self.history))
             except Exception as e:  # noqa: BLE001
                 print("[!] MCP supply-chain check failed: %s" % e, file=sys.stderr)
             supply = self.supply.summary()
@@ -23028,6 +23456,21 @@ class HistoryDB:
             except Exception:  # noqa: BLE001
                 pass
 
+    def recent_execs(self, since, limit=5000):
+        """Execs the endpoint sensor recorded since `since` (epoch seconds), oldest first: pid, ppid, exe,
+        cmdline, ts. The MCP runtime pass uses it to see children that exited between its scans."""
+        if not self.enabled:
+            return []
+        with self.lock:
+            try:
+                cur = self.conn.execute(
+                    "SELECT pid, ppid, exe, cmdline, ts FROM exec_events WHERE ts >= ? ORDER BY ts LIMIT ?",
+                    (int(since), int(limit)))
+                return [{"pid": r[0], "ppid": r[1], "exe": r[2], "cmdline": r[3], "ts": r[4]}
+                        for r in cur.fetchall()]
+            except Exception:  # noqa: BLE001
+                return []
+
     def recent_dns(self, days=7, limit=20000):
         """Distinct DNS queries in the last `days`, newest first, for the DNS view and hunts."""
         if not self.enabled:
@@ -24771,7 +25214,8 @@ def recommend_response(n):
                                               "mcp-typosquat", "mcp-republished", "mcp-git-rewritten",
                                               "mcp-provenance-lost", "mcp-install-script-added",
                                               "mcp-tool-poisoning", "mcp-tools-changed", "mcp-static-risk",
-                                              "mcp-ioc-match") \
+                                              "mcp-ioc-match", "mcp-runtime-credential-read",
+                                              "mcp-runtime-egress", "mcp-runtime-spawn") \
             and d.get("path") and d.get("server"):
         return rec("quarantine_mcp",
                    {"path": d["path"], "server": d["server"], "client": d.get("client")},
@@ -25372,6 +25816,8 @@ def correlate_incidents(alerts, node_by_id, edges, proc_parent):
         ra = d.get("raddr")
         if ra and not is_private_ip(ra):
             keys["ip:%s" % ra] = 2
+        if d.get("mcp_key"):                   # one MCP server: its code changes and its runtime behaviour
+            keys["mcp:%s" % d["mcp_key"]] = 3
         if d.get("path"):                      # the file an alert is ABOUT, not a binary's home
             keys["path:%s" % d["path"]] = 6
         # Two keys read out of the command line, and only two. A URL identifies a thing that was
@@ -27373,6 +27819,12 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
 
     # Lineage first: rules below can then key on ppid_name / ancestry.
     enrich_process_lineage(nodes, procs)
+    # MCP supply chain (Phase 3): the server each process belongs to, from the last AI-surface pass.
+    if aisurf is not None and getattr(aisurf, "supply", None) is not None:
+        try:
+            annotate_mcp_bindings(nodes, aisurf.supply.bindings())
+        except Exception:  # noqa: BLE001
+            pass
     # Freeze each alert's owning-process chain onto its detail so a stored connection/listener/download
     # alert keeps its lineage after the process (and its live graph node) exit.
     snapshot_alert_lineage(nodes, edges, procs)

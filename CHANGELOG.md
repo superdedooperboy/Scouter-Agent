@@ -317,6 +317,30 @@ agents, versioned independently.
     findings carry an **MCP** tag naming the servers, in the console and in the managing server's
     rollup.
 
+- **MCP supply-chain trust, part 3: what each server does while it runs.** Both agents, on the
+  endpoint. Each running MCP server is matched to its inventory entry by its command line (and its
+  working folder, when both are known), and everything it starts is attributed to it. Short-lived
+  children come from the exec history when the endpoint sensor is on.
+  - Each server keeps its own baseline: the destinations it reaches, the credential stores it holds
+    open or names, and the programs it starts. Destinations and programs are learned during its first
+    day of running; after that, new ones are flagged.
+  - New findings, all recommending `quarantine_mcp`:
+    - *MCP server read a credential store* (high). Low and shown once when the server's own name says
+      it works with that provider, such as an AWS server reading `~/.aws/credentials`.
+    - *MCP server reached a destination* (medium when new; high for paste sites, chat webhooks,
+      out-of-band testing domains and request catchers, even while learning). The agent-access
+      policy applies per server as `mcp:<name>`, for both approved and denied destinations.
+    - *MCP server started a program* (medium for a new shell or download tool; high for any command
+      that matches a dangerous-command rule, even while learning).
+  - Behavior that first appears after the server's code changed is raised one level, never to
+    critical. The change finding and the behavior share one investigation, and runtime findings
+    also join the investigation of the agent process that launched the server.
+  - Process nodes carry the server they belong to (`detail.mcp_server`). The AI Surface shows a
+    *running* or *running · learning* chip, with destinations, programs and credential stores on
+    hover, and a *read credentials* chip.
+  - On macOS the open files of up to 12 bound processes are read with `lsof` on each pass; set
+    `SCOUTER_AGENT_MCP_FD_PROBE=0` to turn that off. Linux reads `/proc`.
+
 ### Changed
 
 - **A shorter README, with guides.** The README went from about 1,900 lines to under 200: an overview,

@@ -10966,6 +10966,7 @@ class MCPSupplyChain:
         self.projects = projects           # ... and the packages installed inside each project
         self.pkg_items = {}
         self._proj_cache = {}              # project root -> (stamp, members, direct entries); memory only
+        self._conda_system = True          # also look in /opt and Homebrew's Caskroom for conda installs
         self.ioc = ioc                     # IOCFeeds: package and hash indicators from threat feeds
         self.lookups = lookups
         self.cli_cooldown = cooldown_hours
@@ -11757,6 +11758,7 @@ class MCPSupplyChain:
             roots[site] = {"eco": "pypi", "first": (old_roots.get(site) or {}).get("first") or int(now),
                            "tops": entries, "tool": tool}
         deps = {}                           # project root -> every installed package (kept in memory, not saved)
+        self._conda_system = system
         if self.projects:
             self._project_roots(home, project_roots, old_roots, roots, deps, mbudget, now)
 
@@ -11783,6 +11785,8 @@ class MCPSupplyChain:
             wanted, seen_w = [], set()
             for path, r in roots.items():
                 oe = _sc_osv_eco(r["eco"])
+                if not oe:
+                    continue
                 names = {m[0] for m in deps.get(path) or []} if r.get("project") else \
                     {n for e in r["tops"].values() for n in [e["n"]] + [t[0] for t in e.get("tree") or []]}
                 for pname in sorted(names):
@@ -11795,9 +11799,11 @@ class MCPSupplyChain:
             except Exception:  # noqa: BLE001
                 pass
             memo = {}                       # projects share most packages: match each (name, version) once
+            oe_known = _sc_osv_eco          # conda has no OSV ecosystem; its packages are inventoried only
             for path, r in roots.items():
                 if r.get("project"):
-                    malicious += self._project_malicious(osv, path, r, deps.get(path) or [], procs, memo)
+                    if oe_known(r["eco"]):
+                        malicious += self._project_malicious(osv, path, r, deps.get(path) or [], procs, memo)
                     continue
                 oe = _sc_osv_eco(r["eco"])
                 for rel, e in r["tops"].items():
@@ -11873,7 +11879,7 @@ class MCPSupplyChain:
                 live.add(nm)
                 prior = old_roots.get(nm) or {}
                 stamp = _sc_stamp(nm, os.path.join(nm, ".package-lock.json"), os.path.join(nm, ".pnpm"),
-                                  os.path.join(proj, "package.json"))
+                                  os.path.join(proj, "package.json"), os.path.join(proj, "yarn.lock"))
                 cached = self._proj_cache.get(nm)
                 if not (cached and cached[0] == stamp):
                     if reads[0] <= 0:               # out of reads this pass: keep what was read before
@@ -11900,6 +11906,20 @@ class MCPSupplyChain:
                                "tops": {n: {"n": n, "v": v, "top": True} for n, v in dists.items()
                                         if direct_py is None or n in direct_py},
                                "project": proj, "count": len(dists)}
+                deps[site] = list(dists.items())
+        for env in sc_conda_envs(home, self._conda_system):
+            meta = os.path.join(env, "conda-meta")
+            pkgs = sc_conda_packages(env)
+            asked = sc_conda_requested(env)
+            roots[meta] = {"eco": "conda", "first": (old_roots.get(meta) or {}).get("first") or int(now),
+                           "tops": {n: {"n": n, "v": v, "top": True} for n, v in pkgs.items() if asked and n in asked},
+                           "project": env, "kind": "conda", "count": len(pkgs)}
+            deps[meta] = list(pkgs.items())
+            for site in sorted(glob.glob(os.path.join(glob.escape(env), "lib", "python3*", "site-packages")))[:2]:
+                dists = sc_conda_pip_dists(site, pkgs)
+                roots[site] = {"eco": "pypi", "first": (old_roots.get(site) or {}).get("first") or int(now),
+                               "tops": {n: {"n": n, "v": v, "top": True} for n, v in dists.items()},
+                               "project": env, "kind": "conda", "count": len(dists)}
                 deps[site] = list(dists.items())
         for k in [k for k in self._proj_cache if k not in live]:
             self._proj_cache.pop(k, None)
@@ -11932,7 +11952,7 @@ class MCPSupplyChain:
                 if pids is None:
                     pids = sorted(pid for pid, p in (procs or {}).items()
                                   if proj + "/" in str(p.get("cmdline") or ""))[:10]
-                out.append({"root": path, "project": proj, "ecosystem": r["eco"], "name": pname, "version": pver,
+                out.append({"root": path, "project": proj, "kind": r.get("kind"), "ecosystem": r["eco"], "name": pname, "version": pver,
                             "top": pname in direct, "hits": hits[:20], "pids": pids, "where": proj})
         return out
 
@@ -11985,7 +12005,9 @@ class MCPSupplyChain:
             where = _sc_home_rel(m["root"], home)
             run = bool(m.get("pids"))
             add("%s|%s|%s" % (m["root"], m["name"], m["version"]), "malicious",
-                ("Known-malicious package in project %s: %s@%s" % (os.path.basename(m["project"]), m["name"], m["version"]))
+                ("Known-malicious package in %s %s: %s@%s" % (
+                    "conda environment" if m.get("kind") == "conda" else "project", os.path.basename(m["project"]),
+                    m["name"], m["version"]))
                 if m.get("project") else
                 ("Known-malicious package installed: %s@%s" % (m["name"], m["version"])), 95 if run else 80, "T1195.001",
                 "OSV lists %s as malicious (%s). It is installed in %s%s. Remove it, check what ran it, and treat "
@@ -12056,7 +12078,8 @@ class MCPSupplyChain:
                     "roots": len(roots), "npm_roots": sum(1 for r in roots.values() if r.get("eco") == "npm"),
                     "py_roots": sum(1 for r in roots.values() if r.get("eco") == "pypi"),
                     "packages": sum(_sc_root_members(r) for r in roots.values()),
-                    "projects": len({r["project"] for r in roots.values() if r.get("project")}),
+                    "projects": len({r["project"] for r in roots.values() if r.get("project") and r.get("kind") != "conda"}),
+                    "conda_envs": len({r["project"] for r in roots.values() if r.get("kind") == "conda"}),
                     "malicious": len(sv.get("malicious") or []),
                     "installs_7d": len(recent), "agent_installs_7d": sum(1 for e in recent if e.get("by")),
                     "young_7d": sum(1 for e in recent if e.get("young")),
@@ -12072,7 +12095,7 @@ class MCPSupplyChain:
             sv = json.loads(json.dumps(self.state.get("survey") or {}))
         rel = lambda p: _sc_home_rel(p, home)   # noqa: E731
         roots = [{"root": rel(p), "ecosystem": r.get("eco"), "tool": r.get("tool"),
-                  "project": rel(r["project"]) if r.get("project") else None,
+                  "project": rel(r["project"]) if r.get("project") else None, "kind": r.get("kind"),
                   "top": sum(1 for e in (r.get("tops") or {}).values() if e.get("top")),
                   "members": _sc_root_members(r)}
                  for p, r in sorted((sv.get("roots") or {}).items())]
@@ -12823,6 +12846,13 @@ SC_PROJECT_DEPTH = 3                   # ~/src/github.com/owner/repo
 SC_PROJECT_READS_PER_PASS = 80         # projects whose installed packages are re-read per pass
 SC_PROJECT_MEMBERS_CAP = 30000         # packages kept per project
 SC_VENV_NAMES = (".venv", "venv", "env", ".env", "virtualenv", ".virtualenv")
+SC_PNP_FILES = (".pnp.data.json", ".pnp.cjs", ".pnp.js")      # Yarn Plug'n'Play: no node_modules
+SC_CONDA_ENVS_MAX = 60
+SC_CONDA_BASES = ("miniconda3", "anaconda3", "miniforge3", "mambaforge", "micromamba", ".micromamba",
+                  "opt/miniconda3", "opt/anaconda3", ".local/share/mamba")
+SC_CONDA_SYSTEM = ("/opt/conda", "/opt/miniconda3", "/opt/anaconda3", "/opt/homebrew/Caskroom/miniforge/base",
+                   "/usr/local/Caskroom/miniforge/base", "/opt/homebrew/Caskroom/miniconda/base",
+                   "/usr/local/Caskroom/miniconda/base")
 SC_PROJECT_SKIP = frozenset(("node_modules", "site-packages", "__pycache__", "vendor", "dist", "build", "target",
                              "Library", "Applications", "Desktop", "Documents", "Downloads", "Movies", "Music",
                              "Pictures", "Public", "snap"))
@@ -12832,7 +12862,8 @@ SC_INSTALL_RE = re.compile(
     r"|(?P<py>pip3?(?:\.\d+)?|uv\s+pip|python3?(?:\.\d+)?\s+-m\s+pip)\s+(?P<pyv>install)\b"
     r"|(?P<uvt>uv\s+tool|pipx)\s+(?P<uvv>install|upgrade|inject|reinstall)\b"
     r"|(?P<uva>uv)\s+(?P<uvav>add|sync)\b"
-    r"|(?P<poe>poetry|pdm)\s+(?P<poev>add|install|update|sync)\b)")
+    r"|(?P<poe>poetry|pdm)\s+(?P<poev>add|install|update|sync)\b"
+    r"|(?P<cda>conda|mamba|micromamba)\s+(?P<cdav>install|create|update|upgrade)\b)")
 
 
 def _sc_ident(path):
@@ -12985,7 +13016,7 @@ def sc_install_cmd(cmdline):
     m = SC_INSTALL_RE.search(c)
     if not m:
         return None
-    eco = "npm" if m.group("js") else "pypi"
+    eco = "npm" if m.group("js") else ("conda" if m.group("cda") else "pypi")
     rest = c[m.end():]
     names, skip = [], False
     for tok in rest.split()[:40]:
@@ -12997,9 +13028,12 @@ def sc_install_cmd(cmdline):
         if tok.startswith("-"):
             skip = tok in ("-r", "--requirement", "-c", "--constraint", "-e", "--editable", "--index-url", "-i",
                            "--extra-index-url", "--registry", "--prefix", "--target", "-t", "--with", "--python",
-                           "-p", "--from", "--spec")
+                           "-p", "--from", "--spec", "-n", "--name", "--channel", "--file")
             continue
-        if eco == "npm":
+        if eco == "conda":
+            m2 = re.match(r"(?:[\w.-]+::)?([A-Za-z0-9][A-Za-z0-9._-]*)", tok.strip("'\""))
+            n = m2.group(1).lower() if m2 else None
+        elif eco == "npm":
             n, _ = sc_npm_spec(tok)
         else:
             n, _ = sc_py_spec(tok)
@@ -13059,7 +13093,8 @@ def _sc_venv_sites(proj):
 
 
 def sc_projects(home, extra_roots=()):
-    """Projects with installed packages: [(project folder, its node_modules or None, [venv site-packages])].
+    """Projects with installed packages: [(project folder, its node_modules or Yarn Plug'n'Play file or None,
+    [venv site-packages])].
     Looks in the usual project folders (three levels down) and in the folders directly under home; the
     macOS Desktop, Documents and Downloads folders are left alone."""
     roots = [(os.path.join(home, *r.split("/")), SC_PROJECT_DEPTH) for r in SC_GIT_ROOT_NAMES] + \
@@ -13085,12 +13120,13 @@ def sc_projects(home, extra_roots=()):
                     if looked[0] > SC_PROJECT_DIRS_MAX:
                         return out
                     nm = os.path.join(sub, "node_modules")
-                    has_nm = os.path.isdir(nm) and os.path.isfile(os.path.join(sub, "package.json"))
+                    pnp = [os.path.join(sub, f) for f in SC_PNP_FILES if os.path.isfile(os.path.join(sub, f))]
+                    has_nm = (bool(pnp) or os.path.isdir(nm)) and os.path.isfile(os.path.join(sub, "package.json"))
                     sites = _sc_venv_sites(sub)
                     if has_nm or sites:
                         if ident not in seen:
                             seen.add(ident)
-                            out.append((sub, nm if has_nm else None, sites))
+                            out.append((sub, (pnp[0] if pnp else nm) if has_nm else None, sites))
                             if len(out) >= SC_PROJECTS_MAX:
                                 return out
                     else:
@@ -13162,10 +13198,162 @@ def _sc_pnpm_entry(e):
     return (("@" + name.replace("+", "/", 1)) if scoped else name), ver
 
 
+def _sc_npm_ref_version(ref):
+    """'npm:1.2.3' or 'virtual:<hash>#npm:1.2.3' -> '1.2.3'; other references (workspace:, patch:, git) -> None."""
+    ref = str(ref or "")
+    if "#npm:" in ref:
+        ref = "npm:" + ref.rsplit("#npm:", 1)[1]
+    if not ref.startswith("npm:"):
+        return None
+    v = ref[4:]
+    return v if v[:1].isdigit() else None
+
+
+def sc_yarn_pnp(path):
+    """Every package a Yarn Plug'n'Play project resolved, [(name, version)], and the project's own
+    dependencies, {name: (name, version)}. Read from .pnp.data.json, else from the runtime state that
+    .pnp.cjs embeds (text only; the file is never loaded)."""
+    members, tops, seen = [], {}, set()
+    proj = os.path.dirname(path)
+    data = _sc_json(os.path.join(proj, ".pnp.data.json"), 64 * 1024 * 1024)
+    reg = data.get("packageRegistryData") if isinstance(data, dict) else None
+    if isinstance(reg, list):
+        for item in reg[:SC_PROJECT_MEMBERS_CAP]:
+            if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], list)):
+                continue
+            name = item[0]
+            for ref in item[1]:
+                if not (isinstance(ref, list) and len(ref) == 2):
+                    continue
+                if name is None and ref[0] is None and isinstance(ref[1], dict):
+                    for dn, dr in ref[1].get("packageDependencies") or []:
+                        v = _sc_npm_ref_version(dr)
+                        if v and isinstance(dn, str):
+                            tops[dn] = (dn, v)
+                    continue
+                v = _sc_npm_ref_version(ref[0])
+                if isinstance(name, str) and v and (name, v) not in seen:
+                    seen.add((name, v))
+                    members.append((name, v))
+        return members, tops
+    text = ""
+    for f in (".pnp.cjs", ".pnp.js"):
+        text = _sc_read(os.path.join(proj, f), 64 * 1024 * 1024) or ""
+        if text:
+            break
+    i = text.find("packageRegistryData")
+    if i < 0:
+        return members, tops
+    body = text[i:]
+    root = re.search(r"\[\s*null\s*,[\s\\]*\[[\s\\]*\[\s*null\s*,[\s\\]*\{(.*?)\"linkType\"", body, re.S)
+    if root:
+        for dn, dr in re.findall(r"\[\s*\"((?:@[^\"/]+/)?[^\"@][^\"]*)\"\s*,[\s\\]*\"([^\"]+)\"\s*\]", root.group(1)):
+            v = _sc_npm_ref_version(dr)
+            if v:
+                tops[dn] = (dn, v)
+    name = None
+    tok = re.compile(r"\[\s*\"((?:@[^\"/]+/)?[^\"@:][^\"]*)\"\s*,[\s\\]*\[(?=[\s\\]*\[)|\[\s*\"([^\"]+)\"\s*,[\s\\]*\{")
+    for m in tok.finditer(body):
+        if m.group(1) is not None:
+            name = m.group(1)
+            continue
+        v = _sc_npm_ref_version(m.group(2))
+        if name and v and (name, v) not in seen:
+            seen.add((name, v))
+            members.append((name, v))
+            if len(members) >= SC_PROJECT_MEMBERS_CAP:
+                break
+    return members, tops
+
+
+def sc_conda_envs(home, system=True):
+    """Conda / mamba environments that exist: base installs, their envs folders, ~/.conda/envs and the
+    environments conda itself lists in ~/.conda/environments.txt."""
+    bases = [os.path.join(home, *b.split("/")) for b in SC_CONDA_BASES] + (list(SC_CONDA_SYSTEM) if system else [])
+    cands = []
+    for b in bases:
+        cands.append(b)
+        cands += _sc_subdirs(os.path.join(b, "envs"), limit=100)
+    cands += _sc_subdirs(os.path.join(home, ".conda", "envs"), limit=100)
+    for line in (_sc_read(os.path.join(home, ".conda", "environments.txt"), 256 * 1024) or "").splitlines()[:200]:
+        p = line.strip()
+        if p.startswith(home.rstrip("/") + "/") or (system and p.startswith("/opt/")):
+            cands.append(p)
+    out, seen = [], set()
+    for c in cands:
+        if not os.path.isdir(os.path.join(c, "conda-meta")):
+            continue
+        ident = _sc_ident(c)
+        if ident and ident not in seen:
+            seen.add(ident)
+            out.append(c)
+            if len(out) >= SC_CONDA_ENVS_MAX:
+                break
+    return out
+
+
+def sc_conda_packages(env):
+    """{name: version} of the conda packages in one environment, from conda-meta file names
+    (name-version-build.json); nothing else is read."""
+    out = {}
+    try:
+        names = os.listdir(os.path.join(env, "conda-meta"))
+    except OSError:
+        return out
+    for f in names[:SC_PROJECT_MEMBERS_CAP]:
+        if not f.endswith(".json"):
+            continue
+        parts = f[:-5].rsplit("-", 2)
+        if len(parts) == 3 and parts[0] and parts[1][:1].isdigit():
+            out[parts[0].lower()] = parts[1]
+    return out
+
+
+def sc_conda_requested(env):
+    """Names asked for by hand in one environment (conda-meta/history specs, removals taken out), or None."""
+    asked, text = set(), _sc_read(os.path.join(env, "conda-meta", "history"), 4 * 1024 * 1024) or ""
+    for verb, items in re.findall(r"(?m)^#\s*(update|install|create|remove|uninstall) specs:\s*\[(.*)\]\s*$", text):
+        names = set()
+        for q in re.findall(r"[\"']([^\"']+)[\"']", items):
+            m = re.match(r"(?:[\w.-]+::)?([A-Za-z0-9][A-Za-z0-9._-]*)", q.strip())
+            if m:
+                names.add(m.group(1).lower())
+        if verb in ("remove", "uninstall"):
+            asked -= names
+        else:
+            asked |= names
+    return asked or None
+
+
+def sc_conda_pip_dists(site, conda_names):
+    """{name: version} of the Python distributions in a conda environment that pip (or uv, poetry...) put
+    there, from each .dist-info's INSTALLER. Conda's own builds share PyPI names but are not PyPI uploads,
+    so they are left to the conda list; a distribution with no INSTALLER counts as pip's unless conda
+    lists a package of that name."""
+    out, folders = {}, {}
+    try:
+        for di in os.listdir(site)[:6000]:
+            if di.endswith(".dist-info") and "-" in di:
+                folders[sc_norm_py(di[:-len(".dist-info")].split("-")[0])] = di
+    except OSError:
+        return out
+    for name, ver in sc_py_dists(site).items():
+        inst = None
+        if name in folders:
+            txt = _sc_read(os.path.join(site, folders[name], "INSTALLER"), 256)
+            inst = txt.strip().lower() if txt is not None else None
+        if inst == "conda" or (inst is None and (name in conda_names or name.replace("-", "_") in conda_names)):
+            continue
+        out[name] = ver
+    return out
+
+
 def sc_npm_project(nm, budget):
     """Every package installed in a project's node_modules, [(name, version)], and the folders directly in it,
     {folder: (name, version)}. Read from pnpm's store folder names or npm's hidden lockfile when there is one
     (one read), and from each package.json for anything those do not list."""
+    if os.path.basename(nm) in SC_PNP_FILES:
+        return sc_yarn_pnp(nm)
     members, tops, listed = [], {}, set()
     pn = os.path.join(nm, ".pnpm")
     if os.path.isdir(pn):
@@ -40073,8 +40261,9 @@ def main():
                          "PyPI, no MCP Registry names, no remote-server certificates. The offline OSV archive "
                          "still downloads, as for vulnerability scanning; it sends nothing about this host")
     ap.add_argument("--no-project-packages", action="store_true",
-                    help="skip the packages installed inside projects (each project's node_modules and virtual "
-                         "environments); global and per-user packages are still checked")
+                    help="skip the packages installed inside projects (each project's node_modules, Yarn "
+                         "Plug'n'Play install and virtual environments) and conda environments; global and "
+                         "per-user packages are still checked")
     ap.add_argument("--no-package-supply", action="store_true",
                     help="skip the supply-chain checks of packages installed outside MCP configs (global and "
                          "per-user npm and Python packages) and of git checkouts of tools")

@@ -395,9 +395,17 @@ agents, versioned independently.
     in project …*). The project's direct dependencies (from `package.json`, requirements files,
     `pyproject.toml` or `Pipfile`) are watched for installs and updates, with the same cool-down note and
     agent attribution. npm projects are read from npm's hidden lockfile or pnpm's store in one read,
-    plus anything on disk those miss, and re-read only when they change. `npm ci`, `uv sync`, `poetry` and
-    `pdm` installs are now recognized.
-  - `--no-project-packages` skips the per-project part, `--no-package-supply` turns this part off, and
+    plus anything on disk those miss, and re-read only when they change. Yarn Plug'n'Play projects (no
+    `node_modules`) are read from `.pnp.data.json` or as text from `.pnp.cjs`, which is never loaded.
+    `npm ci`, `uv sync`, `poetry`, `pdm`, `conda`, `mamba` and `micromamba` installs are now recognized.
+  - Conda and mamba environments are covered: base installs (Miniconda, Anaconda, Miniforge, Mambaforge,
+    micromamba, Homebrew's Caskroom, `/opt/conda`), their `envs` folders, `~/.conda/envs` and the list in
+    `~/.conda/environments.txt`. Conda's own packages are read from `conda-meta` file names and the ones
+    asked for by hand (from `conda-meta/history`) are watched for installs, with agent attribution; OSV
+    has no conda advisories, so they are inventoried only. Python packages pip put inside an environment
+    (by each `.dist-info`'s `INSTALLER`) are checked against PyPI advisories (*Known-malicious package in
+    conda environment …*); conda's own builds of the same names are not.
+  - `--no-project-packages` skips projects and conda environments, `--no-package-supply` turns this part off, and
     `--no-supply-chain` turns off all of it.
 
 ### Changed

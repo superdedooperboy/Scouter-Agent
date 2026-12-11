@@ -1076,6 +1076,8 @@ ACTION_MIN_CONFIDENCE = {
     # remote or unpinned-fetched MCP server — is the actionable thing, so it is offered at the
     # finding's own confidence rather than gated to a corroborated hit.
     "quarantine_mcp": 2,
+    # Pinning changes nothing about what runs today, only what a future launch may fetch.
+    "pin_mcp": 1,
     "kill": 4, "delete_file": 4,
 }
 DEFAULT_ACTION_MIN_CONFIDENCE = 3
@@ -11764,7 +11766,7 @@ def sc_tag_mcp_findings(findings, packages):
 
 
 class MCPSupplyChain:
-    """MCP supply-chain trust (Phases 1 to 3). process() is called by the AI-surface collector with each server's
+    """MCP supply-chain trust (Phases 1 to 4). process() is called by the AI-surface collector with each server's
     inventory record and its raw definition (kept in memory only); it adds a 'supply' block to the record
     and keeps per-server baselines, a change history, lookups and findings in SC_STATE_FILE. observe() (Phase 3)
     binds running processes to those servers and checks what each one reaches, reads and starts."""
@@ -11785,6 +11787,8 @@ class MCPSupplyChain:
         self.lock = threading.Lock()
         self.items = {}
         self._bindings = {}                # Phase 3: pid -> the MCP server it belongs to
+        self.responder = None              # Phase 4: set by main; carries out pins and policy quarantines
+        self._would = set()                # Phase 4: policy actions already logged as would-do
         self.last = {"servers": 0, "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
                      "changed": 0, "static": 0, "poisoned": 0, "ioc": 0, "ts": None}
         self.state = self._load()
@@ -12182,6 +12186,9 @@ class MCPSupplyChain:
             if lookups:
                 self.refresh_targets(now)
             targets = self.targets()
+            pol = self.policy()
+            sdefs = {id(rec): sdef for rec, sdef in entries}
+            todo = []
             resolved = []
             for rec, sdef in entries:
                 try:
@@ -12210,7 +12217,7 @@ class MCPSupplyChain:
             live = set()
             findings = {}
             counts = {"servers": len(resolved), "resolved": 0, "pending": 0, "malicious": 0, "typosquats": 0,
-                      "changed": 0, "static": 0, "poisoned": 0, "ioc": 0}
+                      "changed": 0, "static": 0, "poisoned": 0, "ioc": 0, "unapproved": 0}
             cool = self.cooldown_hours()
             for rec, res in resolved:
                 key = self.server_key(rec)
@@ -12313,6 +12320,15 @@ class MCPSupplyChain:
                 counts["malicious"] += 1 if mal else 0
                 counts["typosquats"] += 1 if squat else 0
                 counts["changed"] += 1 if recent else 0
+                # Phase 4: the allowlist verdict, and what the policy wants done about this server
+                verdict, why = sc_allow_verdict(pol["allowlist"], rec, supply)
+                supply["allow"] = {"verdict": verdict, "why": why, "mode": pol["mode"]} if verdict else None
+                supply["approved"] = None if verdict is None else verdict == "approved"
+                for k in ("auto_pin", "policy_quarantine"):
+                    if st.get(k):
+                        supply[k] = st[k]
+                counts["unapproved"] += 1 if verdict in ("unapproved", "version") else 0
+                todo += self._policy_todo(key, rec, sdefs.get(id(rec)), st, supply, pol)
                 findings.update(self._findings(rec, supply, recent))
             for k in list(servers):
                 if k not in live and now - float(servers[k].get("last_seen") or 0) > 30 * 86400:
@@ -12326,7 +12342,8 @@ class MCPSupplyChain:
             self.items = findings
             self.last = dict(counts, ts=int(now))
             self._save()
-            return dict(findings)
+        self._policy_act(todo)            # outside the lock: the responder writes config files
+        return dict(findings)
 
     def _findings(self, rec, s, recent):
         out = {}
@@ -12344,6 +12361,16 @@ class MCPSupplyChain:
                  "detail": dict(base, **extra)}
             out[n["id"]] = n
 
+        al = s.get("allow") or {}
+        if al.get("verdict") in ("unapproved", "version"):
+            q = al.get("mode") == "quarantine"
+            add("unapproved", ("MCP server not on the allowlist: " if al["verdict"] == "unapproved"
+                               else "MCP server version not approved: ") + who, 50 if q else 25, "T1195",
+                "%s is %s.%s" % (who, al.get("why"), (
+                    " This host runs the allowlist in quarantine mode, so the server is removed from its config "
+                    "when the host is armed (reversible)." if q else
+                    " The allowlist is advisory here, so the server keeps running. Approve it or quarantine it.")),
+                {"finding": "mcp-unapproved", "verdict": al["verdict"], "mode": al.get("mode")})
         if s.get("malicious"):
             ids = sorted({m["id"] for m in s["malicious"]})
             pk = sorted({"%s@%s%s" % (m["package"], m["version"], " (dependency)" if m["dependency"] else "")
@@ -12353,7 +12380,7 @@ class MCPSupplyChain:
                 "OSV lists %s as malicious (%s). This MCP server %s it under an AI agent. Remove the server "
                 "and treat any credential the agent could reach as exposed." % (", ".join(pk), ", ".join(ids),
                                                                                   "is running" if run else "runs"),
-                {"finding": "mcp-malicious-package", "advisories": ids, "packages": pk, "running": bool(run)},
+                {"finding": "mcp-malicious-package", "intel_verdict": True, "advisories": ids, "packages": pk, "running": bool(run)},
                 sev="critical" if run else None)
         if s.get("ioc"):
             hits = s["ioc"]
@@ -12365,7 +12392,7 @@ class MCPSupplyChain:
             add("ioc", "MCP server on a threat-intel list: " + who, score, "T1195.001",
                 "%s %s listed by %s. Quarantine the server and check what the agent could reach while it ran."
                 % (", ".join(what), "is" if len(what) == 1 else "are", ", ".join(feeds)),
-                {"finding": "mcp-ioc-match", "matches": hits[:20], "feeds": feeds})
+                {"finding": "mcp-ioc-match", "intel_verdict": True, "matches": hits[:20], "feeds": feeds})
         if s.get("typosquat_of"):
             add("typosquat", "MCP package name imitates %s: %s" % (s["typosquat_of"], who), 55, "T1195.001",
                 "%s is one or two characters away from, or a re-scoped copy of, the well-known %s. Typosquats "
@@ -12476,7 +12503,112 @@ class MCPSupplyChain:
                         targets=sum(len(v) for v in self.targets().values()),
                         targets_refreshed=self.state["targets"].get("ts") or None,
                         osv={"available": osv is not None, "npm": "npm" in idx, "pypi": "PyPI" in idx},
-                        scanned=len(self.state.get("scans") or {}))
+                        scanned=len(self.state.get("scans") or {}), policy=self.policy_view())
+
+    # -- Phase 4: policy --
+    def policy(self):
+        """The MCP policy this endpoint runs: allowlist (parsed entries and the lines they came from),
+        mode (advisory flags unapproved servers; quarantine also removes them when the host is armed),
+        auto_pin, and who set it last."""
+        p = self.state.get("policy") if isinstance(self.state.get("policy"), dict) else {}
+        return {"allowlist": list(p.get("allowlist") or []), "lines": list(p.get("lines") or []),
+                "mode": p.get("mode") if p.get("mode") in SC_ALLOW_MODES else "advisory",
+                "auto_pin": p.get("auto_pin") is not False, "source": p.get("source"), "updated": p.get("updated")}
+
+    def set_policy(self, payload, source="local"):
+        """Change any of allowlist / mode / auto_pin / cooldown_hours. A bad allowlist line rejects the whole
+        change, so a typo never silently approves or drops a server."""
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "nothing to change"}
+        with self.lock:
+            cur = self.policy()
+        new = dict(cur)
+        if "allowlist" in payload:
+            entries, errors = sc_allow_parse(payload.get("allowlist"))
+            if errors:
+                return {"ok": False, "error": "allowlist: " + "; ".join(errors[:5]), "errors": errors[:50]}
+            new["allowlist"], new["lines"] = entries, [e["line"] for e in entries]
+        if "mode" in payload:
+            if payload.get("mode") not in SC_ALLOW_MODES:
+                return {"ok": False, "error": "mode is advisory or quarantine"}
+            new["mode"] = payload["mode"]
+        if "auto_pin" in payload:
+            new["auto_pin"] = bool(payload.get("auto_pin"))
+        if "cooldown_hours" in payload:
+            r = self.set_cooldown(payload.get("cooldown_hours"))
+            if not r.get("ok"):
+                return r
+        new["source"] = str(source or "local")[:40]
+        new["updated"] = int(self.clock())
+        with self.lock:
+            self.state["policy"] = new
+            self._save()
+        return {"ok": True, "policy": self.policy_view()}
+
+    def policy_view(self):
+        p = self.policy()
+        return {"lines": p["lines"], "entries": len(p["allowlist"]), "mode": p["mode"], "auto_pin": p["auto_pin"],
+                "source": p["source"], "updated": p["updated"], "cooldown_hours": self.cooldown_hours()}
+
+    def _policy_todo(self, key, rec, sdef, st, s, pol):
+        """What the policy wants done to this server now: an automatic pin after its first clean
+        resolution, and the quarantine of an unapproved server under the quarantine mode. Each is done
+        once per server, so an operator who reverses it is not overruled on the next pass."""
+        todo = []
+        target = {"path": rec.get("source"), "server": rec.get("name"), "client": rec.get("client")}
+        if not (target["path"] and target["server"]):
+            return todo
+        verdict = (s.get("allow") or {}).get("verdict")
+        if pol["mode"] == "quarantine" and verdict in ("unapproved", "version") and not st.get("policy_quarantine"):
+            todo.append(("quarantine_mcp", dict(target), key, (s.get("allow") or {}).get("why")))
+        clean = not (s.get("malicious") or s.get("ioc") or s.get("typosquat_of")
+                     or (s.get("static") or {}).get("poisoned_tools"))
+        if (pol["auto_pin"] and not st.get("auto_pin") and s.get("state") == "ok" and clean
+                and s.get("ecosystem") in ("npm", "pypi") and s.get("pinned") != "exact" and s.get("version")
+                and s.get("trust") != "new" and verdict != "unapproved"
+                and sc_pin_args(sdef, s.get("version"))[0] is not None):
+            todo.append(("pin_mcp", dict(target, version=s.get("version")), key, None))
+        return todo
+
+    def _policy_act(self, todo):
+        """Run the policy's actions through the responder, gated as everything else is: auto-pin needs an
+        armed host with live auto-response; quarantine under the quarantine mode needs an armed host. On a
+        host that is not armed, each is logged once as what it would have done."""
+        r = self.responder
+        if r is None or not todo or getattr(r, "locked", False):
+            return
+        armed = getattr(r, "mode", "scouting") != "scouting"
+        live = armed and getattr(r, "auto_mode", "off") == "live"
+        for action, target, key, why in todo:
+            go = live if action == "pin_mcp" else armed
+            if not go:
+                sig = "%s|%s" % (action, key)
+                if sig not in self._would:
+                    self._would.add(sig)
+                    try:
+                        r._audit("auto-dry-run", {"action": action, "target": target, "policy": "mcp"},
+                                 "would-" + action)
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
+            reason = ("MCP policy: auto-pin after its first clean resolution" if action == "pin_mcp"
+                      else "MCP allowlist (quarantine mode): " + str(why or "not approved"))
+            try:
+                res = r.act(action, target, confirm=True, auto=True, reason=reason)
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": str(e)[:120]}
+            with self.lock:
+                st = self.state["servers"].get(key)
+                if st is not None:
+                    st["auto_pin" if action == "pin_mcp" else "policy_quarantine"] = {
+                        "ts": int(self.clock()), "ok": bool(res.get("ok")),
+                        "version": target.get("version"), "error": None if res.get("ok") else res.get("error")}
+                self._save()
+            try:
+                r._audit("auto-act", {"action": action, "target": target, "policy": "mcp"},
+                         "ok" if res.get("ok") else "error:" + str(res.get("error"))[:80])
+            except Exception:  # noqa: BLE001
+                pass
 
     # -- Phase 3: runtime --
     def bindings(self):
@@ -12932,6 +13064,164 @@ def annotate_mcp_bindings(nodes, bindings):
                            "role": "server" if b.get("root") == d.get("pid") else "child"}
         hits += 1
     return hits
+
+
+# -- Phase 4: pinning, the MCP allowlist and the policy that acts on it -------------------------------------
+# pin_mcp rewrites the one argument that names the package so the launcher fetches the version that was
+# checked, not whatever is newest. The allowlist is kept on the endpoint (edited locally or pushed by a
+# managing server): every server is approved, unapproved, or approved under a different version.
+SC_PIN_VERSION_RE = re.compile(r"^(?:[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}|sha256:[0-9a-f]{64})$")
+SC_ALLOW_MODES = ("advisory", "quarantine")
+SC_ALLOW_MAX = 500
+_SC_ALLOW_KINDS = {"npm": "npm", "pypi": "pypi", "pip": "pypi", "oci": "oci", "docker": "oci",
+                   "remote": "remote", "host": "remote", "server": "server", "name": "server"}
+_SC_ALLOW_ID_RE = re.compile(r"^[A-Za-z0-9@/._:+~-]{1,214}$")
+
+
+def sc_pin_args(sdef, version):
+    """Pin one server definition to `version`: (new args, old token, new token), or (None, reason, None).
+    npx / bunx / pnpx / pnpm dlx get name@version; uvx gets name@version (name==version after --from);
+    pipx run gets name==version; docker / podman run gets image@sha256:<digest> when given a digest."""
+    if not isinstance(sdef, dict) or not isinstance(sdef.get("args"), list):
+        return None, "this server has no argument list to pin", None
+    v = str(version or "").strip()
+    if not SC_PIN_VERSION_RE.match(v):
+        return None, "not a version", None
+    digest = v.startswith("sha256:")
+    launch = sc_launch(sdef)
+    kind = launch.get("kind")
+    spec = str(launch.get("spec") or launch.get("image") or "")
+    if kind not in ("npm", "pypi", "docker") or not spec:
+        return None, "only npm, PyPI and container servers can be pinned", None
+    if (kind == "docker") != digest:
+        return None, ("a container image is pinned by digest" if kind == "docker"
+                      else "a package is pinned by version, not digest"), None
+    args = list(sdef["args"])
+    idx, prefix = None, ""
+    for i, a in enumerate(args):
+        a = str(a)
+        if a == spec:
+            idx = i
+            break
+        if "=" in a and a.split("=", 1)[1] == spec and a.split("=", 1)[0] in ("--package", "--from", "--spec"):
+            idx, prefix = i, a.split("=", 1)[0] + "="
+            break
+    if idx is None:
+        return None, "could not find the package in the arguments", None
+    if kind == "npm":
+        name, _ = sc_npm_spec(spec)
+        if not name:
+            return None, "not a registry package", None
+        new = ("npm:" if spec.startswith("npm:") else "") + name + "@" + v
+    elif kind == "pypi":
+        m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?)", spec)
+        if not m:
+            return None, "not a registry package", None
+        after_flag = prefix in ("--from=", "--spec=") or (idx > 0 and str(args[idx - 1]) in ("--from", "--spec"))
+        sep = "==" if (after_flag or launch.get("fetcher") == "pipx") else "@"
+        new = m.group(1) + sep + v
+    else:
+        base = spec.split("@", 1)[0]
+        if base.rfind(":") > base.rfind("/"):
+            base = base[:base.rfind(":")]           # drop the tag: the digest names the image exactly
+        new = base + "@" + v
+    old = str(args[idx])
+    if prefix + new == old:
+        return None, "already pinned to " + v, None
+    args[idx] = prefix + new
+    return args, old, prefix + new
+
+
+def sc_allow_parse(items):
+    """Normalise an allowlist: text lines ('npm:@scope/pkg@1.2.3|1.2.4', 'pypi:mcp-server-git==0.6.2',
+    'oci:mcp/github@sha256:<hex>', 'remote:mcp.example.com', 'server:my-tool', optional trailing
+    'sha256:<hex>' tokens, '#' comments) or dicts {kind, id, versions, hashes}. Returns (entries, errors)."""
+    if isinstance(items, str):
+        items = items.splitlines()
+    out, errors = [], []
+    for raw in list(items or [])[:SC_ALLOW_MAX * 2]:
+        if isinstance(raw, dict):
+            kind = _SC_ALLOW_KINDS.get(str(raw.get("kind") or raw.get("ecosystem") or "").lower())
+            ident = str(raw.get("id") or raw.get("package") or raw.get("host") or raw.get("server") or "").strip()
+            vers = [str(x).strip() for x in (raw.get("versions") or []) if str(x).strip()]
+            hashes = [str(x).strip().lower() for x in (raw.get("hashes") or []) if str(x).strip()]
+            line = "%s:%s" % (kind, ident)
+        else:
+            line = str(raw).split("#", 1)[0].strip()
+            if not line:
+                continue
+            toks = line.split()
+            head, hashes = toks[0], [t.lower() for t in toks[1:] if t.lower().startswith("sha256:")]
+            if ":" not in head:
+                errors.append("%s: start with npm:, pypi:, oci:, remote: or server:" % head[:60])
+                continue
+            eco, rest = head.split(":", 1)
+            kind, ident, vers = _SC_ALLOW_KINDS.get(eco.lower()), rest, []
+            if kind == "npm":
+                n, ver = sc_npm_spec(rest)
+                ident, vers = (n or ""), [x for x in re.split(r"[|,]", ver or "") if x]
+            elif kind == "pypi":
+                m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:==|@)?(.*)$", rest)
+                ident, vers = (m.group(1), [x for x in re.split(r"[|,]", m.group(2)) if x]) if m else ("", [])
+            elif kind == "oci":
+                if "@" in rest:
+                    ident, dig = rest.split("@", 1)
+                    hashes.append(dig.lower())
+                elif rest.rfind(":") > rest.rfind("/"):
+                    ident, vers = rest[:rest.rfind(":")], [rest[rest.rfind(":") + 1:]]
+            elif kind == "remote":
+                ident = re.sub(r"^[a-z]+://", "", rest.lower()).split("/", 1)[0]
+        if not kind:
+            errors.append("%s: unknown kind" % line[:60])
+            continue
+        ident = ident.strip()
+        if not _SC_ALLOW_ID_RE.match(ident):
+            errors.append("%s: not a package, host or server name" % line[:60])
+            continue
+        if any(not SC_PIN_VERSION_RE.match(x) and x != "*" for x in vers):
+            errors.append("%s: a version is not valid" % line[:60])
+            continue
+        if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", h) for h in hashes):
+            errors.append("%s: hashes are sha256:<64 hex>" % line[:60])
+            continue
+        ident = sc_norm_py(ident) if kind == "pypi" else ident.lower() if kind != "server" else ident
+        out.append({"kind": kind, "id": ident, "versions": vers[:50], "hashes": hashes[:50],
+                    "line": line[:300]})
+        if len(out) >= SC_ALLOW_MAX:
+            break
+    return out, errors
+
+
+def sc_allow_verdict(entries, rec, s):
+    """('approved' | 'unapproved' | 'version', why) under the allowlist, or (None, None) with no allowlist."""
+    if not entries:
+        return None, None
+    eco, name = (s or {}).get("ecosystem"), str((s or {}).get("name") or "")
+    cands = []
+    for e in entries:
+        k = e.get("kind")
+        if k == "server":
+            hit = e.get("id") == str(rec.get("name") or "")
+        elif k == "remote":
+            hit = eco == "remote" and e.get("id") == str(s.get("host") or "").lower()
+        elif k == "pypi":
+            hit = eco == "pypi" and bool(name) and e.get("id") == sc_norm_py(name)
+        else:
+            hit = eco == k and bool(name) and e.get("id") == name.lower()
+        if hit:
+            cands.append(e)
+    if not cands:
+        return "unapproved", "not on the MCP allowlist"
+    ver = str(s.get("version") or "")
+    have = {str(h).split(":", 1)[-1].lower() for h in [s.get("artifact"), s.get("tree_sha256"), s.get("cert_sha256")]
+            + list(s.get("digests") or []) if h}
+    for e in cands:
+        okv = not e.get("versions") or "*" in e["versions"] or ver in e["versions"]
+        okh = not e.get("hashes") or bool(have & {h.split(":", 1)[-1] for h in e["hashes"]})
+        if okv and okh:
+            return "approved", e.get("line")
+    return "version", "on the MCP allowlist, but not this %s (%s)" % (
+        "version" if ver else "build", ver or "hash does not match")
 # <<< mcp supply chain
 
 
@@ -12953,6 +13243,7 @@ class AISurfaceCollector:
                  policy_file=AGENT_ACCESS_POLICY_FILE, supply=None):
         self.enabled = enabled
         self.interval = max(60, interval)
+        self._wake = threading.Event()     # rescan() cuts the wait short
         self.supply = supply              # MCPSupplyChain (optional): resolves each MCP server to its code
         self.endpoints = endpoints        # LLMEndpointFeed (optional)
         self.history = history            # HistoryDB (optional) — P3 uses dns_events for IP→domain
@@ -13209,7 +13500,12 @@ class AISurfaceCollector:
                 self._collect()
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(self.interval)
+            self._wake.wait(self.interval)
+            self._wake.clear()
+
+    def rescan(self):
+        """Run the next pass now rather than at the end of the interval (a changed MCP policy)."""
+        self._wake.set()
 
     def snapshot(self):
         with self.lock:
@@ -14002,6 +14298,15 @@ class AISurfaceCollector:
                 # reaches, reads and starts against its own baseline.
                 items.update(self.supply.observe(mcp_raw, procs, net, dns_ipmap, self.policy,
                                                  self.history))
+                # Phase 4: an unpinned (npx-fetched) server's finding carries the version that was checked,
+                # so it can offer pin_mcp rather than only quarantine.
+                by_srv = {(s.get("client"), s.get("name"), s.get("source")): (s.get("supply") or {}) for s in mcp}
+                for n in items.values():
+                    dd = n.get("detail") or {}
+                    if dd.get("finding") == "npx-fetched-mcp":
+                        sp = by_srv.get((dd.get("client"), dd.get("server"), dd.get("path"))) or {}
+                        if sp.get("version"):
+                            dd["version"], dd["pinned"] = sp["version"], sp.get("pinned")
             except Exception as e:  # noqa: BLE001
                 print("[!] MCP supply-chain check failed: %s" % e, file=sys.stderr)
             supply = self.supply.summary()
@@ -16416,7 +16721,7 @@ class AlertLifecycle:
         d = node.get("detail") or {}
         vt = d.get("vt") or {}
         vt_mal = vt.get("status") == "done" and int(vt.get("malicious", 0) or 0) > 0
-        if d.get("ioc") or vt_mal:
+        if d.get("ioc") or vt_mal or d.get("intel_verdict"):
             return "threat-intel"
         if d.get("category") == "sql":
             return "sql"
@@ -25516,11 +25821,18 @@ def recommend_response(n):
                    "Move the file to a locked quarantine folder (reversible) rather than deleting it.")
     # An untrusted MCP server (reached over the network, or fetched-and-run on each launch): pull its
     # one entry out of the config — reversibly — so the agent stops launching it, pending review.
+    # An unpinned server, or one whose code just changed and is not known bad: pin it to the version that
+    # was checked, so the launcher stops fetching whatever is newest. It keeps working; nothing is removed.
+    if t == "ai-mcp" and d.get("finding") in ("npx-fetched-mcp", "mcp-code-changed") \
+            and d.get("path") and d.get("server") and d.get("version") and d.get("pinned") != "exact":
+        return rec("pin_mcp", {"path": d["path"], "server": d["server"], "client": d.get("client"),
+                               "version": d["version"]},
+                   "Pin this MCP server to the version that was checked (reversible), so new releases stop running automatically.")
     if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp", "mcp-malicious-package",
                                               "mcp-typosquat", "mcp-republished", "mcp-git-rewritten",
                                               "mcp-provenance-lost", "mcp-install-script-added",
                                               "mcp-tool-poisoning", "mcp-tools-changed", "mcp-static-risk",
-                                              "mcp-ioc-match", "mcp-runtime-credential-read",
+                                              "mcp-ioc-match", "mcp-unapproved", "mcp-runtime-credential-read",
                                               "mcp-runtime-egress", "mcp-runtime-spawn") \
             and d.get("path") and d.get("server"):
         return rec("quarantine_mcp",
@@ -25559,6 +25871,14 @@ def derive_action_target(action_id, node, registry):
         return {"ip": d["raddr"]}
     if t in ("file", "download", "ai-context") and d.get("path"):
         return {"path": d["path"]}
+    if t == "ai-mcp" and action_id in ("pin_mcp", "unpin_mcp"):
+        if not (d.get("path") and d.get("server")):
+            return None
+        if action_id == "pin_mcp":
+            if not d.get("version") or d.get("pinned") == "exact":
+                return None
+            return {"path": d["path"], "server": d["server"], "client": d.get("client"), "version": d["version"]}
+        return {"path": d["path"], "server": d["server"], "client": d.get("client")}
     if t == "ai-mcp" and d.get("path") and d.get("server"):
         return {"path": d["path"], "server": d["server"], "client": d.get("client")}
     if t == "ai-access":
@@ -25596,7 +25916,7 @@ def _plan_confidence(node, with_case=True):
         base = _SEV_CONFIDENCE.get(node.get("severity") or "medium", 2)
     vt = d.get("vt") or {}
     vt_mal = (vt.get("status") == "done" and int(vt.get("malicious", 0) or 0) > 0)
-    if bool(d.get("ioc")) or vt_mal:
+    if bool(d.get("ioc")) or vt_mal or d.get("intel_verdict"):
         base += 1
     if with_case:
         base += _case_promotion(node)
@@ -30171,6 +30491,15 @@ class Responder:
             "restore_mcp": d(label="Restore MCP", icon="♻", mode="defensive", kind="ai-mcp",
                              applies=["ai-mcp", "ai-access"], backend="native", reversible=False,
                              destructive=False, verb="Restored MCP server", hidden=True),
+            # Pin an MCP server to the version that was checked: rewrites the one argument that names the
+            # package (npx pkg -> pkg@1.2.3, uvx pkg -> pkg@1.2.3, an image -> image@sha256:...). The
+            # original arguments stay in the ledger, so "unpin_mcp" restores them exactly.
+            "pin_mcp": d(label="Pin version", icon="📌", mode="defensive", kind="ai-mcp",
+                         applies=["ai-mcp"], backend="native", reversible=True,
+                         destructive=False, undo="unpin_mcp", verb="Pinned MCP server"),
+            "unpin_mcp": d(label="Unpin", icon="📍", mode="defensive", kind="ai-mcp",
+                           applies=["ai-mcp"], backend="native", reversible=False,
+                           destructive=False, verb="Unpinned MCP server", hidden=True),
             "vr_forensics": d(label="Forensics (VR)", icon="🦖", mode="defensive", kind="vr",
                               applies=["process"], backend="velociraptor", reversible=False,
                               destructive=False, verb="Collected forensics for",
@@ -31207,6 +31536,9 @@ class Responder:
         if not isinstance(data, dict):
             return {"ok": False, "error": "MCP config is not a JSON object"}
 
+        if action_id in ("pin_mcp", "unpin_mcp"):
+            return self._act_mcp_pin(action_id, spec, target, data, path, server)
+
         if action_id == "restore_mcp":
             removed = target.get("removed")
             block_key = target.get("block_key") or "mcpServers"
@@ -31251,6 +31583,52 @@ class Responder:
                         "result": f"Quarantined MCP server {server} (removed from "
                                   f"{os.path.basename(path)}, reversible)", "status": self.status()}
         return {"ok": False, "error": f"MCP server '{server}' not found in {os.path.basename(path)}"}
+
+    def _act_mcp_pin(self, action_id, spec, target, data, path, server):
+        """pin_mcp: rewrite the one argument that names the package so the launcher fetches the checked
+        version; the original argument list is kept in the ledger. unpin_mcp: put it back, but only while
+        the entry still holds exactly what the pin wrote, so a later hand edit is never overwritten."""
+        match = f"{path}::{server}::pin"
+        found = None
+        for container, project in self._mcp_blocks(data):
+            if isinstance(container.get(server), dict):
+                found = (container, project)
+                break
+        if not found:
+            return {"ok": False, "error": f"MCP server '{server}' not found in {os.path.basename(path)}"}
+        sdef = found[0][server]
+        if action_id == "unpin_mcp":
+            # The arguments to restore come only from this agent's own ledger, never from the request,
+            # so no caller (local or remote) can write arbitrary arguments into a config this way.
+            saved = None
+            with self.lock:
+                for e in self.ledger.values():
+                    if e.get("kind") == "ai-mcp" and e.get("action") == "pin_mcp" and e.get("match") == match:
+                        saved = dict(e.get("target") or {})
+                        break
+            if not saved or not isinstance(saved.get("orig_args"), list):
+                return {"ok": False, "error": "no saved pin to undo for this server"}
+            if sdef.get("args") != saved.get("pinned_args"):
+                return {"ok": False, "error": "the server's arguments changed after the pin; left as they are"}
+            sdef["args"] = list(saved["orig_args"])
+            if not self._write_json(path, data):
+                return {"ok": False, "error": "could not write the MCP config back"}
+            self._ledger_remove_match("ai-mcp", match)
+            self._audit(action_id, {"path": path, "server": server}, "ok")
+            return {"ok": True, "result": f"Unpinned MCP server {server}", "status": self.status()}
+        new_args, old, new = sc_pin_args(sdef, target.get("version"))
+        if new_args is None:
+            return {"ok": False, "error": f"cannot pin {server}: {old}"}
+        orig = list(sdef.get("args") or [])
+        sdef["args"] = new_args
+        if not self._write_json(path, data):
+            return {"ok": False, "error": "could not write the MCP config"}
+        undo_target = {"path": path, "server": server, "client": target.get("client"),
+                       "version": target.get("version"), "orig_args": orig, "pinned_args": new_args}
+        token = self._ledger_add(action_id, spec, undo_target, server, match)
+        self._audit(action_id, {"path": path, "server": server, "from": old, "to": new}, "ok")
+        return {"ok": True, "undo_token": token,
+                "result": f"Pinned MCP server {server}: {old} → {new} (reversible)", "status": self.status()}
 
     @staticmethod
     def _write_json(path, data):
@@ -32791,6 +33169,13 @@ def make_handler(cache):
                 sc = getattr(cache, "supply_chain", None)
                 if not sc:
                     res = {"ok": False, "error": "MCP supply-chain checks unavailable"}
+                elif isinstance(payload, dict) and isinstance(payload.get("policy"), dict):
+                    # Phase 4: allowlist / mode / auto-pin / cool-down, set here or pushed by a managing server
+                    src = "mesh" if getattr(self, "_mesh_write", False) else "local"
+                    res = sc.set_policy(payload["policy"], source=src)
+                    ais = getattr(cache, "ai_surface", None)
+                    if res.get("ok") and ais is not None and hasattr(ais, "rescan"):
+                        ais.rescan()                 # apply it now, not at the next scheduled pass
                 elif not isinstance(payload, dict) or "cooldown_hours" not in payload:
                     res = {"ok": False, "error": "nothing to change"}
                 else:
@@ -38788,6 +39173,7 @@ def main():
         sc_osv = OSVFeeds(enabled=supply.enabled, interval=86400, ecosystems="auto")
     supply.osv = sc_osv
     supply.ioc = ioc                                    # package + hash indicators from threat feeds
+    supply.responder = responder                        # Phase 4: auto-pin and allowlist quarantine
     cache.vulns.mcp_packages = supply.vuln_packages     # MCP servers' packages join the vuln scan, tagged
     cache.supply_chain = supply
     cache.vulns.start()

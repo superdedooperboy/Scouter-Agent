@@ -340,6 +340,32 @@ agents, versioned independently.
     hover, and a *read credentials* chip.
   - On macOS the open files of up to 12 bound processes are read with `lsof` on each pass; set
     `SCOUTER_AGENT_MCP_FD_PROBE=0` to turn that off. Linux reads `/proc`.
+- **MCP supply-chain trust, part 4: pinning, an MCP allowlist and the policy that acts on it.** Both
+  agents, on the endpoint.
+  - New response action *Pin version* (`pin_mcp`, Defensive, reversible). It rewrites only the
+    argument that names the package so the launcher runs the version that was checked:
+    `npx pkg` becomes `pkg@1.2.3`, `uvx pkg` becomes `pkg@1.2.3`, `pipx run pkg` and `uvx --from`
+    get `pkg==1.2.3`, and a container image gets `image@sha256:…`. The original arguments stay in the
+    ledger. *Unpin* restores them only while the entry still holds exactly what the pin wrote, so a
+    later hand edit is never overwritten, and it never takes arguments from the request. Unpinned
+    (npx-fetched) servers and changed code now recommend a pin when a version is known. Pin and unpin
+    can be pushed by a managing server.
+  - An MCP allowlist, held on the endpoint and edited in the AI Surface (*Edit policy*) or pushed
+    with `POST /api/mcp-supply-chain {"policy": {...}}`. One server per line: `npm:`, `pypi:`, `oci:`
+    (by digest), `remote:` (by host) or `server:` (by name), with optional versions and hashes. A bad
+    line rejects the whole change. Each server is marked *approved*, *not on allowlist* or *version
+    not approved*.
+  - New finding *MCP server not on the allowlist* (T1195): low in advisory mode, medium in quarantine
+    mode. In quarantine mode an armed host (Defensive or Counter) removes an unapproved server from
+    its config, once, with the usual reversible MCP quarantine. A restore by the operator stands.
+  - Auto-pin, on by default: on an armed host with live auto-response, a clean, resolved npm or PyPI
+    server that is not yet pinned is pinned once to the version that was checked. On any other host
+    it is logged once as what it would have done. Turn it off in the policy.
+  - Malicious-package and threat-intel matches on MCP servers now count as intel-corroborated, so
+    live auto-response in Defensive mode quarantines them.
+  - Saving the policy starts a rescan at once rather than waiting for the next 10-minute pass.
+  - The Linux console's response panel now offers the MCP actions (quarantine, restore, pin and
+    unpin) on MCP findings, as the macOS console does.
 
 ### Changed
 

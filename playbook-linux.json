@@ -234,6 +234,20 @@
    "min_confidence_label": "probable"
   },
   {
+   "id": "pin_mcp",
+   "label": "Pin version",
+   "icon": "\ud83d\udccc",
+   "mode": "defensive",
+   "applies": [
+    "ai-mcp"
+   ],
+   "backend": "native",
+   "reversible": true,
+   "destructive": false,
+   "min_confidence": 1,
+   "min_confidence_label": "weak"
+  },
+  {
    "id": "vr_forensics",
    "label": "Forensics (VR)",
    "icon": "\ud83e\udd96",

@@ -5249,8 +5249,48 @@ function aiSupplyBar(sc){
     '<button class="btn" onclick="aiSupplySaveCool()">Save</button><span id="aiSupplyMsg"></span>'+
     '<span title="Each server\'s code is scanned once per version for poisoned tool descriptions and risky patterns. Matches are text only; the excerpts stay on this host.">Code scan: '+
     (sc.static||0)+' flagged of '+(sc.scanned||0)+' scanned</span>'+
-    '<button class="btn" id="aiSupplyScanBtn" onclick="aiSupplyScanToggle()">Show scan hits</button></div>'+
-    '<div id="aiSupplyScan" style="display:none;margin:0 0 10px"></div>';
+    '<button class="btn" id="aiSupplyScanBtn" onclick="aiSupplyScanToggle()">Show scan hits</button>'+
+    aiSupplyPolicyLine(sc.policy, sc.unapproved)+'</div>'+
+    '<div id="aiSupplyScan" style="display:none;margin:0 0 10px"></div>'+
+    '<div id="aiSupplyPolicy" style="display:none;margin:0 0 10px"></div>';
+}
+let AI_SUPPLY_POLICY=null;
+function aiSupplyPolicyLine(p, unapproved){
+  AI_SUPPLY_POLICY=p||null;
+  if(!p) return '';
+  const n=+p.entries||0;
+  const txt=n?(n+' allowed · '+(p.mode==='quarantine'?'quarantine mode':'advisory')+(unapproved?(' · '+unapproved+' not approved'):'')):'no allowlist';
+  return '<span title="Servers on the allowlist are approved. In advisory mode the others are flagged; in quarantine mode they are also removed from their config when this host is armed (reversible).'+
+    (p.source==='mesh'?' Set by your managing server.':'')+'">MCP allowlist: '+esc(txt)+'</span>'+
+    '<span title="Pin an unpinned server to the version that was checked, after its first clean resolution. Needs an armed host with live auto-response.">Auto-pin: '+(p.auto_pin?'on':'off')+'</span>'+
+    '<button class="btn" id="aiSupplyPolicyBtn" onclick="aiSupplyPolicyToggle()">Edit policy</button>';
+}
+function aiSupplyPolicyToggle(){
+  const box=document.getElementById('aiSupplyPolicy'), btn=document.getElementById('aiSupplyPolicyBtn'); if(!box) return;
+  if(box.style.display!=='none'){ box.style.display='none'; if(btn) btn.textContent='Edit policy'; return; }
+  const p=AI_SUPPLY_POLICY||{lines:[],mode:'advisory',auto_pin:true};
+  box.style.display=''; if(btn) btn.textContent='Close policy';
+  box.innerHTML='<div class="hint" style="font-size:12px;margin-bottom:6px">One server per line: <code>npm:@scope/pkg@1.2.3|1.2.4</code>, <code>pypi:mcp-server-git==0.6.2</code>, '+
+    '<code>oci:mcp/github@sha256:…</code>, <code>remote:mcp.example.com</code> or <code>server:my-tool</code>. Leave the version off to allow any version. '+
+    'An empty list turns the allowlist off.'+(p.source==='mesh'?' <b>Your managing server set this policy; it may push it again.</b>':'')+'</div>'+
+    '<label for="aiSupplyAllow" class="hint" style="font-size:12px">Allowed MCP servers</label>'+
+    '<textarea id="aiSupplyAllow" rows="6" spellcheck="false" style="width:100%;font-family:var(--mono,monospace);font-size:12px">'+esc((p.lines||[]).join('\n'))+'</textarea>'+
+    '<div style="display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;margin-top:6px;font-size:12px" class="hint">'+
+    '<label for="aiSupplyMode">Servers not on the list <select id="aiSupplyMode"><option value="advisory"'+(p.mode!=='quarantine'?' selected':'')+'>are flagged</option>'+
+    '<option value="quarantine"'+(p.mode==='quarantine'?' selected':'')+'>are quarantined when armed</option></select></label>'+
+    '<label for="aiSupplyAutoPin" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="aiSupplyAutoPin"'+(p.auto_pin?' checked':'')+'> Auto-pin clean servers</label>'+
+    '<button class="btn" onclick="aiSupplyPolicySave()">Save policy</button><span id="aiSupplyPolicyMsg"></span></div>';
+}
+function aiSupplyPolicySave(){
+  const ta=document.getElementById('aiSupplyAllow'), md=document.getElementById('aiSupplyMode'), ap=document.getElementById('aiSupplyAutoPin'),
+        msg=document.getElementById('aiSupplyPolicyMsg'); if(!ta) return;
+  const body={policy:{allowlist:ta.value, mode:md?md.value:'advisory', auto_pin:!!(ap&&ap.checked)}};
+  fetch('/api/mcp-supply-chain',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(r=>r.json()).then(d=>{
+      if(!d.ok){ if(msg) msg.textContent=d.error||'Not saved'; return; }
+      AI_SUPPLY_POLICY=d.policy;
+      if(msg) msg.textContent='Saved: '+(d.policy.entries||0)+' allowed, '+d.policy.mode+'. Rescanning now.';
+    }).catch(e=>{ if(msg) msg.textContent='Not saved: '+e; });
 }
 function aiSupplyScanToggle(){
   const box=document.getElementById('aiSupplyScan'), btn=document.getElementById('aiSupplyScanBtn'); if(!box) return;
@@ -5305,6 +5345,11 @@ function aiSupplyCode(p){
 }
 function aiSupplyChips(p){
   let f=[]; if(!p) return f;
+  if(p.allow&&p.allow.verdict==='unapproved') f.push('<span title="'+esc(p.allow.why||'')+'">'+aiChip('not on allowlist',p.allow.mode==='quarantine'?'var(--sev-medium)':'var(--sev-low)')+'</span>');
+  else if(p.allow&&p.allow.verdict==='version') f.push('<span title="'+esc(p.allow.why||'')+'">'+aiChip('version not approved',p.allow.mode==='quarantine'?'var(--sev-medium)':'var(--sev-low)')+'</span>');
+  else if(p.approved===true) f.push('<span title="'+esc((p.allow&&p.allow.why)||'')+'">'+aiChip('approved','var(--ok,#2e9d5b)')+'</span>');
+  if(p.auto_pin&&p.auto_pin.ok) f.push('<span title="Pinned automatically after its first clean resolution. Undo it from the response ledger.">'+aiChip('auto-pinned '+(p.auto_pin.version||''),'var(--sev-low)')+'</span>');
+  if(p.policy_quarantine&&p.policy_quarantine.ok) f.push('<span title="Removed by the allowlist in quarantine mode. Restore it from the response ledger.">'+aiChip('quarantined by policy','var(--sev-medium)')+'</span>');
   if(p.malicious&&p.malicious.length) f.push(aiChip('malicious package'+(p.running?' · running':''),'var(--sev-critical)'));
   if(p.ioc&&p.ioc.length) f.push('<span title="'+esc(p.ioc.map(h=>(h.package?(h.package+'@'+h.version):('sha256 '+(h.sha256||'').slice(0,16)))+' · '+(h.feed_name||h.feed)).join('; '))+'">'+aiChip('threat-intel match','var(--sev-high)')+'</span>');
   if(p.typosquat_of) f.push('<span title="Imitates '+esc(p.typosquat_of)+'">'+aiChip('lookalike name','var(--sev-medium)')+'</span>');
@@ -8382,6 +8427,9 @@ function respTarget(type,det){
   if(type==='process') return det.pid!=null?{pid:det.pid}:null;
   if(type==='remote')  return det.raddr?{ip:det.raddr}:null;
   if(type==='file'||type==='download') return det.path?{path:det.path}:null;
+  // an MCP server entry: reversibly removable from its config, or pinned to the version that was checked
+  if(type==='ai-mcp')  return (det.path&&det.server)?Object.assign({path:det.path,server:det.server,client:det.client},
+                         (det.version&&det.pinned!=='exact')?{version:det.version}:{}):null;
   if(type==='job')     return (det.path&&/\.plist$/.test(det.path))?{path:det.path}:null;
   return null;
 }
@@ -8393,13 +8441,14 @@ function respCurrentTarget(){          // resolve the selected node into {type,t
   return {type, target:respTarget(type,det)};
 }
 const RESP_UNDO={resume:{i:'▶',l:'Resume'},unblock_ip:{i:'✅',l:'Unblock'},
-  enable_job:{i:'🔌',l:'Re-enable'},restore:{i:'♻',l:'Restore'}};
+  enable_job:{i:'🔌',l:'Re-enable'},restore:{i:'♻',l:'Restore'},restore_mcp:{i:'♻',l:'Restore MCP'},unpin_mcp:{i:'📍',l:'Unpin'}};
 function respActiveFor(type,target){     // is this artifact currently contained by Linux Scouter?
   if(!target) return null;
   return ((respState&&respState.active)||[]).find(e=>{
     if(e.kind==='process') return type==='process' && String(e.match)===String(target.pid);
     if(e.kind==='network') return type==='remote' && String(e.match)===String(target.ip);
     if(e.kind==='file')    return (type==='file'||type==='download') && e.match===target.path;
+    if(e.kind==='ai-mcp')  return type==='ai-mcp' && (e.match===(target.path+'::'+target.server)||e.match===(target.path+'::'+target.server+'::pin'));
     if(e.kind==='systemd'||e.kind==='cron') return type==='job' && e.match===target.path;
     return false;
   })||null;
@@ -8413,7 +8462,7 @@ function respCapBtn(c){
 }
 function respActionsHTML(type,target){
   const s=respState; if(!s||!target) return '';
-  const caps=(s.capabilities||[]).filter(c=>(c.applies||[]).includes(type));
+  const caps=(s.capabilities||[]).filter(c=>(c.applies||[]).includes(type)&&(c.id!=='pin_mcp'||target.version));
   if(!caps.length) return '';
   const scouting=((s.mode||'scouting')==='scouting');
   const active=respActiveFor(type,target);

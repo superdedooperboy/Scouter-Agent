@@ -11775,10 +11775,12 @@ class MCPSupplyChain:
 
     def __init__(self, enabled=True, lookups=True, cooldown_hours=SC_COOLDOWN_HOURS, state_file=SC_STATE_FILE,
                  osv=None, fetch=None, cert_fetch=None, run_cmd=None, is_isolated=None, clock=None, ioc=None,
-                 packages=True):
+                 packages=True, projects=True):
         self.enabled = enabled
         self.packages = packages           # Phase 5: global / per-user packages and git checkouts of tools
+        self.projects = projects           # ... and the packages installed inside each project
         self.pkg_items = {}
+        self._proj_cache = {}              # project root -> (stamp, members, direct entries); memory only
         self.ioc = ioc                     # IOCFeeds: package and hash indicators from threat feeds
         self.lookups = lookups
         self.cli_cooldown = cooldown_hours
@@ -12511,7 +12513,7 @@ class MCPSupplyChain:
                         scanned=len(self.state.get("scans") or {}), policy=self.policy_view())
 
     # -- Phase 5: beyond MCPs --
-    def survey(self, home, procs=None, history=None, git_roots=("/opt",), system=True):
+    def survey(self, home, procs=None, history=None, git_roots=("/opt",), system=True, project_roots=()):
         """Check the packages installed outside MCP configs and the git checkouts of tools. Returns findings
         (type ai-package): a known-malicious package anywhere in a global or per-user tree, a package an
         install put on disk that was published inside the cool-down window (weighed up when a coding agent
@@ -12569,6 +12571,9 @@ class MCPSupplyChain:
                 entries[name] = {"n": name, "v": ver, "top": tool is None or name == tool, "tree": []}
             roots[site] = {"eco": "pypi", "first": (old_roots.get(site) or {}).get("first") or int(now),
                            "tops": entries, "tool": tool}
+        deps = {}                           # project root -> every installed package (kept in memory, not saved)
+        if self.projects:
+            self._project_roots(home, project_roots, old_roots, roots, deps, mbudget, now)
 
         # 2. installs seen since the last pass, with the coding agent that ran each one
         installs = sc_install_events(execs, procs)
@@ -12591,19 +12596,24 @@ class MCPSupplyChain:
         malicious = []
         if osv is not None:
             wanted, seen_w = [], set()
-            for r in roots.values():
+            for path, r in roots.items():
                 oe = _sc_osv_eco(r["eco"])
-                for e in r["tops"].values():
-                    for pname in [e["n"]] + [t[0] for t in e.get("tree") or []]:
-                        for x in _sc_osv_names(r["eco"], pname):
-                            if (oe, x) not in seen_w:
-                                seen_w.add((oe, x))
-                                wanted.append({"ecosystem": oe, "name": x})
+                names = {m[0] for m in deps.get(path) or []} if r.get("project") else \
+                    {n for e in r["tops"].values() for n in [e["n"]] + [t[0] for t in e.get("tree") or []]}
+                for pname in sorted(names):
+                    for x in _sc_osv_names(r["eco"], pname):
+                        if (oe, x) not in seen_w:
+                            seen_w.add((oe, x))
+                            wanted.append({"ecosystem": oe, "name": x})
             try:
                 osv.set_extra("packages", wanted, fetch=not self._isolated())
             except Exception:  # noqa: BLE001
                 pass
+            memo = {}                       # projects share most packages: match each (name, version) once
             for path, r in roots.items():
+                if r.get("project"):
+                    malicious += self._project_malicious(osv, path, r, deps.get(path) or [], procs, memo)
+                    continue
                 oe = _sc_osv_eco(r["eco"])
                 for rel, e in r["tops"].items():
                     hits = []
@@ -12668,6 +12678,79 @@ class MCPSupplyChain:
             self._save()
         return dict(findings)
 
+    def _project_roots(self, home, extra, old_roots, roots, deps, mbudget, now):
+        """Each project's node_modules and virtual environments, as roots whose direct dependencies are watched
+        for installs and updates and whose every installed package is checked for malicious releases."""
+        reads = [SC_PROJECT_READS_PER_PASS]
+        live = set()
+        for proj, nm, sites in sc_projects(home, extra):
+            if nm:
+                live.add(nm)
+                prior = old_roots.get(nm) or {}
+                stamp = _sc_stamp(nm, os.path.join(nm, ".package-lock.json"), os.path.join(nm, ".pnpm"),
+                                  os.path.join(proj, "package.json"))
+                cached = self._proj_cache.get(nm)
+                if not (cached and cached[0] == stamp):
+                    if reads[0] <= 0:               # out of reads this pass: keep what was read before
+                        if prior:
+                            roots[nm] = prior
+                        if cached:
+                            deps[nm] = cached[1]
+                        continue
+                    reads[0] -= 1
+                    members, tops = sc_npm_project(nm, mbudget)
+                    members = [(sys.intern(n), sys.intern(v)) for n, v in members]
+                    direct = sc_npm_direct(proj)
+                    entries = {k: {"n": nv[0], "v": nv[1], "top": True} for k, nv in tops.items() if k in direct}
+                    cached = (stamp, members, entries)
+                    self._proj_cache[nm] = cached
+                roots[nm] = {"eco": "npm", "first": prior.get("first") or int(now), "tops": cached[2],
+                             "project": proj, "stamp": stamp, "count": len(cached[1])}
+                deps[nm] = cached[1]
+            direct_py = sc_py_direct(proj) if sites else None
+            for site in sites:
+                live.add(site)
+                dists = sc_py_dists(site)
+                roots[site] = {"eco": "pypi", "first": (old_roots.get(site) or {}).get("first") or int(now),
+                               "tops": {n: {"n": n, "v": v, "top": True} for n, v in dists.items()
+                                        if direct_py is None or n in direct_py},
+                               "project": proj, "count": len(dists)}
+                deps[site] = list(dists.items())
+        for k in [k for k in self._proj_cache if k not in live]:
+            self._proj_cache.pop(k, None)
+
+    def _project_malicious(self, osv, path, r, members, procs, memo=None):
+        """Known-malicious packages installed in one project, one entry per package."""
+        memo = {} if memo is None else memo
+        oe = _sc_osv_eco(r["eco"])
+        direct = {e["n"] for e in (r.get("tops") or {}).values()}
+        out, seen = [], set()
+        proj = r.get("project") or path
+        pids = None
+        for pname, pver in members:
+            if (pname, pver) in seen:
+                continue
+            seen.add((pname, pver))
+            key = (oe, pname, pver)
+            if key not in memo:
+                ids = []
+                for alias in _sc_osv_names(r["eco"], pname):
+                    try:
+                        got = osv.match(oe, alias, pver)
+                    except Exception:  # noqa: BLE001
+                        got = []
+                    ids += [h.get("id") for h in got if sc_is_malicious(h) and h.get("id") not in ids]
+                memo[key] = ids
+            hits = [{"package": pname, "version": pver, "id": i, "dependency": pname not in direct}
+                    for i in memo[key]]
+            if hits:
+                if pids is None:
+                    pids = sorted(pid for pid, p in (procs or {}).items()
+                                  if proj + "/" in str(p.get("cmdline") or ""))[:10]
+                out.append({"root": path, "project": proj, "ecosystem": r["eco"], "name": pname, "version": pver,
+                            "top": pname in direct, "hits": hits[:20], "pids": pids, "where": proj})
+        return out
+
     def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, npm_private, py_private, budget, events):
         """Install / update events for the roots seen before (caller holds the lock)."""
         for path, r in roots.items():
@@ -12717,13 +12800,16 @@ class MCPSupplyChain:
             where = _sc_home_rel(m["root"], home)
             run = bool(m.get("pids"))
             add("%s|%s|%s" % (m["root"], m["name"], m["version"]), "malicious",
-                "Known-malicious package installed: %s@%s" % (m["name"], m["version"]), 95 if run else 80, "T1195.001",
+                ("Known-malicious package in project %s: %s@%s" % (os.path.basename(m["project"]), m["name"], m["version"]))
+                if m.get("project") else
+                ("Known-malicious package installed: %s@%s" % (m["name"], m["version"])), 95 if run else 80, "T1195.001",
                 "OSV lists %s as malicious (%s). It is installed in %s%s. Remove it, check what ran it, and treat "
                 "credentials this account can reach as exposed." % (", ".join(pk), ", ".join(ids), where,
                                                                      " and is running now" if run else ""),
                 {"finding": "pkg-malicious", "ecosystem": m["ecosystem"], "package": m["name"], "version": m["version"],
                  "root": where, "advisories": ids, "packages": pk[:20], "running": run, "pids": m.get("pids") or [],
-                 "path": m.get("where")}, sev="critical" if run else None)
+                 "path": m.get("where"), "project": _sc_home_rel(m["project"], home) if m.get("project") else None},
+                sev="critical" if run else None)
         for ev in sv.get("events") or []:
             if now - float(ev.get("ts") or 0) > SC_CHANGE_WINDOW or not ev.get("young"):
                 continue
@@ -12784,8 +12870,8 @@ class MCPSupplyChain:
             return {"enabled": True, "ts": sv.get("ts"),
                     "roots": len(roots), "npm_roots": sum(1 for r in roots.values() if r.get("eco") == "npm"),
                     "py_roots": sum(1 for r in roots.values() if r.get("eco") == "pypi"),
-                    "packages": sum(len(r.get("tops") or {}) + sum(len(e.get("tree") or []) for e in (r.get("tops") or {}).values())
-                                    for r in roots.values()),
+                    "packages": sum(_sc_root_members(r) for r in roots.values()),
+                    "projects": len({r["project"] for r in roots.values() if r.get("project")}),
                     "malicious": len(sv.get("malicious") or []),
                     "installs_7d": len(recent), "agent_installs_7d": sum(1 for e in recent if e.get("by")),
                     "young_7d": sum(1 for e in recent if e.get("young")),
@@ -12801,14 +12887,16 @@ class MCPSupplyChain:
             sv = json.loads(json.dumps(self.state.get("survey") or {}))
         rel = lambda p: _sc_home_rel(p, home)   # noqa: E731
         roots = [{"root": rel(p), "ecosystem": r.get("eco"), "tool": r.get("tool"),
+                  "project": rel(r["project"]) if r.get("project") else None,
                   "top": sum(1 for e in (r.get("tops") or {}).values() if e.get("top")),
-                  "members": len(r.get("tops") or {}) + sum(len(e.get("tree") or []) for e in (r.get("tops") or {}).values())}
+                  "members": _sc_root_members(r)}
                  for p, r in sorted((sv.get("roots") or {}).items())]
         events = [dict(e, root=rel(e.get("root"))) for e in reversed(sv.get("events") or [])][:100]
         repos = [{"path": rel(p), "remote": r.get("remote"), "commit": (r.get("commit") or "")[:12],
                   "default": r.get("default"), "changes": list(reversed(r.get("changes") or []))[:10]}
                  for p, r in sorted((sv.get("repos") or {}).items())]
-        mal = [dict(m, root=rel(m.get("root")), where=rel(m.get("where"))) for m in sv.get("malicious") or []]
+        mal = [dict(m, root=rel(m.get("root")), where=rel(m.get("where")),
+                    project=rel(m["project"]) if m.get("project") else None) for m in sv.get("malicious") or []]
         return {"ok": True, "enabled": bool(self.enabled and self.packages), "ts": sv.get("ts"),
                 "cooldown_hours": self.cooldown_hours(), "roots": roots, "events": events,
                 "installs": list(reversed(sv.get("installs") or []))[:50], "repos": repos, "malicious": mal,
@@ -13544,12 +13632,22 @@ SC_PKG_EVENTS = 200                    # install / update events kept
 SC_GIT_ROOT_NAMES = ("src", "code", "Code", "projects", "Projects", "dev", "Dev", "Developer", "git", "github",
                      "GitHub", "repos", "Repos", "tools", "Tools", "work", "workspace", "Workspace", "go/src")
 SC_GIT_REPOS_MAX = 400
+SC_PROJECTS_MAX = 300                  # projects with installed packages followed
+SC_PROJECT_DIRS_MAX = 6000             # folders looked at per pass while finding them
+SC_PROJECT_DEPTH = 3                   # ~/src/github.com/owner/repo
+SC_PROJECT_READS_PER_PASS = 80         # projects whose installed packages are re-read per pass
+SC_PROJECT_MEMBERS_CAP = 30000         # packages kept per project
+SC_VENV_NAMES = (".venv", "venv", "env", ".env", "virtualenv", ".virtualenv")
+SC_PROJECT_SKIP = frozenset(("node_modules", "site-packages", "__pycache__", "vendor", "dist", "build", "target",
+                             "Library", "Applications", "Desktop", "Documents", "Downloads", "Movies", "Music",
+                             "Pictures", "Public", "snap"))
 SC_INSTALL_RE = re.compile(
     r"(?:^|[\s/])(?:(?P<js>npm|pnpm|yarn|bun)(?:\.cmd)?(?:\s+(?:-g|--global|global))?\s+"
-    r"(?P<jsv>i|install|add|update|up|upgrade)\b"
+    r"(?P<jsv>i|install|ci|add|update|up|upgrade)\b"
     r"|(?P<py>pip3?(?:\.\d+)?|uv\s+pip|python3?(?:\.\d+)?\s+-m\s+pip)\s+(?P<pyv>install)\b"
     r"|(?P<uvt>uv\s+tool|pipx)\s+(?P<uvv>install|upgrade|inject|reinstall)\b"
-    r"|(?P<uva>uv)\s+(?P<uvav>add)\b)")
+    r"|(?P<uva>uv)\s+(?P<uvav>add|sync)\b"
+    r"|(?P<poe>poetry|pdm)\s+(?P<poev>add|install|update|sync)\b)")
 
 
 def _sc_ident(path):
@@ -13560,6 +13658,14 @@ def _sc_ident(path):
         return None
     import stat as _stat
     return (st.st_dev, st.st_ino) if _stat.S_ISDIR(st.st_mode) else None
+
+
+def _sc_root_members(r):
+    """Packages installed in one surveyed root (a project root saves its count, not its whole list)."""
+    if "count" in r:
+        return int(r.get("count") or 0)
+    tops = r.get("tops") or {}
+    return len(tops) + sum(len(e.get("tree") or []) for e in tops.values())
 
 
 def _sc_home_rel(path, home):
@@ -13755,6 +13861,180 @@ def sc_install_events(execs, procs):
         out.append({"ts": p.get("ts"), "ecosystem": hit[0], "packages": hit[1], "agent": agent,
                     "cmd": re.sub(r"(?i)(://)[^/@\s]+@", r"\1", str(p.get("cmdline") or ""))[:200]})
     return out
+
+
+def _sc_venv_sites(proj):
+    """site-packages folders of the virtual environments kept inside a project folder."""
+    out = []
+    for v in SC_VENV_NAMES:
+        vd = os.path.join(proj, v)
+        if os.path.isfile(os.path.join(vd, "pyvenv.cfg")):
+            out += sorted(glob.glob(os.path.join(glob.escape(vd), "lib", "python3*", "site-packages")))[:2]
+    return out
+
+
+def sc_projects(home, extra_roots=()):
+    """Projects with installed packages: [(project folder, its node_modules or None, [venv site-packages])].
+    Looks in the usual project folders (three levels down) and in the folders directly under home; the
+    macOS Desktop, Documents and Downloads folders are left alone."""
+    roots = [(os.path.join(home, *r.split("/")), SC_PROJECT_DEPTH) for r in SC_GIT_ROOT_NAMES] + \
+            [(r, SC_PROJECT_DEPTH) for r in (extra_roots or ())] + [(home, 1)]
+    out, seen, seen_roots, looked = [], set(), set(), [0]
+    for root, depth in roots:
+        rid = _sc_ident(root)
+        if not rid or rid in seen_roots:
+            continue
+        seen_roots.add(rid)
+        level = [root]
+        for _ in range(depth):
+            nxt = []
+            for d in level:
+                for sub in _sc_subdirs(d, limit=300):
+                    b = os.path.basename(sub)
+                    if b.startswith(".") or b in SC_PROJECT_SKIP or b in SC_VENV_NAMES:
+                        continue
+                    ident = _sc_ident(sub)
+                    if not ident or ident in seen_roots:     # a project folder reached again from home
+                        continue
+                    looked[0] += 1
+                    if looked[0] > SC_PROJECT_DIRS_MAX:
+                        return out
+                    nm = os.path.join(sub, "node_modules")
+                    has_nm = os.path.isdir(nm) and os.path.isfile(os.path.join(sub, "package.json"))
+                    sites = _sc_venv_sites(sub)
+                    if has_nm or sites:
+                        if ident not in seen:
+                            seen.add(ident)
+                            out.append((sub, nm if has_nm else None, sites))
+                            if len(out) >= SC_PROJECTS_MAX:
+                                return out
+                    else:
+                        nxt.append(sub)
+            level = nxt
+    return out
+
+
+def sc_npm_direct(proj):
+    """Names a project's package.json asks for directly (dependencies, dev and optional)."""
+    man = _sc_json(os.path.join(proj, "package.json"), 2 * 1024 * 1024) or {}
+    out = set()
+    for k in ("dependencies", "devDependencies", "optionalDependencies"):
+        v = man.get(k)
+        if isinstance(v, dict):
+            out.update(str(x) for x in v)
+    return out
+
+
+def sc_py_direct(proj):
+    """Normalized names a Python project asks for directly (requirements files, pyproject.toml, Pipfile),
+    or None when it declares none (every installed distribution then counts as direct)."""
+    out = set()
+
+    def spec(s):
+        n, _ = sc_py_spec(str(s).split(";")[0].strip())
+        if n and n.lower() != "python":
+            out.add(sc_norm_py(n))
+    for f in sorted(glob.glob(os.path.join(glob.escape(proj), "requirements*.txt")))[:6]:
+        for line in (_sc_read(f, 512 * 1024) or "").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line and not line.startswith("-"):
+                spec(line)
+    text = _sc_read(os.path.join(proj, "pyproject.toml"), 1024 * 1024) or ""
+    heads = [(m.start(), m.group(1).strip()) for m in re.finditer(r"(?m)^\s*\[([^\[\]]+)\]\s*$", text)]
+    for m in re.finditer(r"(?ms)^\s*([A-Za-z0-9_.-]+)\s*=\s*\[(.*?)\]\s*(?:#[^\n]*)?$", text):
+        sec = ([h for pos, h in heads if pos < m.start()] or [""])[-1]
+        key = m.group(1)
+        if (sec == "project" and key == "dependencies") or (sec == "tool.uv" and key == "dev-dependencies") or \
+                sec in ("project.optional-dependencies", "dependency-groups", "tool.pdm.dev-dependencies"):
+            for q in re.findall(r"[\"']([^\"']+)[\"']", m.group(2)):
+                spec(q)
+    for section in ("pyproject.toml", "Pipfile"):
+        body = text if section == "pyproject.toml" else (_sc_read(os.path.join(proj, "Pipfile"), 512 * 1024) or "")
+        cur = False
+        for line in body.splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                cur = bool(re.match(r"\[(?:tool\.poetry\.(?:group\.[^.\]]+\.)?(?:dev-)?dependencies|packages|dev-packages)\]", s))
+                continue
+            m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*=", s) if cur else None
+            if m:
+                spec(m.group(1))
+    return out or None
+
+
+def _sc_pnpm_entry(e):
+    """(name, version) from a pnpm store folder name: 'pkg@1.2.3', '@scope+pkg@1.2.3_peer@1'."""
+    if not e or e.startswith(".") or e in ("node_modules", "lock.yaml"):
+        return None
+    scoped = e.startswith("@")
+    body = e[1:] if scoped else e
+    i = body.find("@")
+    if i <= 0:
+        return None
+    name, ver = body[:i], re.split(r"[_(]", body[i + 1:], 1)[0]
+    if not ver[:1].isdigit():
+        return None
+    return (("@" + name.replace("+", "/", 1)) if scoped else name), ver
+
+
+def sc_npm_project(nm, budget):
+    """Every package installed in a project's node_modules, [(name, version)], and the folders directly in it,
+    {folder: (name, version)}. Read from pnpm's store folder names or npm's hidden lockfile when there is one
+    (one read), and from each package.json for anything those do not list."""
+    members, tops, listed = [], {}, set()
+    pn = os.path.join(nm, ".pnpm")
+    if os.path.isdir(pn):
+        try:
+            ents = sorted(os.listdir(pn))[:SC_PROJECT_MEMBERS_CAP]
+        except OSError:
+            ents = []
+        members = [p for p in (_sc_pnpm_entry(e) for e in ents) if p]
+        try:                                        # top-level entries are links into the store
+            firsts = sorted(os.scandir(nm), key=lambda e: e.name)[:4000]
+        except OSError:
+            firsts = []
+        for e in firsts:
+            if e.name.startswith("."):
+                continue
+            dirs = [e.path] if not e.name.startswith("@") else [x.path for x in sorted(os.scandir(e.path),
+                                                                                      key=lambda x: x.name)[:2000]]
+            for d in dirs:
+                if budget[0] <= 0:
+                    break
+                budget[0] -= 1
+                n, v = _sc_manifest(d)
+                if n and v:
+                    tops[os.path.relpath(d, nm).replace(os.sep, "/")] = (n, v)
+        return members, tops
+    lock = _sc_json(os.path.join(nm, ".package-lock.json"), 64 * 1024 * 1024)
+    pk = lock.get("packages") if isinstance(lock, dict) else None
+    if isinstance(pk, dict):
+        for key, meta in list(pk.items())[:SC_PROJECT_MEMBERS_CAP]:
+            if not key.startswith("node_modules/") or not isinstance(meta, dict) or meta.get("link"):
+                continue
+            ver = str(meta.get("version") or "")
+            seg = key.rsplit("node_modules/", 1)[1]
+            name = str(meta.get("name") or seg)
+            if not ver:
+                continue
+            members.append((name, ver))
+            if "/node_modules/" not in key[len("node_modules"):]:
+                tops[seg] = (name, ver)
+                listed.add(seg)
+    for d in _sc_pkg_dirs(nm):                     # on disk but not in the lockfile (or no lockfile)
+        rel = os.path.relpath(d, nm).replace(os.sep, "/")
+        if rel in listed or len(members) >= SC_PROJECT_MEMBERS_CAP:
+            continue
+        if budget[0] <= 0:
+            break
+        budget[0] -= 1
+        n, v = _sc_manifest(d)
+        if not (n and v):
+            continue
+        members.append((n, v))
+        tops[rel] = (n, v)
+        members += [tuple(t) for t in sc_npm_tree(d, budget)]
+    return members, tops
 
 
 def sc_git_repos(home, extra_roots=("/opt",)):
@@ -39363,6 +39643,9 @@ def main():
                     help="MCP supply-chain checks make no lookups of their own: no publish times from npm or "
                          "PyPI, no MCP Registry names, no remote-server certificates. The offline OSV archive "
                          "still downloads, as for vulnerability scanning; it sends nothing about this host")
+    ap.add_argument("--no-project-packages", action="store_true",
+                    help="skip the packages installed inside projects (each project's node_modules and virtual "
+                         "environments); global and per-user packages are still checked")
     ap.add_argument("--no-package-supply", action="store_true",
                     help="skip the supply-chain checks of packages installed outside MCP configs (global and "
                          "per-user npm and Python packages) and of git checkouts of tools")
@@ -39663,7 +39946,7 @@ def main():
         cache_file=os.path.join(HERE, "llm-endpoints.json"))
     llm_endpoints.start()
     supply = MCPSupplyChain(enabled=not args.no_supply_chain, lookups=not args.no_supply_chain_lookups,
-                            packages=not args.no_package_supply,
+                            packages=not args.no_package_supply, projects=not args.no_project_packages,
                             cooldown_hours=args.supply_chain_cooldown_hours,
                             is_isolated=lambda: True)    # no lookups until the Responder has loaded its state
     aisurf = AISurfaceCollector(enabled=not args.no_ai_surface, supply=supply,

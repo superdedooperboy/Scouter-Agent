@@ -4,7 +4,8 @@
 Covers the package survey: global and per-user npm roots and Python sites found on disk, nested npm trees
 (re-read only when a package folder changes), known-malicious packages anywhere in a tree, install and
 update events with the coding agent that ran the install, the cool-down note for a fresh release, git
-checkouts of tools (a rewritten upstream default branch, a changed origin), and the privacy wall: counts in
+checkouts of tools (a rewritten upstream default branch, a changed origin), the packages installed inside
+projects (npm's hidden lockfile, pnpm's store, plain node_modules and virtual environments), and the privacy wall: counts in
 the summary that reaches a managing server, the full inventory on this host only. The same file lives in
 both agents' test folders.
 
@@ -301,6 +302,148 @@ class GitTools(Base):
         write(os.path.join(self.g, "refs", "heads", "main"), C2 + "\n")
         self.assertEqual(self.survey(sc), {})
         self.assertEqual(sc.state["survey"]["repos"][self.repo]["changes"][-1]["kind"], "commit")
+
+
+class Projects(Base):
+    """Each project's node_modules and virtual environments: every installed package checked, direct
+    dependencies watched for installs."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = os.path.join(self.home, "src", "github.com", "acme", "app")
+
+    def npm_project(self, path, direct, lock=None, plain=()):
+        write(os.path.join(path, "package.json"), json.dumps({"name": "app", "dependencies": dict(direct)}))
+        nm = os.path.join(path, "node_modules")
+        os.makedirs(nm, exist_ok=True)
+        if lock is not None:
+            write(os.path.join(nm, ".package-lock.json"), json.dumps({"lockfileVersion": 3, "packages": lock}))
+            for key, meta in [kv for kv in lock.items() if "version" in kv[1]]:
+                npm_pkg(os.path.join(path, os.path.dirname(key)), key.rsplit("node_modules/", 1)[1], meta["version"])
+        for name, ver, deps in plain:
+            npm_pkg(nm, name, ver, deps)
+        return nm
+
+    def test_found_three_levels_down_and_directly_under_home(self):
+        self.npm_project(self.app, {"left-pad": "^1"}, plain=[("left-pad", "1.3.0", ())])
+        venv_site = os.path.join(self.home, "scratch", ".venv", "lib", "python3.12", "site-packages")
+        write(os.path.join(self.home, "scratch", ".venv", "pyvenv.cfg"), "home = /usr/bin\n")
+        py_dist(venv_site, "requests", "2.32.0")
+        write(os.path.join(self.home, "Documents", "old", "package.json"), "{}")
+        os.makedirs(os.path.join(self.home, "Documents", "old", "node_modules"))
+        found = {os.path.relpath(p, self.home): (nm is not None, len(sites)) for p, nm, sites in agent.sc_projects(self.home)}
+        self.assertEqual(found, {"src/github.com/acme/app": (True, 0), "scratch": (False, 1)})
+
+    def test_npm_hidden_lockfile_gives_the_whole_tree(self):
+        lock = {"node_modules/express": {"version": "4.19.2"},
+                "node_modules/body-parser": {"version": "1.20.2"},
+                "node_modules/express/node_modules/evil-dep": {"version": "0.0.1"},
+                "node_modules/linked": {"link": True, "resolved": "../lib"}}
+        nm = self.npm_project(self.app, {"express": "^4"}, lock=lock)
+        members, tops = agent.sc_npm_project(nm, [100])
+        self.assertEqual(sorted(members), [("body-parser", "1.20.2"), ("evil-dep", "0.0.1"), ("express", "4.19.2")])
+        self.assertEqual(sorted(tops), ["body-parser", "express"])
+
+    def test_a_folder_the_lockfile_misses_is_read_from_disk(self):
+        nm = self.npm_project(self.app, {"express": "^4"}, lock={"node_modules/express": {"version": "4.19.2"}},
+                              plain=[("sneaky", "1.0.0", [("payload", "6.6.6")])])
+        members, _ = agent.sc_npm_project(nm, [100])
+        self.assertIn(("sneaky", "1.0.0"), members)
+        self.assertIn(("payload", "6.6.6"), members)
+
+    def test_pnpm_store_names(self):
+        nm = self.npm_project(self.app, {"react-dom": "^18"})
+        for e in ("react-dom@18.2.0_react@18.2.0", "react@18.2.0", "@babel+core@7.24.0", "node_modules", "lock.yaml"):
+            os.makedirs(os.path.join(nm, ".pnpm", e))
+        real = npm_pkg(os.path.join(nm, ".pnpm", "react-dom@18.2.0_react@18.2.0", "node_modules"), "react-dom", "18.2.0")
+        os.symlink(real, os.path.join(nm, "react-dom"))
+        members, tops = agent.sc_npm_project(nm, [100])
+        self.assertEqual(sorted(members), [("@babel/core", "7.24.0"), ("react", "18.2.0"), ("react-dom", "18.2.0")])
+        self.assertEqual(tops, {"react-dom": ("react-dom", "18.2.0")})
+
+    def test_a_malicious_transitive_dependency_in_a_project(self):
+        lock = {"node_modules/express": {"version": "4.19.2"},
+                "node_modules/evil-dep": {"version": "0.0.1"}}
+        self.npm_project(self.app, {"express": "^4"}, lock=lock)
+        osv = FakeOSV({("npm", "evil-dep", "0.0.1"): [mal()]})
+        sc = self.sc(osv=osv)
+        out = self.survey(sc)
+        n = [x for x in out.values() if x["detail"]["finding"] == "pkg-malicious"]
+        self.assertEqual(len(n), 1, out)
+        self.assertEqual(n[0]["label"], "Known-malicious package in project app: evil-dep@0.0.1")
+        self.assertEqual(n[0]["detail"]["project"], "~/src/github.com/acme/app")
+        self.assertEqual(n[0]["detail"]["packages"], ["evil-dep@0.0.1 (dependency)"])
+        self.assertIn({"ecosystem": "npm", "name": "evil-dep"}, osv.extra["packages"])
+        inv = sc.package_inventory(self.home)["malicious"][0]
+        self.assertEqual((inv["project"], inv["where"]), ("~/src/github.com/acme/app", "~/src/github.com/acme/app"))
+
+    def test_a_malicious_package_in_a_virtualenv(self):
+        site = os.path.join(self.app, ".venv", "lib", "python3.12", "site-packages")
+        write(os.path.join(self.app, ".venv", "pyvenv.cfg"), "")
+        write(os.path.join(self.app, "requirements.txt"), "requests==2.32.0\n")
+        py_dist(site, "requests", "2.32.0")
+        py_dist(site, "colorama_x", "0.4.9")
+        sc = self.sc(osv=FakeOSV({("PyPI", "colorama-x", "0.4.9"): [mal()]}))
+        n = [x for x in self.survey(sc).values() if x["detail"]["finding"] == "pkg-malicious"]
+        self.assertEqual([x["detail"]["package"] for x in n], ["colorama-x"])
+        self.assertEqual(n[0]["detail"]["packages"], ["colorama-x@0.4.9 (dependency)"])
+
+    def test_an_agent_added_a_fresh_direct_dependency(self):
+        lock = {"node_modules/express": {"version": "4.19.2"}}
+        self.npm_project(self.app, {"express": "^4"}, lock=lock)
+        sc = self.sc()
+        self.survey(sc)                                    # learn
+        lock["node_modules/fresh-pkg"] = {"version": "0.1.0"}
+        lock["node_modules/its-dep"] = {"version": "1.0.0"}
+        self.npm_project(self.app, {"express": "^4", "fresh-pkg": "^0.1"}, lock=lock)
+        sc.state["meta"]["npm|fresh-pkg|0.1.0"] = {"published_at": "2027-01-15T06:00:00Z", "attested": None,
+                                                    "publisher": None, "repo": None, "install": False}
+        t = Installs._epoch("2027-01-15T08:00:00Z")
+        sc.clock = lambda: t
+        hist = FakeHistory([
+            {"pid": 10, "ppid": 1, "exe": "/usr/local/bin/claude", "cmdline": "claude", "ts": t - 60},
+            {"pid": 12, "ppid": 10, "exe": "/usr/local/bin/npm", "cmdline": "npm install fresh-pkg", "ts": t - 58}])
+        out = self.survey(sc, history=hist)
+        n = [x for x in out.values() if x["detail"]["finding"] == "pkg-young-install"]
+        self.assertEqual([(x["detail"]["package"], x["detail"]["agent"], x["severity"]) for x in n],
+                         [("fresh-pkg", "claude", "medium")])
+        names = [e["name"] for e in sc.state["survey"]["events"]]
+        self.assertEqual(names, ["fresh-pkg"])             # a new transitive dependency is not an event
+
+    def test_unchanged_projects_are_not_reread(self):
+        nm = self.npm_project(self.app, {"express": "^4"}, lock={"node_modules/express": {"version": "4.19.2"}})
+        sc = self.sc()
+        self.survey(sc)
+        calls = []
+        real = agent.sc_npm_project
+        agent.sc_npm_project = lambda *a: calls.append(a) or real(*a)
+        try:
+            self.survey(sc)
+            self.assertEqual(calls, [])
+            write(os.path.join(nm, ".package-lock.json"), json.dumps({"packages": {"node_modules/express": {"version": "4.19.3"}}}))
+            self.survey(sc)
+            self.assertEqual(len(calls), 1)
+        finally:
+            agent.sc_npm_project = real
+
+    def test_saved_state_keeps_counts_not_whole_trees(self):
+        lock = {"node_modules/express": {"version": "4.19.2"}}
+        lock.update({"node_modules/dep%d" % i: {"version": "1.0.%d" % i} for i in range(50)})
+        nm = self.npm_project(self.app, {"express": "^4"}, lock=lock)
+        sc = self.sc()
+        self.survey(sc)
+        r = sc.state["survey"]["roots"][nm]
+        self.assertEqual((r["count"], sorted(r["tops"])), (51, ["express"]))
+        s = sc.packages_summary()
+        self.assertEqual((s["packages"], s["projects"]), (51, 1))
+        inv = {x["root"]: x for x in sc.package_inventory(self.home)["roots"]}
+        self.assertEqual(inv["~/src/github.com/acme/app/node_modules"]["project"], "~/src/github.com/acme/app")
+
+    def test_off_switch(self):
+        self.npm_project(self.app, {"express": "^4"}, lock={"node_modules/express": {"version": "4.19.2"}})
+        sc = self.sc(projects=False)
+        self.survey(sc)
+        self.assertFalse(any(r.get("project") for r in sc.state["survey"]["roots"].values()))
 
 
 class Privacy(Base):

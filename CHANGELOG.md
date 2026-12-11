@@ -388,7 +388,17 @@ agents, versioned independently.
     package folders, installs with the agent and command, and checkouts with their origin. The
     inventory is served at `/api/package-supply` to this console only; `/api/ai-surface` carries
     counts, so a managing server sees the counts and the findings.
-  - `--no-package-supply` turns this part off; `--no-supply-chain` turns off all of it.
+  - Packages installed inside projects are covered too: each project's `node_modules` and virtual
+    environments (`.venv`, `venv`, `env` and similar), in the usual project folders up to three levels
+    down and in the folders directly under home (the macOS Desktop, Documents and Downloads folders are
+    left alone). Every installed package is checked for known-malicious releases (*Known-malicious package
+    in project …*). The project's direct dependencies (from `package.json`, requirements files,
+    `pyproject.toml` or `Pipfile`) are watched for installs and updates, with the same cool-down note and
+    agent attribution. npm projects are read from npm's hidden lockfile or pnpm's store in one read,
+    plus anything on disk those miss, and re-read only when they change. `npm ci`, `uv sync`, `poetry` and
+    `pdm` installs are now recognized.
+  - `--no-project-packages` skips the per-project part, `--no-package-supply` turns this part off, and
+    `--no-supply-chain` turns off all of it.
 
 ### Changed
 

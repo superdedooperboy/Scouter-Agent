@@ -229,6 +229,20 @@ class Installs(Base):
         ev = sc.state["survey"]["events"][-1]
         self.assertEqual((ev["kind"], ev["name"], ev["by"]), ("added", "fresh-pkg", "claude"))
 
+    def test_the_command_in_a_finding_names_home_as_tilde(self):
+        sc = self.sc()
+        self.survey(sc)
+        npm_pkg(self.nvm, "fresh-pkg", "0.1.0")
+        self.published(sc, "npm", "fresh-pkg", "0.1.0", hours_ago=6)
+        t = sc.clock()
+        npm = os.path.join(self.home, ".nvm", "versions", "node", "v22.1.0", "bin", "npm")
+        hist = FakeHistory([{"pid": 12, "ppid": 1, "exe": npm, "cmdline": "%s i -g fresh-pkg --prefix %s" % (npm, self.home),
+                             "ts": t - 58}])
+        n = [x for x in self.survey(sc, history=hist).values() if x["detail"]["finding"] == "pkg-young-install"][0]
+        self.assertEqual(n["detail"]["command"], "~/.nvm/versions/node/v22.1.0/bin/npm i -g fresh-pkg --prefix ~")
+        self.assertNotIn(self.home, json.dumps(n))
+        self.assertIn(self.home, sc.state["survey"]["events"][-1]["cmd"])     # the host's own record keeps it
+
     def test_a_fresh_release_installed_by_hand_is_a_low_note(self):
         sc = self.sc()
         self.survey(sc)

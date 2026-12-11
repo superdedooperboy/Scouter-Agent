@@ -394,7 +394,7 @@ agents, versioned independently.
     left alone). Every installed package is checked for known-malicious releases (*Known-malicious package
     in project …*). The project's direct dependencies (from `package.json`, requirements files,
     `pyproject.toml` or `Pipfile`) are watched for installs and updates, with the same cool-down note and
-    agent attribution. npm projects are read from npm's hidden lockfile or pnpm's store in one read,
+    agent attribution. The install command quoted in a finding writes the home folder as `~`. npm projects are read from npm's hidden lockfile or pnpm's store in one read,
     plus anything on disk those miss, and re-read only when they change. Yarn Plug'n'Play projects (no
     `node_modules`) are read from `.pnp.data.json` or as text from `.pnp.cjs`, which is never loaded.
     `npm ci`, `uv sync`, `poetry`, `pdm`, `conda`, `mamba` and `micromamba` installs are now recognized.

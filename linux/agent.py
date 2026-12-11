@@ -12837,6 +12837,7 @@ class MCPSupplyChain:
                 continue
             who = ev.get("by")
             where = _sc_home_rel(ev["root"], home)
+            cmd = _sc_home_cmd(ev.get("cmd"), home)
             age = ev.get("age_hours")
             when = ("%d h" % round(age)) if age is not None and age < 48 else ("%d days" % round((age or 0) / 24))
             add("%s|%s|%s" % (ev["root"], ev["name"], ev["version"]), "young",
@@ -12848,10 +12849,10 @@ class MCPSupplyChain:
                     ev["name"], ev["version"], "updated from " + ev["from"] if ev.get("from") else "installed", where,
                     (" by %s" % who) if who else "", when, self.cooldown_hours(),
                     " It runs an install script." if ev.get("install_script") else "",
-                    (" Command: %s" % ev["cmd"]) if ev.get("cmd") else ""),
+                    (" Command: %s" % cmd) if cmd else ""),
                 {"finding": "pkg-young-install", "ecosystem": ev["ecosystem"], "package": ev["name"],
                  "version": ev["version"], "from": ev.get("from"), "root": where, "agent": who,
-                 "age_hours": age, "published_at": ev.get("published_at"), "command": ev.get("cmd"),
+                 "age_hours": age, "published_at": ev.get("published_at"), "command": cmd,
                  "install_script": bool(ev.get("install_script"))})
         for repo, r in (sv.get("repos") or {}).items():
             where = _sc_home_rel(repo, home)
@@ -13689,6 +13690,12 @@ def _sc_ident(path):
         return None
     import stat as _stat
     return (st.st_dev, st.st_ino) if _stat.S_ISDIR(st.st_mode) else None
+
+
+def _sc_home_cmd(cmd, home):
+    """A command line with the home folder written as ~ (findings leave the host; the user name stays)."""
+    c, h = str(cmd or ""), str(home or "").rstrip("/")
+    return re.sub(r"(?<![\w/.])" + re.escape(h) + r"(?=/|\s|$)", "~", c) if h and c else c
 
 
 def _sc_root_members(r):

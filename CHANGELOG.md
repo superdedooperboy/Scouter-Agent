@@ -491,7 +491,16 @@ agents, versioned independently.
 - **A setting that can't be saved no longer reports success.** Both agents. An MCP policy or cool-down that can't be
   written to disk is refused, the earlier one stays in force, and the audit log says so. A change of response mode
   still takes effect, because switching off must work on a full disk too, but the answer, the console and the audit
-  log now say that it wasn't saved and may not survive a restart.
+  log now say that it wasn't saved and may not survive a restart. That includes a pause by the circuit breaker.
+  Scouter keeps trying, and saves the setting in force as soon as it can.
+- **Response settings changed at the same moment can't combine into a state nobody chose.** Both agents. Disarming
+  while automatic response was being switched on could leave it live, to resume at the next arming. A change of the
+  restart policy that was refused could still end up on disk.
+- **An automatic choice ends with the setting it was made under.** Both agents. Switching off and on again, or
+  stepping down from Counter-Offensive to Defensive, now cancels what had been chosen before. An AI review cut short
+  by such a switch is done again instead of being skipped.
+- **`--launch-policy` applies to one launch, as documented.** Both agents; released since it was added. Saving any
+  response setting wrote it to disk, so a single start with `--launch-policy restore` made later starts resume armed.
 - **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client
   wrote a removed server back, each repeat of the quarantine left its own undo record. After an undo, an older
   record could make the policy remove the restored server again. Records of other definitions quarantined under

@@ -570,6 +570,7 @@ class PolicyOnDisk(Base):
         target = {"path": os.path.join(self.dir, "x")}
         for stage, switch in (("auto_mode", self.r.set_auto_mode), ("ai_auto", self.r.set_ai_auto)):
             setattr(self.r, stage, "live")
+            chosen = self.r.auto_stage(stage)
             ran, order, started = [], [], threading.Event()
 
             def handler(*a):
@@ -579,13 +580,13 @@ class PolicyOnDisk(Base):
                 return {"ok": True, "result": "x"}
             with mock.patch.object(self.r, "_dispatch", handler):
                 t = threading.Thread(target=lambda: ran.append(
-                    self.r.act("quarantine", target, confirm=True, auto=True, stage=stage)))
+                    self.r.act("quarantine", target, confirm=True, auto=True, stage=chosen)))
                 t.start()
                 started.wait(5)
                 self.assertTrue(switch("off")["ok"])
                 order.append("off")
                 t.join(5)
-                late = self.r.act("quarantine", target, confirm=True, auto=True, stage=stage)
+                late = self.r.act("quarantine", target, confirm=True, auto=True, stage=chosen)
                 by_hand = self.r.act("quarantine", target, confirm=True)
             self.assertEqual((order, ran[0]["ok"]), (["action", "off", "action"], True), stage)
             self.assertEqual((late["ok"], late["changed"], by_hand["ok"]), (False, True, True), stage)
@@ -737,10 +738,12 @@ class PolicyOnDisk(Base):
         self.r.settings_file = os.path.join(self.dir, "missing", "settings.json")
         res = self.r.set_auto_mode("off")                      # switching off works on a full disk as well
         self.assertEqual((res["ok"], res["saved"], self.r.auto_mode), (True, False, "off"))
-        self.assertIn("After a restart", res["warning"])
+        self.assertIn("a restart can bring the earlier setting back", res["warning"])
         self.assertTrue(self.audited()[-1]["result"].startswith("applied, not saved"))
         self.assertFalse(self.r.set_launch_policy("scouting")["ok"])
         self.assertEqual(self.r.launch_policy, "restore")
+        self.r.settings_file = os.path.join(self.dir, "settings.json")      # so that the retry ends
+        self.assertTrue(self.r.set_launch_policy("scouting")["ok"])
 
     def test_every_part_that_starts_the_server_counts(self):
         for change in ({"args": ["-y", "bad2"]}, {"command": "bunx"}, {"cwd": "/srv"}, {"url": "https://x.example"},

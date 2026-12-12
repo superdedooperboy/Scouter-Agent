@@ -13637,8 +13637,9 @@ class MCPSupplyChain:
         if r is None or not todo or getattr(r, "locked", False):
             return
         for action, target, key, why, digest in todo:
+            stage = r.auto_stage("auto_mode")
             armed = getattr(r, "mode", "scouting") != "scouting"
-            live = armed and getattr(r, "auto_mode", "off") == "live"
+            live = armed and stage[1] == "live"
             go = live if action == "pin_mcp" else armed
             if not go:
                 sig = "%s|%s" % (action, key)
@@ -13653,7 +13654,7 @@ class MCPSupplyChain:
                 # definition by then, or the policy or the auto-response setting has changed. The next pass
                 # decides anew.
                 res = r.act(action, dict(target, **{"def": digest, "policy_gen": gen}), confirm=True, auto=True,
-                            reason=reason, stage="auto_mode" if action == "pin_mcp" else None)
+                            reason=reason, stage=stage if action == "pin_mcp" else None)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "error": str(e)[:120]}
             if res.get("changed"):
@@ -32561,6 +32562,7 @@ class Responder:
     BREAKER_MAX = 5
 
     LAUNCH_POLICIES = ("scouting", "restore")
+    SETTINGS_RETRY = 10                  # seconds between attempts to save a posture that could not be saved
 
     def __init__(self, locked=False, vr=None, triage=None, lifecycle=None, ai=None,
                  launch_policy=None):
@@ -32598,7 +32600,10 @@ class Responder:
         self.ai_auto = "off"
         self.auto_log = collections.deque(maxlen=300)   # recent would-be / executed actions
         self._auto_gate = threading.RLock()              # taken first, before _MCP_EDIT_LOCK and self.lock
-        self._settings_lock = threading.Lock()           # one settings write at a time
+        self._stage_gen = {"auto_mode": 0, "ai_auto": 0}    # see auto_stage
+        self._settings_lock = threading.Lock()           # one settings write at a time, taken before self.lock
+        self._stored_policy = "scouting"                 # the restart policy on disk (a CLI override is not saved)
+        self._unsaved, self._retrying = None, False      # why the posture in force is not on disk yet
         self._auto_seen = set()                          # dedup: f"{node_id}|{action}" handled
         self._ai_seen = set()                            # dedup: node_id already AI-reviewed
         self._auto_acts = collections.deque()            # timestamps of live auto-actions (breaker)
@@ -32684,15 +32689,18 @@ class Responder:
         except (OSError, ValueError):
             return {}
 
-    def _save_settings(self):
-        """Returns None, or why the settings could not be written (the old file is then intact)."""
+    def _save_settings(self, launch_policy=None):
+        """Write the posture in force, with a new restart policy if one is given. That policy is used only once it
+        is written, so a refused one is never seen by another save. Returns None, or why nothing was written (the
+        old file is then intact); a posture that could not be written is tried again until it is."""
         tmp = self.settings_file + ".tmp"
         with self._settings_lock:
+            with self.lock:
+                now = {"launch_policy": launch_policy or self._stored_policy, "mode": self.mode,
+                       "auto_mode": self.auto_mode, "ai_auto": self.ai_auto, "remote_enabled": self.remote_enabled}
             try:
                 with open(tmp, "w") as fh:
-                    json.dump({"launch_policy": self.launch_policy, "mode": self.mode,
-                               "auto_mode": self.auto_mode, "ai_auto": self.ai_auto,
-                               "remote_enabled": self.remote_enabled}, fh, indent=2)
+                    json.dump(now, fh, indent=2)
                     fh.flush()
                     _fsync_file(fh.fileno())
                 os.replace(tmp, self.settings_file)
@@ -32701,9 +32709,31 @@ class Responder:
                     os.remove(tmp)
                 except OSError:
                     pass
-                return getattr(e, "strerror", None) or type(e).__name__
+                err = getattr(e, "strerror", None) or type(e).__name__
+                if launch_policy is None:
+                    self._unsaved = err
+                    if not self._retrying:
+                        self._retrying = True
+                        threading.Thread(target=self._retry_settings, name="settings-retry", daemon=True).start()
+                return err
+            self._unsaved, self._stored_policy = None, now["launch_policy"]
+            if launch_policy:
+                self.launch_policy = launch_policy
             _fsync_dir(self.settings_file)
         return None
+
+    def _retry_settings(self):
+        """Save a posture that could not be saved earlier, always as it is by then. Ends once it is on disk. A thread
+        of its own, because snapshots are only built while a console or a mesh asks for them."""
+        while True:
+            time.sleep(self.SETTINGS_RETRY)
+            with self._settings_lock:
+                if self._unsaved is None:
+                    self._retrying = False
+                    return
+            if self._save_settings() is None:
+                self._audit("settings-saved", {"mode": self.mode, "auto_mode": self.auto_mode, "ai_auto": self.ai_auto},
+                            "ok: an earlier change that could not be saved is saved now")
 
     def _posture_set(self, what, fields, err, **out):
         """Audit a posture change and answer it. The change is in force either way, because disarming must work
@@ -32711,8 +32741,8 @@ class Responder:
         self._audit(what, fields, "ok" if not err else "applied, not saved: " + err)
         out = dict({"ok": True}, **(out or {"status": self.status()}))
         if err:
-            out.update(saved=False, warning="This is in force now, but it could not be saved (%s). After a restart "
-                                            "the earlier setting can come back." % err)
+            out.update(saved=False, warning="This is in force now, but it could not be saved (%s). Scouter keeps "
+                                            "trying; until then, a restart can bring the earlier setting back." % err)
         return out
 
     def _apply_settings(self):
@@ -32723,6 +32753,8 @@ class Responder:
         Locked (--no-response) always wins and pins Scouting. A CLI --launch-policy overrides the
         file for this launch."""
         s = self._load_settings()
+        if s.get("launch_policy") in self.LAUNCH_POLICIES:
+            self._stored_policy = s["launch_policy"]
         self.remote_enabled = bool(s.get("remote_enabled", False)) and not self.locked
         if self.locked:
             return
@@ -32745,10 +32777,8 @@ class Responder:
         own preference. Allowed even while locked (it only affects a future, unlocked launch)."""
         if policy not in self.LAUNCH_POLICIES:
             return {"ok": False, "error": "launch policy must be 'scouting' or 'restore'"}
-        prev, self.launch_policy = self.launch_policy, policy
-        err = self._save_settings()
-        if err:                                          # it is only about the next launch, so unsaved is undone
-            self.launch_policy = prev
+        err = self._save_settings(launch_policy=policy)
+        if err:                                          # it is only about the next launch, so unsaved is refused
             self._audit("launch-policy-change", {"to": policy}, "error:not saved: " + err)
             return {"ok": False, "saved": False, "error": "Not saved (%s). The restart policy was not changed." % err}
         return self._posture_set("launch-policy-change", {"to": policy}, None)
@@ -32849,6 +32879,7 @@ class Responder:
         return {"mode": self.mode, "allowed_modes": self.allowed_modes(),
                 "locked": self.locked, "capabilities": caps, "active": active,
                 "launch_policy": self.launch_policy,
+                "settings_unsaved": self._unsaved,
                 "auto_mode": self.auto_mode,
                 "auto_policy": "reversible only, at or above this posture's confidence floor",
                 "auto_confidence_floor": AUTO_CONFIDENCE_FLOOR.get(self.mode, 5),
@@ -32875,26 +32906,46 @@ class Responder:
         with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
             prev, self.mode = self.mode, mode
             # live auto requires an armed mode — disarming to Scouting downgrades both stages to dry-run
-            downgraded = mode == "scouting" and (self.auto_mode == "live" or self.ai_auto == "live")
-            if mode == "scouting":
-                if self.auto_mode == "live":
-                    self.auto_mode = "dry-run"
-                if self.ai_auto == "live":
-                    self.ai_auto = "dry-run"
+            downgraded = self._pause_live() if mode == "scouting" else False
+            if mode != prev:                             # what was chosen at the other mode's certainty is void
+                self._stage_gen = {k: v + 1 for k, v in self._stage_gen.items()}
         if downgraded:
             self._audit("auto-mode-change", {"to": "dry-run", "reason": "disarmed"}, "ok")
         return self._posture_set("mode-change", {"from": prev, "to": mode}, self._save_settings())
 
     # ---- Phase B/C: auto-response ("dry-run" logs; "live" acts, reversible-only) ----
+    def auto_stage(self, name):
+        """What an automatic choice is tied to: the stage ("auto_mode" or "ai_auto"), its setting, and how often that
+        setting or the response mode has changed. Take it before choosing, and hand it to act()."""
+        with self.lock:
+            return name, getattr(self, name), self._stage_gen[name]
+
+    def _stage_holds(self, st):
+        """The stage is live, and has been ever since the choice was made. Ask holding _auto_gate or _MCP_EDIT_LOCK."""
+        return getattr(self, st[0]) == "live" and self._stage_gen[st[0]] == st[2]
+
+    def _set_stage(self, name, value):
+        """Called with the three locks held."""
+        if getattr(self, name) != value:
+            setattr(self, name, value)
+            self._stage_gen[name] += 1
+
+    def _pause_live(self):
+        """Drop the live stages to dry-run, with the three locks held. Returns whether any was live."""
+        live = [k for k in self._stage_gen if getattr(self, k) == "live"]
+        for k in live:
+            self._set_stage(k, "dry-run")
+        return bool(live)
+
     def set_auto_mode(self, mode):
         if mode not in ("off", "dry-run", "live"):
             return {"ok": False, "error": "auto-response mode must be off, dry-run, or live"}
         if self.locked and mode != "off":
             return {"ok": False, "error": "response is locked (--no-response)"}
-        if mode == "live" and self.mode == "scouting":
-            return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live auto-response"}
         with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
-            self.auto_mode = mode
+            if mode == "live" and self.mode == "scouting":      # asked here, so a disarm can't slip in between
+                return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live auto-response"}
+            self._set_stage("auto_mode", mode)
         return self._posture_set("auto-mode-change", {"to": mode}, self._save_settings())
 
     def set_ai_auto(self, mode):
@@ -32906,10 +32957,10 @@ class Responder:
             return {"ok": False, "error": "response is locked (--no-response)"}
         if mode != "off" and not (self.ai and self.ai.available()):
             return {"ok": False, "error": "configure AI assist (endpoint + model) before enabling the in-the-loop AI"}
-        if mode == "live" and self.mode == "scouting":
-            return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live AI response"}
         with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
-            self.ai_auto = mode
+            if mode == "live" and self.mode == "scouting":
+                return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live AI response"}
+            self._set_stage("ai_auto", mode)
         return self._posture_set("ai-auto-change", {"to": mode}, self._save_settings())
 
     def auto_evaluate(self, nodes):
@@ -32924,7 +32975,8 @@ class Responder:
         if self.auto_mode not in ("dry-run", "live"):
             return
         for n in nodes:
-            if self.auto_mode not in ("dry-run", "live"):
+            stage = self.auto_stage("auto_mode")     # before the floor: both belong to one choice
+            if stage[1] not in ("dry-run", "live"):
                 return                           # switched off while this pass was running
             rec = n.get("rec")
             if not rec or not rec.get("reversible"):
@@ -32942,10 +32994,10 @@ class Responder:
                 if sig in self._auto_seen:
                     continue
                 self._auto_seen.add(sig)            # handle each artifact once
-            if self.auto_mode == "live" and not self._breaker_tripped():
+            if stage[1] == "live" and not (self._breaker_tripped() and self._trip_breaker()):
                 reason = f"auto-response (confidence {rec.get('confidence')}): {rec.get('rationale','')}"
                 res = self.act(rec["action"], rec["target"], confirm=True,
-                               node_id=nid, auto=True, reason=reason, stage="auto_mode")
+                               node_id=nid, auto=True, reason=reason, stage=stage)
                 ok = bool(res.get("ok"))
                 if ok:
                     self._note_breaker()
@@ -32957,9 +33009,7 @@ class Responder:
                 self._audit("auto-act", {"node": nid, "action": rec["action"],
                                          "target": rec["target"], "severity": n.get("severity")},
                             "ok" if ok else "error:" + str(res.get("error"))[:80])
-            else:
-                if self.auto_mode == "live":           # breaker tripped → downgrade + log only
-                    self._trip_breaker()
+            else:                                      # dry-run, or the breaker just paused it → log only
                 self._auto_record(n, rec, executed=False, result=None)
                 self._audit("auto-dry-run", {"node": nid, "would": rec["action"],
                                              "target": rec["target"], "severity": n.get("severity")},
@@ -33012,21 +33062,24 @@ class Responder:
             self._auto_acts.append(time.time())
 
     def _trip_breaker(self):
+        """Pause both automatic stages (one breaker bounds them). Returns False when neither was live any more."""
         with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
-            if self.auto_mode == "live":
-                self.auto_mode = "dry-run"
-            if self.ai_auto == "live":
-                self.ai_auto = "dry-run"          # the AI stage is bounded by the same breaker
-        self._save_settings()
+            paused = self._pause_live()
+        if not paused:
+            return False
+        err = self._save_settings()                      # the pause is in force either way
         self._audit("auto-breaker-trip",
                     {"max": self.BREAKER_MAX, "window_s": self.BREAKER_WINDOW},
-                    "downgraded live -> dry-run")
+                    "downgraded live -> dry-run" + (", not saved: " + err if err else ""))
         try:
             notify_desktop("Linux Scouter — auto-response paused",
                          f"Circuit breaker tripped ({self.BREAKER_MAX} actions / "
-                         f"{self.BREAKER_WINDOW//60} min). Auto-response dropped to dry-run.", None)
+                         f"{self.BREAKER_WINDOW//60} min). Auto-response dropped to dry-run."
+                         + (f" This could not be saved ({err}): until it is, a restart can bring live response back."
+                            if err else ""), None)
         except Exception:  # noqa: BLE001
             pass
+        return True
 
     def _notify_auto(self, n, rec, res):
         try:
@@ -33118,12 +33171,16 @@ class Responder:
             except Exception as e:  # noqa: BLE001 — never let one bad alert kill the worker
                 self._audit("ai-error", {"node": node.get("id")}, str(e)[:120])
 
+    def _ai_release(self, nid):
+        """This alert's review was cut short, so it doesn't count as one: the next snapshot may queue it again."""
+        with self.lock:
+            self._ai_seen.discard(nid)
+
     def _process_ai_job(self, n):
-        if self.ai_auto not in ("dry-run", "live"):
-            return                                       # turned off after it was queued
-        if not (self.ai and self.ai.available()):
+        nid, stage = n.get("id"), self.auto_stage("ai_auto")
+        if stage[1] not in ("dry-run", "live") or not (self.ai and self.ai.available()):
+            self._ai_release(nid)                        # turned off after it was queued
             return
-        nid = n.get("id")
         cand_action, cand_target = self._candidate_action(n)
         token = self._active_token_for_node(n)
         d = n.get("detail") or {}
@@ -33149,6 +33206,8 @@ class Responder:
         if not res.get("ok"):
             self.lifecycle and self.lifecycle.on_ai_decision(
                 nid, "hold", f"(AI unavailable: {res.get('error','error')}) — holding", auto=True)
+            if self.auto_stage("ai_auto") != stage:
+                self._ai_release(nid)
             return
         decision, assessment, conf = res["decision"], res["assessment"], res["confidence"]
         if res.get("parse_error"):                       # visible as its own outcome, not a plain hold
@@ -33167,30 +33226,30 @@ class Responder:
             decision = "act (assessment only — no reversible action available)"
 
         executed, result = None, None
-        if (do_action_id or undo_token) and self.ai_auto == "live":
-            if self._breaker_tripped():
-                self._trip_breaker()                     # storm guard → fall back to logging only
-                executed = False
+        if (do_action_id or undo_token) and stage[1] == "live":
+            if self._stage_holds(stage) and self._breaker_tripped() and self._trip_breaker():
+                executed = False                         # storm guard → fall back to logging only
             else:
                 reason = f"AI in-the-loop ({conf} confidence): {assessment}"
                 if do_action_id:
                     r = self.act(do_action_id, do_target, confirm=True, node_id=nid,
-                                 auto=True, reason=reason, stage="ai_auto")
+                                 auto=True, reason=reason, stage=stage)
                 else:
                     with self._auto_gate:
-                        r = self.undo(undo_token) if self.ai_auto == "live" else dict(self.AUTO_OFF)
+                        r = self.undo(undo_token) if self._stage_holds(stage) else dict(self.AUTO_OFF)
                     if r.get("ok") and self.lifecycle:
                         self.lifecycle.on_action(nid, "undo", r.get("result") or "released",
                                                  auto=True, reason=reason)
                 executed = bool(r.get("ok"))
                 result = r.get("result") or r.get("error")
                 if r.get("changed"):
-                    with self.lock:
-                        self._ai_seen.discard(nid)       # not carried out: look again if it is switched back on
+                    self._ai_release(nid)                # not carried out: look again if it is switched back on
                 if executed:
                     self._note_breaker()
         elif do_action_id or undo_token:                 # dry-run: would act, but doesn't
             executed = False
+            if self.ai_auto == "live":                   # went live meanwhile: a choice for live is made anew
+                self._ai_release(nid)
 
         acted_id = do_action_id or ("undo" if undo_token else None)
         # Record the AI's reasoning + decision to the per-alert audit FIRST (cheap), so it's
@@ -33225,12 +33284,12 @@ class Responder:
 
     # ---- action dispatch ----
     AUTO_OFF = {"ok": False, "changed": True, "error": "automatic response or the response mode was "
-                                                       "switched off before this was carried out; nothing was done"}
+                                                       "changed before this was carried out; nothing was done"}
 
     def act(self, action_id, target, confirm=False, node_id=None, auto=False, reason=None, stage=None):
-        """stage: "auto_mode" or "ai_auto" when the action is only allowed while that automatic stage is live. It
-        is then carried out holding _auto_gate, which the switches take too: once "off" has returned, nothing the
-        stage decided before can still happen."""
+        """stage: what auto_stage() gave when an automatic stage made this choice. The action is then carried out
+        holding _auto_gate, which the switches take too, and only if the stage has been live ever since: once a
+        switch has returned, nothing chosen before it can still happen, not even after switching back."""
         spec = self.registry.get(action_id)
         if not spec or spec.get("hidden"):
             return {"ok": False, "error": "unknown action"}
@@ -33246,7 +33305,7 @@ class Responder:
             target = dict(target or {}, while_mode=spec["mode"], while_live=stage)
         if stage:
             with self._auto_gate:
-                live = getattr(self, stage) == "live" and self._action_live(spec)
+                live = self._stage_holds(stage) and self._action_live(spec)
                 res = self._dispatch(action_id, spec, target or {}) if live else dict(self.AUTO_OFF)
         else:
             res = self._dispatch(action_id, spec, target or {})
@@ -33853,8 +33912,8 @@ class Responder:
         the edit lock held, on every attempt, so a change that landed meanwhile always wins."""
         if target.get("while_mode") and self._rank(self.mode) < self._rank(target["while_mode"]):
             raise MCPEntryChanged("the response mode was changed; MCP server '%s' was left as it is" % server)
-        if target.get("while_live") and getattr(self, target["while_live"]) != "live":
-            raise MCPEntryChanged("auto-response was turned off; MCP server '%s' was left as it is" % server)
+        if target.get("while_live") and not self._stage_holds(target["while_live"]):
+            raise MCPEntryChanged("the automatic response setting was changed; MCP server '%s' was left as it is" % server)
         if target.get("policy_gen") is not None and (
                 self.mcp_policy_gen is None or target["policy_gen"] != self.mcp_policy_gen()):
             raise MCPEntryChanged("the MCP policy was changed after this was decided; MCP server '%s' was left as it "

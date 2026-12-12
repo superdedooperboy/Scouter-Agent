@@ -8531,6 +8531,7 @@ function respRender(s){
         <div class="hint" style="margin-top:2px">${desc[m]}</div>
         ${locked?`<div class="hint" style="color:var(--sev-medium);margin-top:3px">🔒 locked — relaunch without <code>--no-response</code></div>`:''}</div></div>`;
   }
+  if(s.settings_unsaved) h+=`<div class="hint" style="color:var(--sev-high);margin-top:8px">⚠ These response settings are in force but not saved (${esc(s.settings_unsaved)}). Scouter keeps trying; until then, a restart can bring earlier ones back.</div>`;
   // On-restart launch posture — per-user choice, persisted (default: always boot read-only)
   if(!s.locked){
     const lp=s.launch_policy||'scouting';

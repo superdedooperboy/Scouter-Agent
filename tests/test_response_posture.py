@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""The response posture: what the mode, automatic response, the AI stage, the breaker and the restart policy do
+when they change at the same time, can't be saved, or cut short something already chosen (1.18 follow-up review,
+round 4). The same file lives in both agents' test folders.
+
+Nothing here touches the real home folder or settings. Pure stdlib.
+    python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import agent  # noqa: E402
+
+
+class Held:
+    """A lock that keeps one thread waiting at its door until told to go on."""
+    def __init__(self, lock, name):
+        self.lock, self.name = lock, name
+        self.arrived, self.go = threading.Event(), threading.Event()
+
+    def __enter__(self):
+        if threading.current_thread().name == self.name and not self.go.is_set():
+            self.arrived.set()
+            self.go.wait(10)
+        return self.lock.__enter__()
+
+    def __exit__(self, *a):
+        return self.lock.__exit__(*a)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir, self.notes = os.path.realpath(self.tmp.name), []
+        for name in ("notify_all", "notify_desktop"):
+            if hasattr(agent, name):
+                p = mock.patch.object(agent, name, lambda *a, **kw: self.notes.append(" ".join(map(str, a))))
+                p.start()
+                self.addCleanup(p.stop)
+        self.r = self.responder()
+        self.r.mode = "defensive"
+
+    def responder(self, **kw):
+        """As after a restart: the settings come from this test's file."""
+        p = mock.patch.object(agent.Responder, "_apply_settings", lambda r: None)
+        with p:
+            r = agent.Responder(**dict({"locked": False}, **kw))
+        for name in ("state.json", "audit.log", "settings.json"):
+            setattr(r, name.split(".")[0] + "_file", os.path.join(self.dir, name))
+        r.quarantine_dir, r.ledger, r.SETTINGS_RETRY = os.path.join(self.dir, "q"), {}, 0.05
+        r.ai = mock.Mock()
+        r.ai.available.return_value = True
+        r._apply_settings()
+        return r
+
+    def posture(self, r):
+        return r.mode, r.auto_mode, r.ai_auto, r.launch_policy
+
+    def retried(self):
+        """Wait for the retry to find everything saved and stop."""
+        end = time.time() + 10
+        while self.r._retrying and time.time() < end:
+            time.sleep(0.01)
+        self.assertFalse(self.r._retrying)
+
+    def audited(self, what):
+        with open(self.r.audit_file, encoding="utf-8") as f:
+            return [d["result"] for d in map(json.loads, f) if d["action"] == what]
+
+    def no_space(self):
+        real = os.replace
+
+        def replace(a, b):
+            if b == self.r.settings_file:
+                raise OSError(28, "No space left on device")
+            return real(a, b)
+        return mock.patch.object(agent.os, "replace", replace)
+
+    def alert(self, name, rank=5):
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("x")
+        rec = {"action": "quarantine", "target": {"path": path}, "confidence": "certain", "confidence_rank": rank,
+               "reversible": True, "rationale": ""}
+        return {"id": "file:" + name, "type": "file", "label": name, "severity": "high", "detail": {"path": path},
+                "rec": rec, "plan": {"source": "test", "actions": [rec]}}
+
+    def there(self, node):
+        return os.path.exists(node["detail"]["path"])
+
+
+class Changes(Base):
+    STAGES = (("auto_mode", "set_auto_mode"), ("ai_auto", "set_ai_auto"))
+
+    def test_disarming_and_going_live_at_the_same_time(self):
+        """Finding 1. Whichever comes first, a disarmed host is never live, and arming again doesn't make it live."""
+        for field, setter in self.STAGES:
+            for disarm_first in (True, False):
+                self.r.set_mode("defensive")
+                getattr(self.r, setter)("off")
+                real, got = self.r._auto_gate, []
+                self.r._auto_gate = gate = Held(real, "second")
+                go_live = lambda: got.append(getattr(self.r, setter)("live"))              # noqa: E731
+                disarm = lambda: self.assertTrue(self.r.set_mode("scouting")["ok"])        # noqa: E731
+                first, second = (disarm, go_live) if disarm_first else (go_live, disarm)
+                t = threading.Thread(target=second, name="second")
+                t.start()
+                self.assertTrue(gate.arrived.wait(10))          # past every check it makes before the gate
+                first()
+                gate.go.set()
+                t.join(10)
+                self.r._auto_gate = real
+                self.assertEqual(got[0]["ok"], not disarm_first, (field, disarm_first))
+                self.assertNotEqual(getattr(self.r, field), "live", (field, disarm_first))
+                self.assertTrue(self.r.set_mode("defensive")["ok"])
+                self.assertNotEqual(getattr(self.r, field), "live", (field, disarm_first))
+
+    def test_a_choice_does_not_survive_switching_off_and_on_again(self):
+        self.r.auto_mode = "live"
+        real = self.r.act
+
+        def late(*a, **kw):
+            self.r.set_auto_mode("off")
+            self.r.set_auto_mode("live")
+            return real(*a, **kw)
+        node = self.alert("a")
+        with mock.patch.object(self.r, "act", late):
+            self.r.auto_evaluate([node])
+        self.assertEqual((self.there(node), self.r.ledger), (True, {}))
+        self.r.auto_evaluate([node])                            # chosen again, under the setting in force now
+        self.assertFalse(self.there(node))
+
+    def test_a_choice_made_at_counter_offensives_certainty_ends_with_that_mode(self):
+        self.r.mode, self.r.auto_mode = "counter", "live"
+        real, node = self.r.act, self.alert("a", rank=agent.AUTO_CONFIDENCE_FLOOR["counter"])
+
+        def late(*a, **kw):
+            self.r.set_mode("defensive")
+            return real(*a, **kw)
+        with mock.patch.object(self.r, "act", late):
+            self.r.auto_evaluate([node])
+        self.r.auto_evaluate([node])                            # below Defensive's floor
+        self.assertEqual((self.there(node), self.r.ledger, self.r.auto_mode), (True, {}, "live"))
+        self.r.set_mode("counter")
+        self.r.auto_evaluate([node])
+        self.assertFalse(self.there(node))
+
+
+class Saving(Base):
+    def test_a_refused_restart_policy_never_reaches_the_disk(self):
+        """Finding 2. Another setting is saved while the restart policy waits for its own save, which then fails."""
+        self.r.set_auto_mode("live")
+        real, got = self.r._settings_lock, []
+        self.r._settings_lock = gate = Held(real, "policy")
+        t = threading.Thread(target=lambda: got.append(self.r.set_launch_policy("restore")), name="policy")
+        t.start()
+        self.assertTrue(gate.arrived.wait(10))
+        self.assertNotIn("warning", self.r.set_remote_enabled(True))
+        with self.no_space():
+            gate.go.set()
+            t.join(10)
+        self.r._settings_lock = real
+        self.assertEqual((got[0]["ok"], got[0]["saved"]), (False, False))
+        self.assertEqual(self.posture(self.r), ("defensive", "live", "off", "scouting"))
+        again = self.responder()
+        self.assertEqual((self.posture(again), again.remote_enabled), (("scouting", "off", "off", "scouting"), True))
+        self.assertTrue(self.r.set_launch_policy("restore")["ok"])
+        self.assertEqual(self.posture(self.responder()), ("defensive", "live", "off", "restore"))
+
+    def test_a_restart_policy_given_for_one_launch_is_not_saved(self):
+        self.r.set_auto_mode("live")
+        once = self.responder(launch_policy="restore")
+        self.assertEqual(self.posture(once), ("defensive", "live", "off", "restore"))
+        self.assertTrue(once.set_mode("counter")["ok"])         # any other setting writes the whole file
+        self.assertEqual(self.posture(self.responder()), ("scouting", "off", "off", "scouting"))
+
+    def test_the_breakers_pause_survives_a_failed_save(self):
+        """Finding 3."""
+        self.r.set_launch_policy("restore")
+        self.r.set_ai_auto("live")
+        self.r.set_auto_mode("live")
+        nodes = [self.alert(str(i)) for i in range(self.r.BREAKER_MAX + 1)]
+        with self.no_space():
+            self.r.auto_evaluate(nodes)
+            self.assertEqual([self.there(n) for n in nodes], [False] * self.r.BREAKER_MAX + [True])
+            self.assertEqual(self.posture(self.r), ("defensive", "dry-run", "dry-run", "restore"))
+            self.assertEqual(self.posture(self.responder())[1:3], ("live", "live"))     # what the warning is about
+            self.assertIn("not saved: No space left on device", self.audited("auto-breaker-trip")[0])
+            self.assertIn("could not be saved (No space left on device)", self.notes[-1])
+            self.assertEqual(self.r.status()["settings_unsaved"], "No space left on device")
+            time.sleep(0.3)                                     # still no space: still pending, still one thread
+            self.assertEqual(self.audited("settings-saved"), [])
+            self.assertIsNotNone(self.r._unsaved)
+            mine = [t for t in threading.enumerate() if getattr(getattr(t, "_target", None), "__self__", None) is self.r
+                    and t.name == "settings-retry"]
+            self.assertEqual(len(mine), 1)
+        self.retried()                                          # storage is back; no console or mesh has to ask
+        self.assertEqual(self.posture(self.responder()), ("defensive", "dry-run", "dry-run", "restore"))
+        self.assertEqual((self.r.status()["settings_unsaved"], len(self.audited("settings-saved"))), (None, 1))
+        with self.no_space():                                   # and a later failure starts over
+            self.assertIn("warning", self.r.set_auto_mode("off"))
+        self.retried()
+        self.assertEqual(self.responder().auto_mode, "off")
+
+    def test_a_later_save_covers_the_pending_one(self):
+        self.r.SETTINGS_RETRY = 0.5
+        self.r.set_launch_policy("restore")
+        self.r.set_auto_mode("live")
+        with self.no_space():
+            self.assertTrue(self.r._trip_breaker())
+        self.assertNotIn("warning", self.r.set_auto_mode("live"))       # the operator's later choice saves it all
+        self.retried()
+        self.assertEqual((self.r.auto_mode, self.responder().auto_mode), ("live", "live"))
+        self.assertEqual(self.audited("settings-saved"), [])
+
+    def test_a_breaker_with_nothing_left_to_pause_says_nothing(self):
+        self.r.auto_mode = "live"
+        self.r.set_auto_mode("off")
+        self.assertFalse(self.r._trip_breaker())
+        self.assertEqual((self.r.auto_mode, self.notes), ("off", []))
+
+
+class AIReviews(Base):
+    """Finding 4, through the real queue and worker."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.inside, self.answer = [], threading.Event(), threading.Event()
+        self.reply = {"ok": True, "decision": "act", "assessment": "", "confidence": "high"}
+
+        def decide(payload):
+            self.calls.append(payload["alert"]["label"])
+            self.inside.set()
+            self.answer.wait(10)
+            return dict(self.reply)
+        self.r.ai.decide_response = decide
+        self.addCleanup(self.answer.set)
+
+    def settle(self, reviews):
+        end = time.time() + 10
+        while time.time() < end and (len(self.reviewed()) < reviews or self.r._ai_q):
+            time.sleep(0.01)
+        time.sleep(0.05)
+        self.assertEqual(len(self.reviewed()), reviews)
+
+    def reviewed(self):
+        return [e for e in list(self.r.auto_log) if e.get("ai")]
+
+    def test_a_review_cut_short_is_done_again(self):
+        for switch, back in ((lambda: self.r.set_ai_auto("off"), lambda: self.r.set_ai_auto("live")),
+                             (lambda: self.r.set_mode("scouting"),
+                              lambda: (self.r.set_mode("defensive"), self.r.set_ai_auto("live")))):
+            self.r.auto_log.clear()
+            self.r._ai_seen.clear()
+            self.calls.clear()
+            self.inside.clear()
+            self.answer.clear()
+            self.assertTrue(self.r.set_ai_auto("live")["ok"])
+            during, queued = self.alert("during"), self.alert("queued")
+            self.r.auto_evaluate([during, queued])
+            self.assertTrue(self.inside.wait(10))
+            switch()                                            # one is with the model, the other not started yet
+            off = self.r.ai_auto == "off"
+            self.answer.set()
+            self.settle(1 if off else 2)                        # dropped when off; reviewed in dry-run after a disarm
+            self.assertEqual((self.there(during), self.there(queued), self.r.ledger), (True, True, {}))
+            self.assertFalse(any(e["executed"] for e in self.reviewed()))
+            back()
+            n = len(self.calls)
+            self.r.auto_evaluate([during, queued])
+            self.settle(3)
+            self.assertEqual(self.calls[n:], ["during", "queued"] if off else ["during"])
+            self.assertFalse(self.there(during))
+            self.r.auto_evaluate([during, queued])              # once
+            time.sleep(0.1)
+            self.assertEqual(len(self.calls), n + (2 if off else 1))
+            for token in list(self.r.ledger):
+                self.r.undo(token)
+
+    def test_a_finished_dry_run_review_is_not_repeated(self):
+        self.answer.set()
+        self.r.set_ai_auto("dry-run")
+        node = self.alert("a")
+        self.r.auto_evaluate([node])
+        self.settle(1)
+        self.r.set_ai_auto("off")
+        self.r.set_ai_auto("live")
+        self.r.auto_evaluate([node])
+        time.sleep(0.1)
+        self.assertEqual((self.calls, self.there(node)), (["a"], True))
+
+    def test_going_live_during_a_dry_run_review_asks_again(self):
+        self.r.set_ai_auto("dry-run")
+        node = self.alert("a")
+        self.r.auto_evaluate([node])
+        self.assertTrue(self.inside.wait(10))
+        self.r.set_ai_auto("live")
+        self.answer.set()
+        self.settle(1)
+        self.assertTrue(self.there(node))
+        self.r.auto_evaluate([node])
+        self.settle(2)
+        self.assertFalse(self.there(node))
+
+    def test_a_model_error_after_the_switch_counts_as_cut_short(self):
+        self.reply = {"ok": False, "error": "connection reset"}
+        self.r.set_ai_auto("live")
+        self.r.auto_evaluate([self.alert("a")])
+        self.assertTrue(self.inside.wait(10))
+        self.r.set_ai_auto("off")
+        self.answer.set()
+        end = time.time() + 10
+        while self.r._ai_seen and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.r._ai_seen, set())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -136,6 +136,9 @@ class FakeResponder:
         self.stages = []
         self.fail, self.held = False, set()            # held: the edits it still has an undo record for
 
+    def auto_stage(self, name):
+        return name, getattr(self, name), 0
+
     def mcp_held(self, action, target):
         return (action, target["server"]) in self.held
 
@@ -239,7 +242,7 @@ class PolicyActions(Base):
         self.assertEqual(r.acts, [("pin_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
                                                "block_key": "mcpServers", "project": None,
                                                "version": "1.2.3", "def": mock.ANY, "policy_gen": 0}, True)])
-        self.assertEqual(r.stages, ["auto_mode"])              # a pin needs live auto-response until it is written
+        self.assertEqual(r.stages, [("auto_mode", "live", 0)])              # a pin needs live auto-response until it is written
         r.held.clear()
         self.run_once(sc)
         self.assertEqual(len(r.acts), 1)                       # an operator's unpin is not overruled

@@ -128,7 +128,7 @@ class Verdicts(Base):
     def test_runtime_binary_is_called_by_absolute_path_with_minimal_env(self):
         self.tick()
         cmd, env = self.fake.calls[-1]
-        self.assertEqual(cmd, [self.bin, "status", "--json"])
+        self.assertEqual(cmd, [os.path.realpath(self.bin), "status", "--json"])
         self.assertEqual(sorted(env), ["LANG", "LC_ALL", "PATH"])
 
 
@@ -276,9 +276,12 @@ class ExecController(unittest.TestCase):
         agent.os.path.realpath = lambda p: p
         # the image's own files are owned by uid 501; everything from /run/shirudo up is root-only
         agent.pqc_exec_controller = lambda p: 501 if p.startswith("/run/shirudo/runtime") else None
+        self._links, self.links_ok = agent._shirudo_links_in_image, True      # the image isn't mounted here
+        agent._shirudo_links_in_image = lambda p, image: self.links_ok
 
     def tearDown(self):
         agent.pqc_exec_controller, agent.os.path.realpath = self._ctl, self._rp
+        agent._shirudo_links_in_image = self._links
 
     def ctl(self, fstype="ext4", sb="ro,norecovery", extra=""):
         return agent.shirudo_exec_controller(self.BIN, (self.MI % (fstype, sb)) + extra)
@@ -308,7 +311,65 @@ class ExecController(unittest.TestCase):
     def test_mount_point_escapes(self):
         mi = "1 0 1:1 / / rw - ext4 /dev/vda1 rw\n2 1 253:0 / /opt/my\\040img ro - ext4 /dev/dm-0 ro\n"
         agent.pqc_exec_controller = lambda p: 501 if p.startswith("/opt/my img") else None
-        self.assertIsNone(agent.shirudo_exec_controller("/opt/my img/shirudo", mi))
+        self.assertIsNone(agent.shirudo_exec_controller("/opt/my img/shirudo", mi, image="/opt/my img"))
+        self.assertEqual(agent.shirudo_exec_controller("/opt/my img/shirudo", mi), 501)     # only Shirudo's image counts
+
+    def test_a_link_outside_the_image_is_not_excused(self):
+        self.assertEqual(agent.shirudo_exec_target(self.BIN, self.MI % ("ext4", "ro")), (self.BIN, None))
+        self.links_ok = False
+        self.assertEqual(self.ctl(), 501)
+
+
+class CheckedFileIsTheFileThatRuns(unittest.TestCase):
+    """1.18 follow-up review, finding 2: the check saw the resolved file, the runner got the configured path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = os.path.realpath(self.tmp.name)
+        self.image = os.path.join(self.dir, "runtime")
+        os.makedirs(os.path.join(self.image, "usr", "bin"))
+        self.real = os.path.join(self.image, "usr", "bin", "shirudo-1")
+        with open(self.real, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(self.real, 0o755)
+        self.link = os.path.join(self.dir, "shirudo")
+        os.symlink(self.real, self.link)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_checker_gets_the_configured_path_and_the_runner_the_checked_file(self):
+        seen, real = [], agent.pqc_exec_controller
+        agent.pqc_exec_controller = lambda p: seen.append(p)
+        try:
+            self.assertEqual(agent.shirudo_exec_target(self.link), (self.real, None))
+        finally:
+            agent.pqc_exec_controller = real
+        self.assertEqual(seen, [self.link])                    # the link chain is part of the question
+
+    def test_the_collector_runs_what_was_checked(self):
+        fake, real = FakeShirudo(), agent.shirudo_exec_target
+        col = agent.ShirudoCollector(runtime_bin=self.link, state_file=os.path.join(self.dir, "state.json"),
+                                     mitigations_file=os.path.join(self.dir, "mit.json"), run_cmd=fake, euid=0)
+        asked = []
+        try:
+            agent.shirudo_exec_target = lambda p: asked.append(p) or (self.real, None)
+            col.collect_once()
+            self.assertEqual((asked, [c[0][0] for c in fake.calls]), ([self.link], [self.real]))
+            agent.shirudo_exec_target = lambda p: (None, 501)
+            col.collect_once()
+            self.assertEqual(len(fake.calls), 1)               # refused: nothing more was run
+        finally:
+            agent.shirudo_exec_target = real
+
+    def test_links_in_the_image(self):
+        inside = os.path.join(self.image, "usr", "bin", "shirudo")
+        os.symlink("shirudo-1", inside)
+        self.assertTrue(agent._shirudo_links_in_image(inside, self.image))
+        self.assertFalse(agent._shirudo_links_in_image(self.link, self.image))
+        out = os.path.join(self.image, "usr", "bin", "away")
+        os.symlink(self.link, out)                             # leaves the image, then comes back
+        self.assertFalse(agent._shirudo_links_in_image(out, self.image))
 
 
 if __name__ == "__main__":

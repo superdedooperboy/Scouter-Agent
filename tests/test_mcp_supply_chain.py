@@ -552,7 +552,8 @@ class Checker(Base):
         n = list(f.values())[0]
         r = agent.recommend_response(n)
         self.assertEqual(r["action"], "quarantine_mcp")
-        self.assertEqual(r["target"], {"path": "/cfg/.mcp.json", "server": "nice", "client": "Claude Code"})
+        self.assertEqual(r["target"], {"path": "/cfg/.mcp.json", "server": "nice", "client": "Claude Code",
+                                       "block_key": "mcpServers", "project": None})
 
 
 class OfflineIndex(unittest.TestCase):

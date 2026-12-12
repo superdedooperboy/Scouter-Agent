@@ -353,7 +353,8 @@ class Labels(Base):
         n = next(iter(out.values()))
         r = agent.recommend_response(n)
         self.assertEqual((r["action"], r["target"]),
-                         ("quarantine_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code"}))
+                         ("quarantine_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
+                                             "block_key": "mcpServers", "project": None}))
         reg = {"quarantine_mcp": {"applies": ["ai-mcp"]}}
         self.assertEqual(agent.derive_action_target("quarantine_mcp", n, reg)["path"], "/cfg/.mcp.json")
 

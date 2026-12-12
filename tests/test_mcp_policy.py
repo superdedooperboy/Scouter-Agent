@@ -118,14 +118,22 @@ class Allowlist(unittest.TestCase):
 class FakeResponder:
     def __init__(self, mode="defensive", auto_mode="live", locked=False):
         self.mode, self.auto_mode, self.locked = mode, auto_mode, locked
-        self.acts, self.audits = [], []
+        self.acts, self.audits, self.logged = [], [], []
+        self.fail, self.held = False, set()            # held: the edits it still has an undo record for
+
+    def mcp_held(self, action, target):
+        return (action, target["server"]) in self.held
 
     def act(self, action, target, confirm=False, node_id=None, auto=False, reason=None):
         self.acts.append((action, dict(target), auto))
+        if self.fail:
+            return {"ok": False, "error": "could not write the MCP config: No space left on device"}
+        self.held.add((action, target["server"]))
         return {"ok": True, "result": action}
 
     def _audit(self, action, target, outcome):
         self.audits.append((action, outcome))
+        self.logged.append((action, target, outcome))
 
 
 class Base(unittest.TestCase):
@@ -213,7 +221,9 @@ class PolicyActions(Base):
         sc.responder = r
         self.run_once(sc)
         self.assertEqual(r.acts, [("pin_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
+                                               "block_key": "mcpServers", "project": None,
                                                "version": "1.2.3"}, True)])
+        r.held.clear()
         self.run_once(sc)
         self.assertEqual(len(r.acts), 1)                       # an operator's unpin is not overruled
         rec = self.rec("fetch")
@@ -251,6 +261,7 @@ class PolicyActions(Base):
         sc.set_policy({"allowlist": ["npm:mcp-fetch"], "mode": "quarantine", "auto_pin": False})
         self.run_once(sc, "other", "mcp-other")
         self.assertEqual([a[0] for a in r.acts], ["quarantine_mcp"])
+        r.held.clear()
         self.run_once(sc, "other", "mcp-other")
         self.assertEqual(len(r.acts), 1)                       # a restore by the operator stands
 
@@ -261,7 +272,7 @@ class PolicyActions(Base):
         sc.set_policy({"allowlist": ["npm:mcp-fetch"], "mode": "quarantine", "auto_pin": False})
         self.run_once(sc, "other", "mcp-other")
         self.assertEqual(r.acts, [])
-        self.assertEqual(r.audits, [("auto-dry-run", "would-quarantine_mcp")])
+        self.assertEqual(r.audits, [("mcp-policy", "ok"), ("auto-dry-run", "would-quarantine_mcp")])
 
     def test_a_locked_responder_does_nothing(self):
         npx_install(self.home, "mcp-fetch", "1.2.3")
@@ -269,6 +280,117 @@ class PolicyActions(Base):
         sc.responder = r
         self.run_once(sc)
         self.assertEqual((r.acts, r.audits), ([], []))
+
+
+class PolicyOutcomes(Base):
+    """A failed action is tried again, an operator's undo stands, and a rejected server is never pinned
+    (1.18 follow-up review, finding 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = [NOW]
+        npx_install(self.home, "mcp-fetch", "1.2.3")
+        self.s, self.r = self.sc(clock=lambda: self.now[0]), FakeResponder()
+        self.s.responder = self.r
+        self.s.set_policy({"allowlist": ["npm:mcp-fetch@1.0.0"], "mode": "quarantine"}, source="mesh", by="dana (10.0.0.5)")
+
+    def run_once(self, after=0, args=("-y", "mcp-fetch")):
+        self.now[0] += after
+        rec = self.rec("fetch")
+        self.s.process([(rec, {"command": "npx", "args": list(args)})], self.home)
+        return next(iter(self.s.state["servers"].values())).get("policy_quarantine") or {}
+
+    def names(self):
+        return [a[0] for a in self.r.acts]
+
+    def test_a_failed_quarantine_is_retried_with_growing_pauses(self):
+        self.r.fail = True
+        st = self.run_once()
+        self.assertEqual((st["outcome"], st["ok"], st["tries"]), ("failed", False, 1))
+        self.assertIn("No space left", st["error"])
+        self.run_once(after=60)
+        self.assertEqual(len(self.r.acts), 1)                  # still inside the first pause
+        self.run_once(after=600)
+        self.assertEqual(len(self.r.acts), 2)
+        self.run_once(after=700)
+        self.assertEqual(len(self.r.acts), 2)                  # the second pause is twice as long
+        self.run_once(after=600)
+        self.assertEqual(len(self.r.acts), 3)
+        for _ in range(12):
+            self.run_once(after=agent.SC_POLICY_RETRY_MAX)      # never longer than the maximum
+        self.assertEqual(len(self.r.acts), 15)
+        self.r.fail = False
+        st = self.run_once(after=agent.SC_POLICY_RETRY_MAX)
+        self.assertEqual((st["outcome"], st["error"]), ("done", None))
+        self.assertEqual(set(self.names()), {"quarantine_mcp"})  # nothing was pinned meanwhile
+
+    def test_a_retry_survives_a_restart(self):
+        self.r.fail = True
+        self.run_once()
+        self.s = self.sc(clock=lambda: self.now[0])
+        self.s.responder = self.r = FakeResponder()
+        self.run_once(after=60)
+        self.assertEqual(self.r.acts, [])
+        self.run_once(after=600)
+        self.assertEqual(self.names(), ["quarantine_mcp"])
+
+    def test_an_operators_undo_stands_until_the_server_changes(self):
+        self.run_once()
+        self.r.held.clear()                                    # restored by an operator
+        st = self.run_once(after=3600)
+        self.assertEqual(st["outcome"], "reversed")
+        self.run_once(after=30 * 3600)
+        self.assertEqual(len(self.r.acts), 1)
+        self.run_once(after=60, args=("-y", "mcp-fetch", "--other"))      # another definition: decided anew
+        self.assertEqual(len(self.r.acts), 2)
+
+    def test_a_client_that_writes_the_server_back_is_not_an_undo(self):
+        self.run_once()
+        self.run_once(after=60)                                # back in the config, the undo record still here
+        self.assertEqual(len(self.r.acts), 1)
+        self.run_once(after=600)
+        self.assertEqual(self.names(), ["quarantine_mcp"] * 2)
+
+    def test_a_rejected_server_is_never_pinned(self):
+        for mode in ("quarantine", "advisory"):
+            for allow in ("npm:mcp-fetch@1.0.0", "npm:something-else"):
+                self.s.set_policy({"mode": mode, "allowlist": [allow]})
+                self.run_once(after=7 * 3600)
+        self.assertNotIn("pin_mcp", self.names())
+
+    def test_the_markers_of_earlier_versions(self):
+        for old, want in (({"ts": 1, "ok": False, "error": "x"}, 1), ({"ts": 1, "ok": True}, 0)):
+            self.r.acts.clear()
+            self.r.held.clear()
+            self.run_once(after=7 * 3600)
+            key = next(iter(self.s.state["servers"]))
+            self.s.state["servers"][key]["policy_quarantine"] = old
+            self.r.acts.clear()
+            self.r.held.clear()
+            self.run_once(after=60)
+            self.assertEqual(len(self.r.acts), want, old)
+
+    def test_malware_is_reported_whatever_the_allowlist_says(self):
+        class OSV:
+            enabled, _idx = True, {"npm": {}}
+
+            def set_extra(self, *a, **k):
+                return False
+
+            def match(self, eco, name, version):
+                return [{"id": "MAL-2026-1", "title": "Malicious code in mcp-fetch"}] if name == "mcp-fetch" else []
+        self.s.osv = OSV()
+        for allow in ("npm:mcp-fetch", "npm:something-else"):
+            self.s.set_policy({"allowlist": [allow]})
+            out = self.s.process([(self.rec("fetch"), {"command": "npx", "args": ["mcp-fetch"]})], self.home)
+            self.assertEqual(len(self.findings(out, "mcp-malicious-package")), 1, allow)
+
+    def test_the_audit_log_names_the_source_and_the_operator(self):
+        self.run_once()
+        got = [(w, t["policy_source"], t["policy_by"], t["policy_updated"]) for w, t, _ in self.r.logged]
+        self.assertEqual(got, [("mcp-policy", "mesh", "dana (10.0.0.5)", int(NOW)),
+                               ("auto-act", "mesh", "dana (10.0.0.5)", int(NOW))])
+        self.assertEqual(self.s.policy_view()["by"], "dana (10.0.0.5)")
 
 
 class Responding(unittest.TestCase):
@@ -370,7 +492,7 @@ class Wiring(unittest.TestCase):
         with open(os.path.join(AGENT_DIR, "agent.py"), encoding="utf-8") as f:
             src = f.read()
         self.assertIn("supply.responder = responder", src)
-        self.assertIn('res = sc.set_policy(payload["policy"], source=src)', src)
+        self.assertIn('res = sc.set_policy(payload["policy"], source=src,', src)
         self.assertIn('"/api/mcp-supply-chain"}', src)          # still on the Mesh write whitelist
         self.assertIn('"intel_verdict": True', src)
 

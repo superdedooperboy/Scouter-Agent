@@ -45,6 +45,7 @@ ntfy-settings.json
 export-settings.json
 alerts.jsonl
 mesh-settings.json
+mcp-ref.key
 
 # OS / editor / tooling cruft
 .DS_Store

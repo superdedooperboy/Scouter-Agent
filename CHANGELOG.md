@@ -357,7 +357,8 @@ agents, versioned independently.
     not approved*.
   - New finding *MCP server not on the allowlist* (T1195): low in advisory mode, medium in quarantine
     mode. In quarantine mode an armed host (Defensive or Counter) removes an unapproved server from
-    its config, once, with the usual reversible MCP quarantine. A restore by the operator stands.
+    its config with the usual reversible MCP quarantine. A failed attempt is tried again, after 10
+    minutes at first and then less often. A restore by the operator stands.
   - Auto-pin, on by default: on an armed host with live auto-response, a clean, resolved npm or PyPI
     server that is not yet pinned is pinned once to the version that was checked. On any other host
     it is logged once as what it would have done. Turn it off in the policy.
@@ -378,7 +379,7 @@ agents, versioned independently.
     disk and to the coding agent that ran it, by ancestry (from the endpoint sensor's exec history
     and the live process list). New finding *Package published inside the cool-down window* (T1195.002):
     low when installed by hand, medium when a coding agent ran the install. Publish times come
-    from npm and PyPI only when lookups are on, and never for a private registry or index.
+    from npm and PyPI only when lookups are on, and only for packages that came from there (see *Fixed*).
   - Git checkouts of tools in the usual project folders (`~/src`, `~/code`, `~/projects`,
     `~/Developer`, `~/tools` and others, plus `/opt`) are watched without running git. New findings
     *Upstream history rewritten for a cloned tool* (a force-push of the default branch fetched here;
@@ -455,6 +456,51 @@ agents, versioned independently.
 
 ### Fixed
 
+- **Scouter's edits to MCP configs are safe beside the client that owns the file.** Both agents. Quarantine
+  and restore have shipped since 1.14.0; pinning is new in 1.18.
+  - An edit made by the MCP client while Scouter was editing the same file could be lost. Scouter now
+    checks that the file still holds what it read right before replacing it, starts over on the new
+    contents when it doesn't, and reports a conflict if the file keeps changing.
+  - A config edited by the root service could end up owned by root. The owner, group and mode are now
+    kept, and nothing is written when they can't be. Access lists and extended attributes are carried
+    over where the system allows it.
+  - The new file is staged under a random name that Scouter itself creates. A link is followed only
+    when root or the file's own owner made it, and a file with a second hard link is left alone.
+  - The undo record is saved before the config changes and taken back if the change fails. An edit
+    interrupted by a crash is settled at the next start.
+- **MCP actions change exactly the server you picked.** Both agents. `~/.claude.json` can hold a server of
+  the same name at the top level and in several projects, and Scouter acted on the first one it found.
+  Findings, actions and undo records now carry the config file, the server map, the project and the name.
+  A request that fits more than one entry is refused.
+- **A removed MCP server's definition stays on the host.** Both agents, since 1.14.0. The response status
+  that a managing server can read included the undo record of a quarantined MCP server, with its
+  environment variables and so any tokens in them. The record now stays in the agent's own file, which only
+  its account can read. `restore_mcp` also accepted a definition from the request; it now restores only what
+  this host saved. If you quarantined an MCP server on a managed host, consider rotating the tokens in its
+  definition.
+- **What a managing server gets about AI tools is an explicit list of fields.** Both agents.
+  - Project folders, config paths and install commands in the AI Surface and its findings stay on the
+    host. A path inside a home shows as `~/…` only for well-known locations, and anything else shows
+    only its last folder and file name.
+  - Findings and MCP servers are named by opaque references that only this host can resolve, and
+    actions pushed by a managing server use them. Update the Mesh to 0.7.92 or later first. An older
+    one can't quarantine or pin MCP servers on 1.18 agents; the agents refuse safely.
+  - This host's own console still shows full paths and commands.
+- **A package's name is sent to a public registry only when the package came from there.** Both agents;
+  new in 1.18, never released. The young-install check looked only at the home folder's and the system's
+  registry settings. It now also reads the project's own settings and those of the folders above it, scoped
+  registries, environment variables, and the registry flags of the install command. It also needs proof on
+  disk (a lock file or the package manager's cache) that this version came from npm or PyPI. Otherwise the
+  event says *not looked up* and why.
+- **A failed MCP policy action is tried again.** Both agents; new in 1.18, never released. One failed write
+  kept a server that the policy rejects in place for good, and the same server could be picked for both
+  quarantine and pinning. Quarantine now comes first, failures are retried with growing pauses, and an
+  operator's undo still stands. Each policy action and change is logged with where the policy came from and
+  who set it.
+- **One malformed manifest no longer stops the package survey.** Both agents; new in 1.18, never released. A
+  `package.json` holding a list, a lock file with the wrong shape, or a damaged Yarn PnP file ended the whole
+  pass. The bad record is now skipped, and the count of unreadable projects is shown.
+
 - **A root agent no longer runs tools from directories other users control.** Both agents; the exposure
   was in the macOS service, in every version since 1.0.0.
   - The macOS service started with Homebrew's `bin` directory on its `PATH`, ahead of the system's, and
@@ -490,8 +536,9 @@ agents, versioned independently.
   - The agent starts with `max_completion_tokens` for `api.openai.com` and `max_tokens` elsewhere. If
     the provider rejects the parameter by name, it retries once with the other and remembers which
     one worked.
-  - Errors now include the provider's own message, for example "model API error 400: Invalid model
-    …", with the API key removed if the provider echoes it back.
+  - A failed call now says why in the agent's own words, with the HTTP status and, when the provider
+    sent a well-known one, its error code (for example `model_not_found`). The provider's free-form text
+    is never shown or logged, because some providers repeat part of the API key in it.
   - A reasoning model that spends its whole token budget before answering now says to raise Max
     tokens instead of returning an empty answer. On macOS the connection test still passes.
 - **The macOS installer package no longer picks up uncommitted or untracked files.**

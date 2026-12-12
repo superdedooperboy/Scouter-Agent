@@ -14,11 +14,13 @@ Everything runs against a scratch home with fake package folders and git checkou
 calls, no real home folder, no real Keychain and no git binary. Pure stdlib.
     python3 -m unittest discover -s tests -v
 """
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT_DIR = os.path.dirname(HERE)
@@ -284,7 +286,259 @@ class Installs(Base):
         sc.fetch = lambda url, timeout=15: calls.append(url) or b"{}"
         self.survey(sc)
         self.assertEqual(calls, [])
-        self.assertNotIn("young", sc.state["survey"]["events"][-1])
+        ev = sc.state["survey"]["events"][-1]
+        self.assertNotIn("young", ev)
+        self.assertEqual(ev["origin"], "private")
+
+
+def npm_cached(home, name, version, host="registry.npmjs.org"):
+    """The index entry npm leaves in its cache after downloading one tarball."""
+    url = "https://%s/%s/-/%s-%s.tgz" % (host, name, name.rsplit("/", 1)[-1], version)
+    h = hashlib.sha256(("make-fetch-happen:request-cache:" + url).encode()).hexdigest()
+    write(os.path.join(home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:]), "x")
+
+
+def pip_cached(home, name, top="http-v2"):
+    h = hashlib.sha224(("https://pypi.org/simple/%s/" % name).encode()).hexdigest()
+    write(os.path.join(home, ".cache", "pip", top, *h[:5], h), "x")
+
+
+class Origin(Base):
+    """A name is sent to a public registry only when something on disk shows it came from there and nothing
+    that applies to it points elsewhere (1.18 follow-up review, finding 4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        for k in list(os.environ):
+            if k.lower().startswith(("npm_config", "pip_", "uv_", "pdm_", "pipenv", "yarn_", "bun_", "pnpm_")):
+                del os.environ[k]
+        self.proj = os.path.join(self.home, "work", "app")
+        self.nm = os.path.join(self.proj, "node_modules")
+        self.site = os.path.join(self.proj, ".venv", "lib", "python3.12", "site-packages")
+        write(os.path.join(self.proj, "package.json"), json.dumps({"name": "app", "dependencies": {"lib": "^1"}}))
+        os.makedirs(self.site)
+
+    def tearDown(self):
+        self.env.stop()
+        super().tearDown()
+
+    def lock(self, resolved, name="lib", path=None):
+        write(path or os.path.join(self.nm, ".package-lock.json"), json.dumps({"lockfileVersion": 3, "packages": {
+            "node_modules/" + name: {"version": "1.0.0", "resolved": resolved}}}))
+
+    def npm(self, name="lib"):
+        return agent.sc_origin("npm", name, "1.0.0", self.home, self.proj, self.nm)
+
+    def py(self, name="lib"):
+        return agent.sc_origin("pypi", name, "1.0.0", self.home, self.proj, self.site)
+
+    def test_nothing_known_stays_here(self):
+        self.assertEqual((self.npm(), self.py()), ("unknown", "unknown"))
+        self.assertEqual(agent.sc_origin("conda", "x", "1", self.home), "unknown")
+
+    def test_npm_evidence(self):
+        pub = "https://registry.npmjs.org/lib/-/lib-1.0.0.tgz"
+        self.lock(pub)
+        self.assertEqual(self.npm(), "public")
+        self.lock("https://npm.corp.example/lib/-/lib-1.0.0.tgz")
+        npm_cached(self.home, "lib", "1.0.0")
+        self.assertEqual(self.npm(), "unknown")                # the lock file says where this copy came from
+        self.lock("file:../lib")
+        self.assertEqual(self.npm(), "unknown")
+        os.unlink(os.path.join(self.nm, ".package-lock.json")) if os.path.exists(
+            os.path.join(self.nm, ".package-lock.json")) else None
+        self.assertEqual(self.npm(), "public")                 # npm's own cache of the public answer
+        self.assertEqual(agent.sc_origin("npm", "lib", "1.0.1", self.home, self.proj, self.nm), "unknown")
+        write(os.path.join(self.proj, "yarn.lock"), '"@s/a@^1":\n  version "1.0.0"\n  resolved "%s#abc"\n\n'
+              'lib@^1, lib@~1.0:\n  version "1.0.0"\n  resolved "https://npm.corp.example/lib.tgz"\n' %
+              "https://registry.yarnpkg.com/@s/a/-/a-1.0.0.tgz")
+        self.assertEqual((self.npm("@s/a"), self.npm("lib")), ("public", "unknown"))
+        write(os.path.join(self.home, ".cache", "pnpm", "metadata-v1.3", "registry.npmjs.org", "@s", "b.json"), "{}")
+        self.assertEqual(self.npm("@s/b"), "public")
+
+    def test_python_evidence(self):
+        pip_cached(self.home, "lib")
+        self.assertEqual(self.py(), "public")
+        d = os.path.join(self.site, "lib-1.0.0.dist-info")
+        write(os.path.join(d, "direct_url.json"), '{"url": "file:///srv/lib"}')
+        self.assertEqual(self.py(), "unknown")                 # installed from a folder
+        write(os.path.join(self.proj, "uv.lock"), '[[package]]\nname = "a"\nversion = "1.0.0"\n'
+              'source = { registry = "https://pypi.org/simple" }\n\n[[package]]\nname = "b"\nversion = "1.0.0"\n'
+              'source = { registry = "https://idx.corp.example/simple" }\n\n[[package]]\nname = "c"\n'
+              'version = "1.0.0"\nsource = { git = "https://github.com/o/c" }\n')
+        self.assertEqual([self.py(n) for n in "abc"], ["public", "unknown", "unknown"])
+        write(os.path.join(self.proj, "poetry.lock"), '[[package]]\nname = "d"\nversion = "1.0.0"\n\n[[package]]\n'
+              'name = "e"\nversion = "1.0.0"\n\n[package.source]\ntype = "legacy"\nurl = "https://idx.corp.example"\n')
+        self.assertEqual([self.py(n) for n in "de"], ["public", "unknown"])
+        write(os.path.join(self.home, ".cache", "uv", "simple-v16", "pypi", "f-g.rkyv"), "x")
+        self.assertEqual(self.py("F_G"), "public")
+
+    def test_npm_settings_anywhere_keep_names_here(self):
+        self.lock("https://registry.npmjs.org/lib/-/lib-1.0.0.tgz")
+        priv = "https://npm.corp.example/"
+        for rel, text in ((("work", "app", ".npmrc"), "registry=" + priv), (("work", ".npmrc"), "registry = " + priv),
+                          ((".npmrc",), "registry=${CORP_REGISTRY}"), (("work", "app", ".yarnrc"), 'registry "%s"' % priv),
+                          (("work", "app", ".yarnrc.yml"), "npmRegistryServer: '%s'" % priv),
+                          (("work", "app", "bunfig.toml"), '[install]\nregistry = "%s"' % priv),
+                          ((".config", "pnpm", "rc"), "registry=" + priv)):
+            p = os.path.join(self.home, *rel)
+            write(p, text + "\n")
+            self.assertEqual(self.npm(), "private", rel)
+            os.unlink(p)
+        for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_NPM_REGISTRY_SERVER"):
+            with mock.patch.dict(os.environ, {k: priv}):
+                self.assertEqual(self.npm(), "private", k)
+        write(os.path.join(self.home, ".npmrc"), "registry=https://registry.npmjs.org/\n//npm.corp.example/:_authToken=x\n")
+        write(os.path.join(self.proj, ".yarnrc.yml"), "plugins:\n  - spec: https://mirror.example/plugin.js\n")
+        self.assertEqual(self.npm(), "public")                 # the public one written out, and a plugin's address
+
+    def test_a_scoped_registry_covers_its_scope_only(self):
+        self.lock("https://registry.npmjs.org/lib/-/lib-1.0.0.tgz")
+        npm_cached(self.home, "@corp/x", "1.0.0")
+        write(os.path.join(self.proj, ".npmrc"), "@corp:registry=https://npm.corp.example/\n")
+        self.assertEqual((self.npm("lib"), self.npm("@corp/x")), ("public", "private"))
+
+    def test_python_settings_anywhere_keep_names_here(self):
+        pip_cached(self.home, "lib")
+        idx = "https://idx.corp.example/simple"
+        for rel, text in (((".config", "pip", "pip.conf"), "[global]\nindex-url = " + idx),
+                          ((".config", "pip", "pip.conf"), "[global]\nextra-index-url =\n    https://pypi.org/simple\n    " + idx),
+                          ((".config", "pip", "pip.conf"), "[global]\nfind-links = /srv/wheels"),
+                          (("work", "app", ".venv", "pip.conf"), "[install]\nextra-index-url=" + idx),
+                          (("work", "app", "requirements.txt"), "--extra-index-url %s\nlib" % idx),
+                          (("work", "app", "requirements-dev.txt"), "-i " + idx),
+                          (("work", "app", "uv.toml"), '[[index]]\nurl = "%s"' % idx),
+                          (("work", "app", "pyproject.toml"), '[[tool.uv.index]]\nname = "corp"\nurl = "%s"' % idx),
+                          (("work", "app", "pyproject.toml"), '[tool.uv]\nextra-index-url = ["%s"]' % idx),
+                          (("work", "app", "pyproject.toml"), '[[tool.poetry.source]]\nname = "corp"\nurl = "%s"' % idx),
+                          (("work", "app", "Pipfile"), '[[source]]\nurl = "%s"' % idx)):
+            p = os.path.join(self.home, *rel)
+            write(p, text + "\n")
+            self.assertEqual(self.py(), "private", (rel, text))
+            os.unlink(p)
+        for k in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX", "UV_DEFAULT_INDEX"):
+            with mock.patch.dict(os.environ, {k: ("corp=" if k == "UV_INDEX" else "") + idx}):
+                self.assertEqual(self.py(), "private", k)
+        write(os.path.join(self.proj, "pyproject.toml"), '[project.urls]\nHomepage = "https://corp.example"\n'
+              '[[tool.uv.index]]\nurl = "https://pypi.org/simple"\n')
+        write(os.path.join(self.proj, "requirements.txt"), "lib==1.0.0  # see https://corp.example/why\n")
+        self.assertEqual(self.py(), "public")
+
+    def test_install_commands_that_name_a_registry(self):
+        f = agent.sc_cmd_private
+        for c in ("npm i lib --registry https://npm.corp.example", "npm i --registry=https://npm.corp.example lib",
+                  "npm i @c/x --@c:registry=https://npm.corp.example", "npm i lib --userconfig /tmp/npmrc"):
+            self.assertTrue(f("npm", c), c)
+        for c in ("pip install -i https://idx.corp.example/simple lib", "pip install --index-url=https://idx.corp.example lib",
+                  "pip install lib --extra-index-url https://idx.corp.example", "pip install --find-links /srv/w lib",
+                  "uv add lib --index corp=https://idx.corp.example", "pip install --no-index lib"):
+            self.assertTrue(f("pypi", c), c)
+        self.assertFalse(f("npm", "npm i lib --registry https://registry.npmjs.org/"))
+        self.assertFalse(f("npm", "npm i -g lib"))
+        self.assertFalse(f("pypi", "pip install -i https://pypi.org/simple lib"))
+        self.assertFalse(f("pypi", "uv pip install lib"))
+
+    def calls_for(self, name, cmd=None, npmrc=None, cached=True):
+        """The addresses asked for after `name` appears in the project."""
+        sc = self.sc(lookups=True)
+        npm_pkg(self.nm, "base", "1.0.0")
+        self.survey(sc)
+        write(os.path.join(self.proj, "package.json"), json.dumps({"dependencies": {"base": "1", name: "1"}}))
+        npm_pkg(self.nm, name, "1.0.0")
+        if cached:
+            npm_cached(self.home, name, "1.0.0")
+        if npmrc:
+            write(os.path.join(self.proj, ".npmrc"), npmrc)
+        calls = []
+        sc.fetch = lambda url, timeout=15: calls.append(url) or b"{}"
+        hist = FakeHistory([{"pid": 5, "ppid": 1, "exe": "/usr/local/bin/npm", "cmdline": cmd, "ts": NOW - 5}] if cmd else [])
+        self.survey(sc, history=hist)
+        return calls, sc.state["survey"]["events"][-1]["origin"]
+
+    def test_what_the_survey_sends(self):
+        calls, origin = self.calls_for("lib")
+        self.assertEqual((len(calls) > 0, origin), (True, "public"))
+        self.assertTrue(all("lib" in c and "registry.npmjs.org" in c for c in calls), calls)
+
+    def test_the_survey_sends_nothing_for_a_private_project(self):
+        self.assertEqual(self.calls_for("lib", npmrc="registry=https://npm.corp.example/\n"), ([], "private"))
+
+    def test_the_survey_sends_nothing_without_evidence(self):
+        self.assertEqual(self.calls_for("corp-secret-lib", cached=False), ([], "unknown"))
+
+    def test_the_survey_sends_nothing_after_an_install_from_another_registry(self):
+        self.assertEqual(self.calls_for("lib", cmd="npm install lib --registry https://npm.corp.example"), ([], "private"))
+
+    def test_an_mcp_server_that_names_its_own_index(self):
+        f = agent.MCPSupplyChain._def_private
+        self.assertTrue(f("npm", {"args": ["-y", "x"], "env": {"NPM_CONFIG_REGISTRY": "https://npm.corp.example"}}))
+        self.assertTrue(f("pypi", {"args": ["--index-url", "https://idx.corp.example", "x"]}))
+        self.assertFalse(f("npm", {"args": ["-y", "x"], "env": {"API_KEY": "https://npm.corp.example"}}))
+
+
+class Malformed(Base):
+    """One bad file must not hide the rest (1.18 follow-up review, finding 6)."""
+    BAD = ["[]", "[1, 2]", '"x"', "3", "null", "true", "{", "", '{"name": ["x"], "version": {"a": 1}}',
+           '{"name": "x", "version": 2}', '{"name": "\\ud800", "version": "1.0.0"}', '{"name": "a b\\u0000", "version": "1"}',
+           '{"name": "ok", "version": "1.0.0", "dependencies": ["a"], "bin": 4, "scripts": "x"}', "[" * 200000]
+
+    def test_bad_manifests_beside_a_malicious_one(self):
+        osv = FakeOSV({("npm", "evil", "6.6.6"): [mal()]})
+        for i, text in enumerate(self.BAD):
+            write(os.path.join(self.nvm, "bad%02d" % i, "package.json"), text)
+            proj = os.path.join(self.home, "src", "bad%02d" % i)
+            write(os.path.join(proj, "package.json"), text)
+            write(os.path.join(proj, "node_modules", "x", "package.json"), text)
+            write(os.path.join(proj, "node_modules", ".package-lock.json"), text)
+        npm_pkg(self.nvm, "good-tool", "1.0.0", deps=[("evil", "6.6.6")])
+        good = os.path.join(self.home, "src", "zz-good")
+        write(os.path.join(good, "package.json"), "{}")
+        npm_pkg(os.path.join(good, "node_modules"), "evil", "6.6.6")
+        out = self.survey(self.sc(osv=osv))
+        where = sorted((n["detail"]["package"], bool(n["detail"]["project"])) for n in out.values()
+                       if n["detail"]["finding"] == "pkg-malicious")
+        self.assertEqual(where, [("evil", True), ("good-tool", False)])
+
+    def test_malformed_nested_maps_in_a_lockfile(self):
+        for packages in ("[]", '{"node_modules/a": []}', '{"node_modules/a": {"version": ["1"]}}', '{"node_modules/a": null}',
+                         '{"node_modules/a": {"version": "1.0.0", "name": {}}, "node_modules/evil": {"version": "6.6.6"}}'):
+            proj = os.path.join(self.home, "src", "p")
+            write(os.path.join(proj, "package.json"), '{"dependencies": [1]}')
+            write(os.path.join(proj, "node_modules", ".package-lock.json"), '{"packages": %s}' % packages)
+            self.survey(self.sc())
+        self.assertIn(("evil", "6.6.6"), agent.sc_npm_project(os.path.join(proj, "node_modules"), [100])[0])
+
+    def test_a_reader_that_fails_is_counted_and_the_rest_goes_on(self):
+        for n in ("one", "two"):
+            p = os.path.join(self.home, "src", n)
+            write(os.path.join(p, "package.json"), "{}")
+            npm_pkg(os.path.join(p, "node_modules"), "evil", "6.6.6")
+        real = agent.sc_npm_project
+
+        def flaky(nm, budget):
+            if "/one/" in nm:
+                raise RuntimeError("unforeseen")
+            return real(nm, budget)
+        sc = self.sc(osv=FakeOSV({("npm", "evil", "6.6.6"): [mal()]}))
+        with mock.patch.object(agent, "sc_npm_project", flaky):
+            out = self.survey(sc)
+        self.assertEqual([os.path.basename(n["detail"]["project"]) for n in out.values()], ["two"])
+        self.assertEqual(sc.packages_summary()["unreadable"], 1)
+
+    def test_registry_answers_of_the_wrong_shape(self):
+        for text in self.BAD + ['{"time": [], "versions": 3}', '{"versions": {"1.0.0": []}}', '{"releases": [], "urls": {"a": 1}}',
+                                '{"urls": [3, null], "info": "x"}']:
+            sc = self.sc(lookups=True, fetch=lambda url, timeout=15: text.encode("utf-8", "replace"))
+            for eco in ("npm", "pypi"):
+                sc.pkg_meta(eco, "lib", "1.0.0", [5])
+
+    def test_an_mcp_entry_of_the_wrong_shape(self):
+        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
+        for sdef in ({"command": ["npx", "x"]}, {"url": 3}, {"type": [], "command": "npx", "args": "x"}, {"env": []}):
+            rec = c._mcp_record("s", sdef, "Claude Code", "user", "/cfg/.mcp.json", False)
+            self.assertEqual(rec["name"], "s")
 
 
 class GitTools(Base):
@@ -676,7 +930,7 @@ class Conda(Base):
             {"pid": 12, "ppid": 10, "exe": "/opt/conda/bin/conda", "cmdline": "conda install -y scipy", "ts": t - 58}])
         self.survey(sc, history=hist)
         ev = sc.state["survey"]["events"][-1]
-        self.assertEqual((ev["ecosystem"], ev["name"], ev["kind"], ev["by"], ev["young"]),
+        self.assertEqual((ev["ecosystem"], ev["name"], ev["kind"], ev["by"], ev.get("young", False)),
                          ("conda", "scipy", "added", "claude", False))
 
 

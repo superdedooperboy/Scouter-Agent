@@ -53,6 +53,7 @@ import grp
 import pwd
 import getpass
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -9885,6 +9886,327 @@ class LLMEndpointFeed:
                     "updated": self.last_update, "error": self.last_error}
 
 
+# >>> mcp config edit
+# Scouter changes another program's config file in exactly one place: quarantining, restoring, pinning and
+# unpinning one MCP server. The file belongs to a user and its client (Claude Code, Cursor, ...) rewrites it
+# whenever it likes, while this agent may be root. So every edit goes through mcp_config_edit(), which
+#   * names one entry by config file, server map, project and server name, and refuses a name that fits several;
+#   * walks to the folder without following a link, and follows a link to the file only when root or the file's
+#     own owner made it;
+#   * stages the new file under a random name it created itself, with the original's owner, group and mode;
+#   * checks that the file still holds what was read right before replacing it, and starts over when it doesn't.
+MCP_CONFIG_MAX = 64 * 1024 * 1024
+MCP_EDIT_TRIES = 5
+MCP_REF_KEY_FILE = os.path.join(HERE, "mcp-ref.key")
+_MCP_EDIT_LOCK = threading.RLock()          # Scouter's own edits run one at a time
+_MCP_REF_KEY = {}
+
+
+class MCPConfigError(Exception):
+    """The edit was refused; the config is as it was."""
+
+
+class MCPConfigConflict(MCPConfigError):
+    """The config changed while it was being edited."""
+
+
+def mcp_blocks(data):
+    """Yield (server map, its key, project) for every MCP server map in a parsed config: the top-level
+    mcpServers / servers, then the per-project maps of ~/.claude.json."""
+    if not isinstance(data, dict):
+        return
+    for key in ("mcpServers", "servers"):
+        if isinstance(data.get(key), dict):
+            yield data[key], key, None
+    projs = data.get("projects")
+    if isinstance(projs, dict):
+        for proj, pdata in projs.items():
+            if isinstance(pdata, dict) and isinstance(pdata.get("mcpServers"), dict):
+                yield pdata["mcpServers"], "mcpServers", proj
+
+
+def mcp_entry_id(path, block_key, project, server, *extra):
+    """One MCP server entry as a string: which file, which map in it, which project, which name."""
+    return json.dumps([str(path or ""), str(block_key or "mcpServers"), str(project or ""), str(server or "")]
+                      + list(extra), ensure_ascii=False, separators=(",", ":"))
+
+
+def _mcp_ref_key():
+    """This host's random key for entry references, made on first use and kept in a file only we can read."""
+    key = _MCP_REF_KEY.get(MCP_REF_KEY_FILE)
+    if key:
+        return key
+    for _ in range(2):
+        try:
+            fd = os.open(MCP_REF_KEY_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as fh:
+                key = fh.read(64).strip()
+            if len(key) == 64:
+                break
+        except OSError:
+            pass
+        key = secrets.token_hex(32).encode("ascii")
+        try:
+            fd = os.open(MCP_REF_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(key)
+            break
+        except FileExistsError:
+            continue                        # another start of this agent just made it: read that one
+        except OSError:
+            break                           # read-only folder: references last until the next start
+    _MCP_REF_KEY[MCP_REF_KEY_FILE] = key
+    return key
+
+
+def mcp_entry_ref(path, block_key, project, server):
+    """An opaque name for one entry that means something only on this host. It is what a managing server gets
+    in place of the config path and project folder, and what it sends back to act on the entry."""
+    ident = mcp_entry_id(os.path.realpath(str(path or "")), block_key, project, server)
+    return "mcp-" + hmac.new(_mcp_ref_key(), ident.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:24]
+
+
+def mcp_pick(data, server, block_key=None, project=None):
+    """The one (server map, key, project) holding `server`. With a block_key the match is exact (no project
+    means a top-level map). Without one, as in targets saved before entries had an identity, the name must fit
+    a single entry; a name that fits several is refused rather than guessed."""
+    got = [(c, k, p) for c, k, p in mcp_blocks(data) if server in c
+           and (not block_key or (k == block_key and (p or None) == (project or None)))
+           and (not project or p == project)]
+    if len(got) > 1:
+        raise MCPConfigError("%d entries in this config are named '%s'; say which project or server map"
+                             % (len(got), server))
+    return got[0] if got else None
+
+
+def _mcp_link_owners(path):
+    """Owners of every symbolic link on the way to `path`."""
+    cur, owners, links = "/", set(), 0
+    todo = [c for c in os.path.abspath(path).split("/") if c][::-1]
+    while todo:
+        name = todo.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur)
+            continue
+        here = os.path.join(cur, name)
+        st = os.lstat(here)
+        if not stat.S_ISLNK(st.st_mode):
+            cur = here
+            continue
+        links += 1
+        if links > 40:
+            raise MCPConfigError("too many links on the way to the config")
+        owners.add(st.st_uid)
+        target = os.readlink(here)
+        if target.startswith("/"):
+            cur = "/"
+        todo.extend(target.split("/")[::-1])
+    return owners
+
+
+def _mcp_open_dir(path):
+    """A descriptor for a folder, reached one component at a time without following a link. Everything after
+    this is done relative to it, so a folder swapped for a link later changes nothing."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open("/", flags)
+    try:
+        for part in [p for p in path.split("/") if p]:
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except PermissionError:
+        os.close(fd)
+        if os.geteuid() == 0:
+            raise
+        return os.open(path, flags)         # not root: a parent may be searchable but not readable
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _mcp_copy_attrs(src, dst):
+    """Best effort: carry extended attributes and ACLs over (SELinux label, macOS ACL and tags)."""
+    try:
+        if hasattr(os, "listxattr"):
+            for name in os.listxattr(src):
+                try:
+                    os.setxattr(dst, name, os.getxattr(src, name))
+                except OSError:
+                    pass
+        elif sys.platform == "darwin":
+            import ctypes
+            ctypes.CDLL(None).fcopyfile(src, dst, None, 1 | 4)       # COPYFILE_ACL | COPYFILE_XATTR
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _MCPConfigFile:
+    """One config file, held by its folder's descriptor."""
+
+    def __init__(self, path, sources=()):
+        self.name = os.path.basename(path)
+        self.sources = list(sources) or [path]
+        try:
+            self.dfd = _mcp_open_dir(os.path.dirname(path))
+        except OSError as e:
+            raise MCPConfigError("cannot open the config's folder: %s" % (e.strerror or "error"))
+
+    def close(self):
+        os.close(self.dfd)
+
+    def _open(self):
+        try:
+            return os.open(self.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                           dir_fd=self.dfd)
+        except OSError as e:
+            raise MCPConfigError("cannot read the MCP config: %s" % (e.strerror or "error"))
+
+    @staticmethod
+    def _load(fd):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MCPConfigError("the MCP config is not a regular file")
+        if st.st_size > MCP_CONFIG_MAX:
+            raise MCPConfigError("the MCP config is too large")
+        buf = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            buf.append(chunk)
+        return b"".join(buf), st
+
+    def read(self):
+        fd = self._open()
+        try:
+            raw, st = self._load(fd)
+        finally:
+            os.close(fd)
+        if st.st_nlink != 1:
+            raise MCPConfigError("the MCP config has more than one hard link; edit it by hand")
+        mine = {0, st.st_uid} | ({os.geteuid()} if os.geteuid() else set())
+        for src in self.sources:
+            try:
+                if _mcp_link_owners(src) <= mine:
+                    return raw, st
+            except OSError:
+                continue
+        raise MCPConfigError("refused: the config is reached through a link its owner did not make")
+
+    def replace(self, raw, st, new):
+        """Put `new` in place of the file, which must still hold `raw`. The file is untouched on any error."""
+        tmp = ".%s.scouter-%s" % (self.name[:80], uuid.uuid4().hex)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                     0o600, dir_fd=self.dfd)
+        try:
+            try:
+                view = memoryview(new)
+                while view:
+                    view = view[os.write(fd, view):]
+                made = os.fstat(fd)
+                if (made.st_uid, made.st_gid) != (st.st_uid, st.st_gid):
+                    try:
+                        os.fchown(fd, st.st_uid if made.st_uid != st.st_uid else -1,
+                                  st.st_gid if made.st_gid != st.st_gid else -1)
+                    except OSError:
+                        raise MCPConfigError("cannot keep the config's owner and group")
+                src = self._open()
+                try:
+                    _mcp_copy_attrs(src, fd)
+                finally:
+                    os.close(src)
+                os.fchmod(fd, stat.S_IMODE(st.st_mode))
+                _fsync_file(fd)
+                made = os.fstat(fd)
+                if (made.st_uid, made.st_gid, stat.S_IMODE(made.st_mode)) != \
+                        (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)):
+                    raise MCPConfigError("cannot keep the config's owner, group and mode")
+            finally:
+                os.close(fd)
+            now, cur = self.read()
+            if now != raw or (cur.st_dev, cur.st_ino, cur.st_uid, cur.st_gid, cur.st_mode) != \
+                    (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode):
+                raise MCPConfigConflict("the config changed while it was being edited")
+            os.rename(tmp, self.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+            tmp = None
+            try:
+                os.fsync(self.dfd)
+            except OSError:
+                pass                        # the rename is done; only its durability is uncertain
+        except MCPConfigError:
+            raise
+        except OSError as e:
+            raise MCPConfigError("could not write the MCP config: %s" % (e.strerror or "error"))
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp, dir_fd=self.dfd)
+                except OSError:
+                    pass
+
+
+def _mcp_parse(raw):
+    """Parse a config strictly: what cannot be written back faithfully is refused."""
+    def pairs(items):
+        d = dict(items)
+        if len(d) != len(items):
+            raise ValueError("the same key appears twice")
+        return d
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+    except (ValueError, RecursionError) as e:
+        raise MCPConfigError("cannot read MCP config as JSON: " + (
+            "line %d" % e.lineno if isinstance(e, json.JSONDecodeError) else "not valid"
+            if isinstance(e, (UnicodeDecodeError, RecursionError)) else str(e)))
+    if not isinstance(data, dict):
+        raise MCPConfigError("MCP config is not a JSON object")
+    return data
+
+
+def _mcp_dump(data, raw):
+    """The config as text again, with the indent and final newline it had."""
+    m = re.match(rb"\s*\{\r?\n([ \t]+)\S", raw[:4096])
+    indent = m.group(1).decode("ascii") if m else 2
+    try:
+        out = json.dumps(data, indent=indent, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        out = json.dumps(data, indent=indent).encode("ascii")
+    return out + (b"\n" if raw.endswith(b"\n") or not m else b"")
+
+
+def mcp_config_edit(path, change, sources=(), begin=None, abort=None):
+    """Edit one config. change(data) alters the parsed config and returns a result, or None when there is
+    nothing to write; it runs again on the new contents when the client saved the file meanwhile. begin(result)
+    records the undo BEFORE the file is replaced (it raises to stop the edit) and abort(token) takes that back
+    when the edit did not happen. Returns (result, token)."""
+    with _MCP_EDIT_LOCK:
+        f = _MCPConfigFile(path, sources)
+        try:
+            for attempt in range(MCP_EDIT_TRIES):
+                raw, st = f.read()
+                data = _mcp_parse(raw)
+                result = change(data)
+                if result is None:
+                    return None, None
+                token = begin(result) if begin else None
+                try:
+                    f.replace(raw, st, _mcp_dump(data, raw))
+                    return result, token
+                except BaseException as e:
+                    if token and abort:
+                        abort(token)
+                    if not isinstance(e, MCPConfigConflict):
+                        raise
+                time.sleep(0.05 * (attempt + 1))
+            raise MCPConfigConflict("the config kept changing while it was being edited; nothing was changed, try again")
+        finally:
+            f.close()
+# <<< mcp config edit
+
+
 # >>> mcp supply chain (shared: byte-identical in both agents, tests/test_mcp_supply_chain.py enforces it)
 # MCP supply-chain trust, Phases 1 and 2 (docs/design/mcp-supply-chain-trust.md): resolve every configured
 # MCP server to the code that actually runs (version, artifact hash, dependency tree, git commit, image
@@ -9900,8 +10222,9 @@ class LLMEndpointFeed:
 # - No package contents and no file paths leave the host. Malicious-package checks use the offline OSV
 #   archive (OSVFeeds). The optional lookups send a public package name and version to its public
 #   registry (publish time, provenance attestation, publisher), ask the MCP Registry for trusted
-#   publishers' servers, and read a remote MCP server's TLS certificate. Packages from a private registry
-#   are never looked up. The static scan reads source files as text; its excerpts stay in the state file.
+#   publishers' servers, and read a remote MCP server's TLS certificate. A package is looked up only when
+#   something on disk shows it came from the public registry (sc_origin); otherwise its name stays here.
+#   The static scan reads source files as text; its excerpts stay in the state file.
 # - Git checkouts are read as files; git itself is never run (a repository's config can make git run
 #   commands). Reflog author names and emails are never kept.
 
@@ -9910,6 +10233,7 @@ SC_COOLDOWN_HOURS = 72                 # a version younger than this weighs a ch
 SC_CHANGE_WINDOW = 7 * 86400           # a change finding stands for a week
 SC_LOOKUP_TTL = 86400                  # registry and certificate answers are reused for a day
 SC_LOOKUPS_PER_CYCLE = 12              # outbound lookups per collection pass (the registry refresh aside)
+SC_ORIGIN_CHECKS_PER_PASS = 400  # packages whose origin is worked out per pass (settings and lock files, read from disk)
 SC_HASH_CAP = 256 * 1024 * 1024        # a file bigger than this is identified by size and mtime only
 SC_FETCH_CAP = 32 * 1024 * 1024        # largest registry answer read
 SC_MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
@@ -10181,8 +10505,28 @@ def _sc_json(path, cap=8 * 1024 * 1024):
             if os.fstat(f.fileno()).st_size > cap:
                 return None
             return json.loads(f.read(cap + 1).decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):          # RecursionError: nested thousands deep on purpose
         return None
+
+
+def _sc_map(v):
+    """`v` when it is a JSON object, else an empty one. Everything read from a package's own files goes through
+    this before a lookup: a manifest is written by whoever published it and can hold any type anywhere."""
+    return v if isinstance(v, dict) else {}
+
+
+def _sc_rows(v):
+    """`v` when it is a JSON array, else an empty one."""
+    return v if isinstance(v, list) else []
+
+
+def _sc_str(v):
+    return v if isinstance(v, str) else ""
+
+
+def _sc_token(v):
+    """A package name or version from a manifest: short printable ASCII without spaces, else ""."""
+    return v if isinstance(v, str) and re.fullmatch(r"[!-~]{1,214}", v) else ""
 
 
 def _sc_read(path, cap=1024 * 1024):
@@ -10243,20 +10587,27 @@ def _sc_subdirs(root, limit=500):
 
 
 def _sc_npm_install_script(manifest):
-    scripts = (_sc_json(manifest) or {}).get("scripts") or {}
-    return bool(isinstance(scripts, dict) and any(scripts.get(k) for k in ("preinstall", "install", "postinstall")))
+    scripts = _sc_map(_sc_map(_sc_json(manifest)).get("scripts"))
+    return bool(any(scripts.get(k) for k in ("preinstall", "install", "postinstall")))
+
+
+def _sc_url_host(url):
+    """The host of a URL, lower-case, or "" for anything that isn't one."""
+    try:
+        return (urllib.parse.urlsplit(_sc_str(url).strip()).hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 def sc_resolve_npm(name, want, home):
     """The version of an npm package that npx / bunx left on disk, with its lockfile tree."""
     best = None
     for d in _sc_subdirs(os.path.join(home, ".npm", "_npx")):
-        deps = (_sc_json(os.path.join(d, "package.json")) or {}).get("dependencies") or {}
+        deps = _sc_map(_sc_map(_sc_json(os.path.join(d, "package.json"))).get("dependencies"))
         if name not in deps:
             continue
         mp = os.path.join(d, "node_modules", *name.split("/"), "package.json")
-        man = _sc_json(mp) or {}
-        ver = str(man.get("version") or "")
+        ver = _sc_token(_sc_map(_sc_json(mp)).get("version"))
         if not ver or (sc_pinned("npm", want) == "exact" and ver != want.lstrip("v")):
             continue
         try:
@@ -10268,8 +10619,8 @@ def sc_resolve_npm(name, want, home):
     if best:
         _, d, ver, mp = best
         lock = _sc_json(os.path.join(d, "package-lock.json")) \
-            or _sc_json(os.path.join(d, "node_modules", ".package-lock.json")) or {}
-        pkgs = lock.get("packages") if isinstance(lock.get("packages"), dict) else {}
+            or _sc_json(os.path.join(d, "node_modules", ".package-lock.json"))
+        pkgs = _sc_map(_sc_map(lock).get("packages"))
         tree, hosts = [], set()
         for k, v in pkgs.items():
             if not k or not isinstance(v, dict) or "node_modules/" not in k:
@@ -10277,12 +10628,12 @@ def sc_resolve_npm(name, want, home):
             tree.append({"name": k.rsplit("node_modules/", 1)[1], "version": str(v.get("version") or ""),
                          "integrity": str(v.get("integrity") or ""), "install": bool(v.get("hasInstallScript"))})
             if v.get("resolved"):
-                hosts.add(urllib.parse.urlsplit(str(v["resolved"])).hostname or "")
-        top = pkgs.get("node_modules/" + name) or {}
+                hosts.add(_sc_url_host(v["resolved"]))
+        top = _sc_map(pkgs.get("node_modules/" + name))
         artifact = str(top.get("integrity") or "") or ("sha256:" + (sc_file_sha256(mp) or ""))
-        top_host = urllib.parse.urlsplit(str(top.get("resolved") or "")).hostname or ""
+        top_host = _sc_url_host(top.get("resolved"))
         return {"state": "ok", "ecosystem": "npm", "name": name, "version": ver, "artifact": artifact,
-                "tree": tree, "public": top_host in SC_NPM_PUBLIC_HOSTS,
+                "tree": tree, "public": top_host in SC_NPM_PUBLIC_HOSTS and not sc_npm_private(home, name),
                 "private_hosts": sorted(h for h in hosts if h and h not in SC_NPM_PUBLIC_HOSTS),
                 "install": bool(top.get("hasInstallScript")) or _sc_npm_install_script(mp),
                 "root": os.path.dirname(mp), "modules": os.path.join(d, "node_modules")}
@@ -10367,23 +10718,9 @@ def sc_resolve_pypi(name, want, home, custom_index=False):
     record = sc_file_sha256(os.path.join(dist, "RECORD"))
     return {"state": "ok", "ecosystem": "pypi", "name": name, "version": ver,
             "artifact": "record-sha256:" + (record or ""), "tree": tree,
-            "public": not (custom_index or sc_py_custom_index(home)), "private_hosts": [],
+            "public": not custom_index and sc_origin("pypi", name, ver, home, root=site) == "public",
+            "private_hosts": [],
             "site": site, "dist": dist, "dists": dists}
-
-
-def sc_py_custom_index(home):
-    """True when pip or uv is pointed at a package index other than PyPI, so names stay private."""
-    for k in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX",
-              "UV_EXTRA_INDEX_URL"):
-        if os.environ.get(k):
-            return True
-    for p in (os.path.join(home, ".config", "pip", "pip.conf"), os.path.join(home, ".pip", "pip.conf"),
-              os.path.join(home, "Library", "Application Support", "pip", "pip.conf"), "/etc/pip.conf",
-              os.path.join(home, ".config", "uv", "uv.toml"), "/etc/uv/uv.toml"):
-        t = _sc_read(p, 256 * 1024)
-        if t and re.search(r"(?m)^\s*(index-url|extra-index-url|index|default-index|\[\[index\]\])", t):
-            return True
-    return False
 
 
 def _sc_git_dir(start):
@@ -11164,11 +11501,11 @@ class MCPSupplyChain:
             except Exception:  # noqa: BLE001
                 continue
             ok = True
-            for x in data.get("servers") or []:
-                srv = (x or {}).get("server") or {}
+            for x in _sc_rows(_sc_map(data).get("servers")):
+                srv = _sc_map(_sc_map(x).get("server"))
                 if not str(srv.get("name") or "").startswith(ns + "/"):
                     continue                       # search matches substrings; keep the exact namespace
-                for p in srv.get("packages") or []:
+                for p in [p for p in _sc_rows(srv.get("packages")) if isinstance(p, dict)]:
                     eco = SC_REGISTRY_TYPES.get(str(p.get("registryType") or "").lower())
                     ident = str(p.get("identifier") or "")
                     if eco and ident:
@@ -11190,23 +11527,24 @@ class MCPSupplyChain:
         try:
             if eco == "npm":
                 doc = json.loads(self.fetch(SC_NPM_REGISTRY + urllib.parse.quote(name, safe="@")).decode("utf-8", "replace"))
-                v = ((doc or {}).get("versions") or {}).get(version)
+                doc = _sc_map(doc)
+                v, when = _sc_map(doc.get("versions")).get(version), _sc_map(doc.get("time")).get(version)
                 if isinstance(v, dict):
                     repo = v.get("repository")
                     repo = repo.get("url") if isinstance(repo, dict) else repo
                     scripts = v.get("scripts") if isinstance(v.get("scripts"), dict) else {}
-                    meta = {"published_at": ((doc or {}).get("time") or {}).get(version),
-                            "attested": bool((v.get("dist") or {}).get("attestations")),
-                            "publisher": str((v.get("_npmUser") or {}).get("name") or "") or None,
+                    meta = {"published_at": _sc_str(when) or None,
+                            "attested": bool(_sc_map(v.get("dist")).get("attestations")),
+                            "publisher": _sc_str(_sc_map(v.get("_npmUser")).get("name")) or None,
                             "repo": _sc_redact_url(str(repo)) if repo else None,
                             "install": any(scripts.get(k) for k in ("preinstall", "install", "postinstall"))}
-                elif ((doc or {}).get("time") or {}).get(version):
-                    meta = {"published_at": doc["time"][version], "attested": None, "publisher": None,
+                elif _sc_str(when):
+                    meta = {"published_at": when, "attested": None, "publisher": None,
                             "repo": None, "install": False}
             elif eco == "pypi":
                 doc = json.loads(self.fetch(SC_PYPI_JSON % (urllib.parse.quote(name), urllib.parse.quote(version)))
                                  .decode("utf-8", "replace"))
-                urls = [u for u in (doc or {}).get("urls") or [] if isinstance(u, dict)]
+                urls = [u for u in _sc_rows(_sc_map(doc).get("urls")) if isinstance(u, dict)]
                 times = sorted(str(u.get("upload_time_iso_8601") or "") for u in urls if u.get("upload_time_iso_8601"))
                 meta = {"published_at": times[0] if times else None, "attested": None, "publisher": None,
                         "repo": None, "install": bool(urls) and all(u.get("packagetype") == "sdist" for u in urls)}
@@ -11221,8 +11559,8 @@ class MCPSupplyChain:
                         prov = json.loads(self.fetch(SC_PYPI_PROVENANCE % (
                             urllib.parse.quote(sc_norm_py(name)), urllib.parse.quote(version),
                             urllib.parse.quote(fname))).decode("utf-8", "replace"))
-                        for b in (prov or {}).get("attestation_bundles") or []:
-                            pub = (b or {}).get("publisher") or {}
+                        for b in _sc_rows(_sc_map(prov).get("attestation_bundles")):
+                            pub = _sc_map(_sc_map(b).get("publisher"))
                             meta["attested"] = True
                             meta["publisher"] = ("%s:%s" % (pub.get("kind") or "", pub.get("repository") or "")
                                                  ).strip(":") or None
@@ -11252,7 +11590,17 @@ class MCPSupplyChain:
     # -- per server --
     @staticmethod
     def server_key(rec):
-        return "%s|%s|%s" % (rec.get("client") or "", rec.get("name") or "", rec.get("source") or "")
+        """One server entry: client, name and config file, plus the project or server map inside the file when
+        it isn't the top-level mcpServers (two projects in ~/.claude.json can each have a 'fetch')."""
+        key = "%s|%s|%s" % (rec.get("client") or "", rec.get("name") or "", rec.get("source") or "")
+        if rec.get("project") or (rec.get("block_key") or "mcpServers") != "mcpServers":
+            key += "|%s|%s" % (rec.get("block_key") or "mcpServers", rec.get("project") or "")
+        return key
+
+    @staticmethod
+    def _def_private(eco, sdef):
+        """A server definition whose own arguments or environment name a registry that isn't the public one."""
+        return _sc_env_private(eco, _sc_map(sdef.get("env"))) or sc_cmd_private(eco, " ".join(_sc_args(sdef)))
 
     def resolve(self, sdef, home, budget, now):
         launch = sc_launch(sdef)
@@ -11263,6 +11611,8 @@ class MCPSupplyChain:
                 return {"state": "unresolvable", "ecosystem": "npm", "name": str(launch.get("spec") or ""),
                         "note": "not a registry package (path, URL or git spec)", "launcher": launch.get("fetcher")}
             r = sc_resolve_npm(name, want, home)
+            if self._def_private("npm", sdef):
+                r["public"] = False
             r.update(launcher=launch.get("fetcher"), requested=want, pinned=sc_pinned("npm", want))
             return r
         if kind == "pypi":
@@ -11271,6 +11621,8 @@ class MCPSupplyChain:
                 return {"state": "unresolvable", "ecosystem": "pypi", "name": str(launch.get("spec") or ""),
                         "note": "not a registry package (path, URL or git spec)", "launcher": launch.get("fetcher")}
             r = sc_resolve_pypi(name, want, home, launch.get("custom_index"))
+            if self._def_private("pypi", sdef):
+                r["public"] = False
             r.update(launcher=launch.get("fetcher"), requested=want, pinned=sc_pinned("pypi", want))
             return r
         if kind == "docker":
@@ -11633,7 +11985,7 @@ class MCPSupplyChain:
                 supply["approved"] = None if verdict is None else verdict == "approved"
                 for k in ("auto_pin", "policy_quarantine"):
                     if st.get(k):
-                        supply[k] = st[k]
+                        supply[k] = {x: y for x, y in st[k].items() if x != "def"}
                 counts["unapproved"] += 1 if verdict in ("unapproved", "version") else 0
                 todo += self._policy_todo(key, rec, sdefs.get(id(rec)), st, supply, pol)
                 findings.update(self._findings(rec, supply, recent))
@@ -11654,10 +12006,10 @@ class MCPSupplyChain:
 
     def _findings(self, rec, s, recent):
         out = {}
-        ident = "%s|%s|%s" % (rec.get("client"), rec.get("name"), rec.get("source"))
-        tag = "ai:mcpsc:" + hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
+        tag = "ai:mcpsc:" + hashlib.sha256(self.server_key(rec).encode("utf-8")).hexdigest()[:12]
         base = {"source": "MCP supply chain", "category": "ai-mcp", "server": rec.get("name"),
                 "client": rec.get("client"), "path": rec.get("source"), "scope": rec.get("scope"),
+                "block_key": rec.get("block_key") or "mcpServers", "project": rec.get("project"),
                 "ecosystem": s.get("ecosystem"), "package": s.get("name"), "version": s.get("version"),
                 "pinned": s.get("pinned"), "mcp_key": self.server_key(rec)}
         who = "%s (%s)" % (rec.get("name"), rec.get("client"))
@@ -11839,11 +12191,12 @@ class MCPSupplyChain:
 
         # 1. inventory, read from disk (a package's tree is re-read only when its folder changed)
         roots = {}
+        self._unreadable = 0                # projects a reader gave up on this pass; the rest are still checked
         for path, listing in sc_npm_roots(home, system):
             prior = (old_roots.get(path) or {}).get("tops") or {}
             named = None
             if listing:
-                named = set(((_sc_json(listing) or {}).get("dependencies") or {}).keys())
+                named = set(_sc_map(_sc_map(_sc_json(listing)).get("dependencies")))
             entries = {}
             for d in _sc_pkg_dirs(path):
                 stamp = _sc_stamp(os.path.join(d, "package.json"), os.path.join(d, "node_modules"))
@@ -11884,12 +12237,10 @@ class MCPSupplyChain:
 
         # 3. what changed in each root seen before (a root seen for the first time is learned quietly)
         cool = self.cooldown_hours()
-        npm_private = sc_npm_custom_registry(home)
-        py_private = sc_py_custom_index(home)
         events = []
         self.lock.acquire()                 # pkg_meta reads and fills the shared lookup cache
         try:
-            self._pkg_events(roots, old_roots, installs, prev_ts, now, cool, npm_private, py_private, budget, events)
+            self._pkg_events(roots, old_roots, installs, prev_ts, now, cool, home, budget, events)
         finally:
             self.lock.release()
         # 4. malicious-package intelligence, offline, over every member of every tree
@@ -11978,6 +12329,7 @@ class MCPSupplyChain:
             sv["events"] = ((sv.get("events") or []) + events)[-SC_PKG_EVENTS:]
             sv["installs"] = ((sv.get("installs") or []) + [i for i in installs if i.get("packages") or i.get("agent")])[-100:]
             sv["malicious"] = malicious
+            sv["unreadable"] = self._unreadable
             findings = self._pkg_findings(sv, home, procs, now)
             self.pkg_items = findings
             self._save()
@@ -12003,16 +12355,26 @@ class MCPSupplyChain:
                             deps[nm] = cached[1]
                         continue
                     reads[0] -= 1
-                    members, tops = sc_npm_project(nm, mbudget)
-                    members = [(sys.intern(n), sys.intern(v)) for n, v in members]
-                    direct = sc_npm_direct(proj)
+                    try:
+                        members, tops = sc_npm_project(nm, mbudget)
+                        members = [(sys.intern(n), sys.intern(v)) for n, v in members]
+                        direct = sc_npm_direct(proj)
+                    except Exception:  # noqa: BLE001 — one project's files must not stop the others
+                        self._unreadable += 1
+                        if prior:
+                            roots[nm] = prior
+                        continue
                     entries = {k: {"n": nv[0], "v": nv[1], "top": True} for k, nv in tops.items() if k in direct}
                     cached = (stamp, members, entries)
                     self._proj_cache[nm] = cached
                 roots[nm] = {"eco": "npm", "first": prior.get("first") or int(now), "tops": cached[2],
                              "project": proj, "stamp": stamp, "count": len(cached[1])}
                 deps[nm] = cached[1]
-            direct_py = sc_py_direct(proj) if sites else None
+            try:
+                direct_py = sc_py_direct(proj) if sites else None
+            except Exception:  # noqa: BLE001
+                self._unreadable += 1
+                direct_py = None
             for site in sites:
                 live.add(site)
                 dists = sc_py_dists(site)
@@ -12070,8 +12432,11 @@ class MCPSupplyChain:
                             "top": pname in direct, "hits": hits[:20], "pids": pids, "where": proj})
         return out
 
-    def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, npm_private, py_private, budget, events):
-        """Install / update events for the roots seen before (caller holds the lock)."""
+    def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, home, budget, events):
+        """Install / update events for the roots seen before (caller holds the lock). A release date is looked
+        up only for a package shown to come from the public registry (sc_origin), and never after an install
+        command that named another one."""
+        looks = SC_ORIGIN_CHECKS_PER_PASS
         for path, r in roots.items():
             if path not in old_roots:
                 continue
@@ -12091,8 +12456,15 @@ class MCPSupplyChain:
                 cands.sort(key=lambda i: (i.get("agent") is None, -(float(i.get("ts") or 0))))
                 if cands:
                     ev["by"], ev["cmd"] = cands[0].get("agent"), cands[0].get("cmd")
-                private = npm_private if r["eco"] == "npm" else py_private
-                if not private:
+                said = any(i.get("private") for i in installs if i["ecosystem"] == r["eco"]
+                           and (not i["packages"] or name in i["packages"] or sc_norm_py(name) in i["packages"]))
+                ev["origin"] = "private" if said else "unknown"
+                if not said and looks > 0:
+                    looks -= 1
+                    ev["origin"] = sc_origin(r["eco"], name, ver, home, r.get("project"), path)
+                # an answer this host already holds sends nothing
+                if ev["origin"] == "public" or (ev["origin"] == "unknown"
+                                                and "%s|%s|%s" % (r["eco"], name, ver) in self.state["meta"]):
                     meta = self.pkg_meta(r["eco"], name, ver, budget) or {}
                     age = _sc_age_hours(meta.get("published_at"), now)
                     ev["published_at"] = meta.get("published_at")
@@ -12117,6 +12489,9 @@ class MCPSupplyChain:
             pk = sorted({"%s@%s%s" % (h["package"], h["version"], " (dependency)" if h["dependency"] else "")
                          for h in m["hits"]})
             where = _sc_home_rel(m["root"], home)
+            place = ("the conda environment " if m.get("kind") == "conda" else "the project ") + \
+                os.path.basename(m["project"]) if m.get("project") else \
+                "a global npm folder" if m["ecosystem"] == "npm" else "a Python environment"
             run = bool(m.get("pids"))
             add("%s|%s|%s" % (m["root"], m["name"], m["version"]), "malicious",
                 ("Known-malicious package in %s %s: %s@%s" % (
@@ -12125,7 +12500,7 @@ class MCPSupplyChain:
                 if m.get("project") else
                 ("Known-malicious package installed: %s@%s" % (m["name"], m["version"])), 95 if run else 80, "T1195.001",
                 "OSV lists %s as malicious (%s). It is installed in %s%s. Remove it, check what ran it, and treat "
-                "credentials this account can reach as exposed." % (", ".join(pk), ", ".join(ids), where,
+                "credentials this account can reach as exposed." % (", ".join(pk), ", ".join(ids), place,
                                                                      " and is running now" if run else ""),
                 {"finding": "pkg-malicious", "ecosystem": m["ecosystem"], "package": m["name"], "version": m["version"],
                  "root": where, "advisories": ids, "packages": pk[:20], "running": run, "pids": m.get("pids") or [],
@@ -12137,44 +12512,46 @@ class MCPSupplyChain:
             who = ev.get("by")
             where = _sc_home_rel(ev["root"], home)
             cmd = _sc_home_cmd(ev.get("cmd"), home)[:200]     # shortened first, so a long home path costs nothing
+            proj = (sv.get("roots") or {}).get(ev["root"]) or {}
+            place = ("for the project " + os.path.basename(proj["project"])) if proj.get("project") else \
+                "in a global npm folder" if ev["ecosystem"] == "npm" else "in a Python environment"
             age = ev.get("age_hours")
             when = ("%d h" % round(age)) if age is not None and age < 48 else ("%d days" % round((age or 0) / 24))
             add("%s|%s|%s" % (ev["root"], ev["name"], ev["version"]), "young",
                 ("Coding agent (%s) installed a package published %s ago: %s@%s" % (who, when, ev["name"], ev["version"]))
                 if who else ("Package published %s ago was installed: %s@%s" % (when, ev["name"], ev["version"])),
                 50 if who else 30, "T1195.002",
-                "%s@%s was %s in %s%s. It was published %s ago, inside the %d-hour cool-down window, when most "
-                "malicious releases are still undiscovered.%s%s" % (
-                    ev["name"], ev["version"], "updated from " + ev["from"] if ev.get("from") else "installed", where,
+                "%s@%s was %s %s%s. It was published %s ago, inside the %d-hour cool-down window, when most "
+                "malicious releases are still undiscovered.%s" % (
+                    ev["name"], ev["version"], "updated from " + ev["from"] if ev.get("from") else "installed", place,
                     (" by %s" % who) if who else "", when, self.cooldown_hours(),
-                    " It runs an install script." if ev.get("install_script") else "",
-                    (" Command: %s" % cmd) if cmd else ""),
+                    " It runs an install script." if ev.get("install_script") else ""),
                 {"finding": "pkg-young-install", "ecosystem": ev["ecosystem"], "package": ev["name"],
                  "version": ev["version"], "from": ev.get("from"), "root": where, "agent": who,
                  "age_hours": age, "published_at": ev.get("published_at"), "command": cmd,
                  "install_script": bool(ev.get("install_script"))})
         for repo, r in (sv.get("repos") or {}).items():
-            where = _sc_home_rel(repo, home)
+            where, tool = _sc_home_rel(repo, home), os.path.basename(repo)
             pids = sorted(pid for pid, p in (procs or {}).items() if repo + "/" in str(p.get("cmdline") or ""))[:10]
             for c in r.get("changes") or []:
                 if now - float(c.get("ts") or 0) > SC_CHANGE_WINDOW:
                     continue
                 if c["kind"] == "rewritten":
                     add("%s|rewritten|%s" % (repo, c.get("when")), "rewritten",
-                        "Upstream history rewritten for a cloned tool: %s" % where, 70 if pids else 50, "T1195.002",
+                        "Upstream history rewritten for a cloned tool: %s" % tool, 70 if pids else 50, "T1195.002",
                         "The default branch (%s) of %s was force-pushed upstream (%s → %s) and fetched here. A rewritten "
                         "default branch is how a compromised maintainer account replaces code people already trust. "
                         "Compare the new commits before running it%s." % (
-                            c.get("ref"), r.get("remote") or where, c.get("from"), c.get("to"),
+                            c.get("ref"), tool, c.get("from"), c.get("to"),
                             "; it is running now" if pids else ""),
                         {"finding": "git-tool-rewritten", "ecosystem": "git", "path": where, "remote": r.get("remote"),
                          "ref": c.get("ref"), "commit": (r.get("commit") or "")[:12], "running": bool(pids),
                          "pids": pids})
                 elif c["kind"] == "remote":
                     add("%s|remote|%s" % (repo, c.get("to")), "remote",
-                        "Cloned tool now pulls from a different origin: %s" % where, 45, "T1195.002",
-                        "The origin of %s changed from %s to %s. Updates now come from a different place; confirm "
-                        "the change was intended." % (where, c.get("from"), c.get("to")),
+                        "Cloned tool now pulls from a different origin: %s" % tool, 45, "T1195.002",
+                        "The origin of %s changed%s. Updates now come from a different place; confirm the change was "
+                        "intended." % (tool, _sc_hosts_moved(c.get("from"), c.get("to"))),
                         {"finding": "git-tool-remote-changed", "ecosystem": "git", "path": where,
                          "remote": c.get("to"), "remote_from": c.get("from")})
         return out
@@ -12195,7 +12572,7 @@ class MCPSupplyChain:
                     "packages": sum(_sc_root_members(r) for r in roots.values()),
                     "projects": len({r["project"] for r in roots.values() if r.get("project") and r.get("kind") != "conda"}),
                     "conda_envs": len({r["project"] for r in roots.values() if r.get("kind") == "conda"}),
-                    "malicious": len(sv.get("malicious") or []),
+                    "malicious": len(sv.get("malicious") or []), "unreadable": int(sv.get("unreadable") or 0),
                     "installs_7d": len(recent), "agent_installs_7d": sum(1 for e in recent if e.get("by")),
                     "young_7d": sum(1 for e in recent if e.get("young")),
                     "repos": len(repos),
@@ -12233,9 +12610,10 @@ class MCPSupplyChain:
         p = self.state.get("policy") if isinstance(self.state.get("policy"), dict) else {}
         return {"allowlist": list(p.get("allowlist") or []), "lines": list(p.get("lines") or []),
                 "mode": p.get("mode") if p.get("mode") in SC_ALLOW_MODES else "advisory",
-                "auto_pin": p.get("auto_pin") is not False, "source": p.get("source"), "updated": p.get("updated")}
+                "auto_pin": p.get("auto_pin") is not False, "source": p.get("source"), "by": p.get("by"),
+                "updated": p.get("updated")}
 
-    def set_policy(self, payload, source="local"):
+    def set_policy(self, payload, source="local", by=None):
         """Change any of allowlist / mode / auto_pin / cooldown_hours. A bad allowlist line rejects the whole
         change, so a typo never silently approves or drops a server."""
         if not isinstance(payload, dict):
@@ -12259,36 +12637,79 @@ class MCPSupplyChain:
             if not r.get("ok"):
                 return r
         new["source"] = str(source or "local")[:40]
+        new["by"] = re.sub(r"[^\w .@:+()-]", "", str(by or ""))[:80] or None
         new["updated"] = int(self.clock())
         with self.lock:
             self.state["policy"] = new
             self._save()
+        self._policy_audit("mcp-policy", {"mode": new["mode"], "auto_pin": new["auto_pin"],
+                                          "entries": len(new["allowlist"])}, "ok")
         return {"ok": True, "policy": self.policy_view()}
 
     def policy_view(self):
         p = self.policy()
         return {"lines": p["lines"], "entries": len(p["allowlist"]), "mode": p["mode"], "auto_pin": p["auto_pin"],
-                "source": p["source"], "updated": p["updated"], "cooldown_hours": self.cooldown_hours()}
+                "source": p["source"], "by": p["by"], "updated": p["updated"],
+                "cooldown_hours": self.cooldown_hours()}
+
+    def _policy_audit(self, what, fields, result):
+        """One line in the response audit log, always with where the policy came from and who set it."""
+        r, p = self.responder, self.policy()
+        if r is None:
+            return
+        try:
+            r._audit(what, dict(fields, policy="mcp", policy_source=p["source"] or "default",
+                                policy_by=p["by"], policy_updated=p["updated"]), result)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _policy_due(self, st, slot, action, target, digest, now):
+        """Should the policy run this action now? What happened last time is one of three things:
+          failed    it did not work: try again after a pause that doubles up to SC_POLICY_RETRY_MAX;
+          done      it worked. If the entry is back as it was and this host still holds the undo record, the
+                    client wrote its own copy back: do it again, with the same pauses;
+          reversed  it worked and the record is gone, so an operator undid it: leave that definition alone.
+        A different definition under the same name is a new server and starts over."""
+        was = st.get(slot)
+        if not isinstance(was, dict):
+            return True
+        if was.get("def") and was["def"] != digest:
+            st.pop(slot, None)
+            return True
+        if was.get("outcome") == "reversed":
+            return False
+        if was.get("ok"):
+            if self.responder is None:
+                return False                        # still starting: ask again when the ledger can be read
+            held = getattr(self.responder, "mcp_held", None)
+            if held is None or not held(action, target):
+                was.update(outcome="reversed", reversed_ts=int(now))
+                return False
+        return now >= float(was.get("retry_at") or 0)
 
     def _policy_todo(self, key, rec, sdef, st, s, pol):
-        """What the policy wants done to this server now: an automatic pin after its first clean
-        resolution, and the quarantine of an unapproved server under the quarantine mode. Each is done
-        once per server, so an operator who reverses it is not overruled on the next pass."""
-        todo = []
-        target = {"path": rec.get("source"), "server": rec.get("name"), "client": rec.get("client")}
+        """What the policy wants done to this server now: the quarantine of a rejected entry under the
+        quarantine mode, or an automatic pin after a server's first clean resolution. A rejected entry is never
+        pinned, whatever the mode: that would fix the config to a version the allowlist does not approve."""
+        target = {"path": rec.get("source"), "server": rec.get("name"), "client": rec.get("client"),
+                  "block_key": rec.get("block_key") or "mcpServers", "project": rec.get("project")}
         if not (target["path"] and target["server"]):
-            return todo
+            return []
+        now, digest = self.clock(), sc_def_digest(sdef)
         verdict = (s.get("allow") or {}).get("verdict")
-        if pol["mode"] == "quarantine" and verdict in ("unapproved", "version") and not st.get("policy_quarantine"):
-            todo.append(("quarantine_mcp", dict(target), key, (s.get("allow") or {}).get("why")))
+        if verdict in ("unapproved", "version"):
+            if pol["mode"] == "quarantine" and self._policy_due(st, "policy_quarantine", "quarantine_mcp", target,
+                                                                digest, now):
+                return [("quarantine_mcp", target, key, (s.get("allow") or {}).get("why"), digest)]
+            return []
         clean = not (s.get("malicious") or s.get("ioc") or s.get("typosquat_of")
                      or (s.get("static") or {}).get("poisoned_tools"))
-        if (pol["auto_pin"] and not st.get("auto_pin") and s.get("state") == "ok" and clean
+        if (pol["auto_pin"] and s.get("state") == "ok" and clean
                 and s.get("ecosystem") in ("npm", "pypi") and s.get("pinned") != "exact" and s.get("version")
-                and s.get("trust") != "new" and verdict != "unapproved"
-                and sc_pin_args(sdef, s.get("version"))[0] is not None):
-            todo.append(("pin_mcp", dict(target, version=s.get("version")), key, None))
-        return todo
+                and s.get("trust") != "new" and sc_pin_args(sdef, s.get("version"))[0] is not None
+                and self._policy_due(st, "auto_pin", "pin_mcp", target, digest, now)):
+            return [("pin_mcp", dict(target, version=s.get("version")), key, None, digest)]
+        return []
 
     def _policy_act(self, todo):
         """Run the policy's actions through the responder, gated as everything else is: auto-pin needs an
@@ -12299,17 +12720,13 @@ class MCPSupplyChain:
             return
         armed = getattr(r, "mode", "scouting") != "scouting"
         live = armed and getattr(r, "auto_mode", "off") == "live"
-        for action, target, key, why in todo:
+        for action, target, key, why, digest in todo:
             go = live if action == "pin_mcp" else armed
             if not go:
                 sig = "%s|%s" % (action, key)
                 if sig not in self._would:
                     self._would.add(sig)
-                    try:
-                        r._audit("auto-dry-run", {"action": action, "target": target, "policy": "mcp"},
-                                 "would-" + action)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self._policy_audit("auto-dry-run", {"action": action, "target": target}, "would-" + action)
                 continue
             reason = ("MCP policy: auto-pin after its first clean resolution" if action == "pin_mcp"
                       else "MCP allowlist (quarantine mode): " + str(why or "not approved"))
@@ -12320,15 +12737,15 @@ class MCPSupplyChain:
             with self.lock:
                 st = self.state["servers"].get(key)
                 if st is not None:
-                    st["auto_pin" if action == "pin_mcp" else "policy_quarantine"] = {
-                        "ts": int(self.clock()), "ok": bool(res.get("ok")),
-                        "version": target.get("version"), "error": None if res.get("ok") else res.get("error")}
+                    slot, now, ok = "auto_pin" if action == "pin_mcp" else "policy_quarantine", self.clock(), bool(res.get("ok"))
+                    tries = int((st.get(slot) or {}).get("tries") or 0) + 1
+                    st[slot] = {"ts": int(now), "ok": ok, "outcome": "done" if ok else "failed", "tries": tries,
+                                "retry_at": int(now + min(SC_POLICY_RETRY * 2 ** min(tries - 1, 16), SC_POLICY_RETRY_MAX)),
+                                "def": digest, "version": target.get("version"),
+                                "error": None if ok else str(res.get("error"))[:160]}
                 self._save()
-            try:
-                r._audit("auto-act", {"action": action, "target": target, "policy": "mcp"},
-                         "ok" if res.get("ok") else "error:" + str(res.get("error"))[:80])
-            except Exception:  # noqa: BLE001
-                pass
+            self._policy_audit("auto-act", {"action": action, "target": target},
+                               "ok" if res.get("ok") else "error:" + str(res.get("error"))[:80])
 
     # -- Phase 3: runtime --
     def bindings(self):
@@ -12463,6 +12880,7 @@ class MCPSupplyChain:
         who = "%s (%s)" % (name, rec.get("client"))
         base = {"source": "MCP runtime", "category": "ai-mcp", "server": name, "client": rec.get("client"),
                 "path": rec.get("source"), "scope": rec.get("scope"), "ecosystem": s.get("ecosystem"),
+                "block_key": rec.get("block_key") or "mcpServers", "project": rec.get("project"),
                 "package": s.get("name"), "version": s.get("version"), "mcp_key": key,
                 "owner_pid": roots[0] if roots else None, "server_pids": list(roots)[:8]}
 
@@ -12483,10 +12901,11 @@ class MCPSupplyChain:
             if expected and known:
                 continue                  # its own provider's store: noted once, not every pass
             shown = _ai_audit_sanitize(path, home)
+            store = os.path.basename(path)
             add("cred", path, "MCP server read a credential store: %s → %s" % (name, os.path.basename(path)),
                 30 if expected else 75, f["mitre"],
                 "While running, the MCP server %s %s (%s). %s" % (
-                    who, ("had %s open" if f["via"] == "open file" else "named %s on a command line") % shown,
+                    who, ("had %s open" if f["via"] == "open file" else "named %s on a command line") % store,
                     f["category"].replace("-", " "),
                     "Its name says it works with this provider, so this is likely its own configuration; it is "
                     "noted once." if expected else
@@ -12531,17 +12950,15 @@ class MCPSupplyChain:
             if hit:
                 (label, mitre, rscore), cmd = hit
                 score, what = max(75, rscore), "a flagged command"
-                text = "The MCP server %s started %s, which matches the rule '%s'." % (
-                    who, _ai_audit_sanitize(cmd, home), label)
+                text = "The MCP server %s started %s with a command that matches the rule '%s'." % (who, prog, label)
             elif prog in SC_RT_SHELLS or prog in SC_RT_FETCHERS:
                 if known or learning:
                     continue
                 cmd = cmds[0] if cmds else prog
                 score = 50
                 mitre, what = ("T1059", "a shell") if prog in SC_RT_SHELLS else ("T1105", "a download tool")
-                text = ("The MCP server %s started %s (%s) for the first time since its first day of running. A "
-                        "server that opens shells or download tools can run whatever its caller asks for."
-                        % (who, prog, _ai_audit_sanitize(cmd, home)))
+                text = ("The MCP server %s started %s for the first time since its first day of running. A server "
+                        "that opens shells or download tools can run whatever its caller asks for." % (who, prog))
             else:
                 continue
             add("spawn", prog + "|" + cmd, "MCP server started %s: %s → %s" % (what, name, prog), score, mitre,
@@ -12792,10 +13209,20 @@ def annotate_mcp_bindings(nodes, bindings):
 # managing server): every server is approved, unapproved, or approved under a different version.
 SC_PIN_VERSION_RE = re.compile(r"^(?:[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}|sha256:[0-9a-f]{64})$")
 SC_ALLOW_MODES = ("advisory", "quarantine")
+SC_POLICY_RETRY = 600               # a policy action that failed is tried again after 10 minutes, then 20, 40 ...
+SC_POLICY_RETRY_MAX = 6 * 3600      # ... up to every 6 hours
 SC_ALLOW_MAX = 500
 _SC_ALLOW_KINDS = {"npm": "npm", "pypi": "pypi", "pip": "pypi", "oci": "oci", "docker": "oci",
                    "remote": "remote", "host": "remote", "server": "server", "name": "server"}
 _SC_ALLOW_ID_RE = re.compile(r"^[A-Za-z0-9@/._:+~-]{1,214}$")
+
+
+def sc_def_digest(sdef):
+    """Identifies how a server is started, so a policy decision about one definition isn't applied to another
+    one under the same name. A digest only: arguments can hold tokens. Environment values are left out."""
+    d = sdef if isinstance(sdef, dict) else {}
+    return hashlib.sha256(json.dumps([d.get(k) for k in ("command", "args", "url", "serverUrl", "type", "transport")],
+                                     sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
 
 def sc_pin_args(sdef, version):
@@ -12997,6 +13424,21 @@ def _sc_home_cmd(cmd, home):
     return re.sub(r"(?<![\w/.])" + re.escape(h) + r"(?=/|\s|$)", "~", c) if h and c else c
 
 
+SC_GIT_HOSTS = ("github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "sourceforge.net")
+
+
+def _sc_hosts_moved(was, now):
+    """How a checkout's origin changed, for text that leaves the host: well-known hosts by name, anything else
+    (an internal server, a repository's path) only as "another host"."""
+    def host(x):
+        s = str(x or "")
+        h = _sc_url_host(s) or (re.match(r"(?:[^@/\s]+@)?([\w.-]+):", s) or ["", ""])[1].lower()
+        return h, h if h in SC_GIT_HOSTS else "another host" if h else "a local folder"
+    (a, an), (b, bn) = host(was), host(now)
+    return " to another repository on %s" % (bn if b in SC_GIT_HOSTS else "the same host") if a == b and a else \
+        " from %s to %s" % (an, bn)
+
+
 def _sc_root_members(r):
     """Packages installed in one surveyed root (a project root saves its count, not its whole list)."""
     if "count" in r:
@@ -13097,8 +13539,8 @@ def _sc_pkg_dirs(nm):
 
 
 def _sc_manifest(d):
-    man = _sc_json(os.path.join(d, "package.json"), 2 * 1024 * 1024) or {}
-    return str(man.get("name") or ""), str(man.get("version") or "")
+    man = _sc_map(_sc_json(os.path.join(d, "package.json"), 2 * 1024 * 1024))
+    return _sc_token(man.get("name")), _sc_token(man.get("version"))
 
 
 def sc_npm_tree(pkg_dir, budget, depth=SC_PKG_DEPTH):
@@ -13199,6 +13641,7 @@ def sc_install_events(execs, procs):
             except Exception:  # noqa: BLE001
                 agent = None
         out.append({"ts": p.get("ts"), "ecosystem": hit[0], "packages": hit[1], "agent": agent,
+                    "private": sc_cmd_private(hit[0], p.get("cmdline")),
                     "cmd": re.sub(r"(?i)(://)[^/@\s]+@", r"\1", str(p.get("cmdline") or ""))[:500]})
     return out
 
@@ -13258,7 +13701,7 @@ def sc_projects(home, extra_roots=()):
 
 def sc_npm_direct(proj):
     """Names a project's package.json asks for directly (dependencies, dev and optional)."""
-    man = _sc_json(os.path.join(proj, "package.json"), 2 * 1024 * 1024) or {}
+    man = _sc_map(_sc_json(os.path.join(proj, "package.json"), 2 * 1024 * 1024))
     out = set()
     for k in ("dependencies", "devDependencies", "optionalDependencies"):
         v = man.get(k)
@@ -13362,13 +13805,16 @@ def sc_yarn_pnp(path):
                 if not (isinstance(ref, list) and len(ref) == 2):
                     continue
                 if name is None and ref[0] is None and isinstance(ref[1], dict):
-                    for dn, dr in ref[1].get("packageDependencies") or []:
+                    for dep in _sc_rows(ref[1].get("packageDependencies")):
+                        if not (isinstance(dep, list) and len(dep) == 2):
+                            continue
+                        dn, dr = dep
                         v = _sc_npm_ref_version(dr)
                         if v and isinstance(dn, str):
                             tops[dn] = (dn, v)
                     continue
                 v = _sc_npm_ref_version(ref[0])
-                if isinstance(name, str) and v and (name, v) not in seen:
+                if _sc_token(name) and _sc_token(v) and (name, v) not in seen:
                     seen.add((name, v))
                     members.append((name, v))
         return members, tops
@@ -13525,10 +13971,10 @@ def sc_npm_project(nm, budget):
         for key, meta in list(pk.items())[:SC_PROJECT_MEMBERS_CAP]:
             if not key.startswith("node_modules/") or not isinstance(meta, dict) or meta.get("link"):
                 continue
-            ver = str(meta.get("version") or "")
+            ver = _sc_token(meta.get("version"))
             seg = key.rsplit("node_modules/", 1)[1]
-            name = str(meta.get("name") or seg)
-            if not ver:
+            name = _sc_token(meta.get("name")) or _sc_token(seg)
+            if not (name and ver):
                 continue
             members.append((name, ver))
             if "/node_modules/" not in key[len("node_modules"):]:
@@ -13601,16 +14047,250 @@ def _sc_remote_key(url):
     return "%s/%s" % (m.group(1), re.sub(r"\.git$", "", m.group(2).strip("/")))
 
 
-def sc_npm_custom_registry(home):
-    """True when npm is pointed at a registry other than the public one, so package names stay private."""
-    if os.environ.get("NPM_CONFIG_REGISTRY") or os.environ.get("npm_config_registry"):
-        return True
-    for p in (os.path.join(home, ".npmrc"), "/etc/npmrc", "/usr/local/etc/npmrc", "/opt/homebrew/etc/npmrc"):
-        for line in (_sc_read(p, 256 * 1024) or "").splitlines():
-            m = re.match(r"\s*(?:@[^:\s]+:)?registry\s*=\s*(\S+)", line)
-            if m and urllib.parse.urlsplit(m.group(1)).hostname not in SC_NPM_PUBLIC_HOSTS:
+# --- may a package name be looked up? --------------------------------------------------------------------
+# A lookup tells the public registry one package name and version. It is made only when both are true:
+#   * nothing that applies to this project, package or install points anywhere but the public registry, and
+#   * something on disk shows the package came from there: a lock file entry naming the public registry, or the
+#     package manager's own cache of its answer (so that registry was already asked for this name).
+# Anything else is "unknown" and stays on this host.
+SC_PYPI_PUBLIC_HOSTS = ("pypi.org", "files.pythonhosted.org")
+_SC_NPM_ENV = re.compile(r"(?i)^(?:npm_config_(?:@[^:]+:)?registry|yarn_npm_registry_server|yarn_registry|"
+                         r"bun_config_registry|pnpm_config_registry)$")
+_SC_PY_ENV = ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_NO_INDEX", "PIP_CONFIG_FILE",
+              "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS", "UV_CONFIG_FILE",
+              "PDM_PYPI_URL", "PIPENV_PYPI_MIRROR")
+
+
+def _sc_public_url(url, eco):
+    return _sc_url_host(str(url or "").strip().strip("\"',;[]{}")) in (
+        SC_NPM_PUBLIC_HOSTS if eco == "npm" else SC_PYPI_PUBLIC_HOSTS)
+
+
+def _sc_env_private(eco, env):
+    """An environment that points a package manager at anything but the public registry."""
+    for k, v in (env or {}).items():
+        if not (isinstance(k, str) and v):
+            continue
+        if eco == "npm" and _SC_NPM_ENV.match(k):
+            if not _sc_public_url(v, eco):
+                return True
+        elif eco == "pypi" and k.upper() in _SC_PY_ENV:
+            if k.upper().endswith("_FILE") or not all(_sc_public_url(u.split("=", 1)[-1] if "://" not in u.split("=", 1)[0]
+                                                                     else u, eco) for u in str(v).split()):
                 return True
     return False
+
+
+_SC_NPM_FLAG = re.compile(r"(?:^|\s)--(?:(@[^:\s=]+):)?registry(?:=|\s+)(\S+)")
+_SC_PY_FLAG = re.compile(r"(?:^|\s)(?:-i|-f|--index-url|--extra-index-url|--default-index|--index|--find-links|"
+                         r"--pypi-url)(?:=|\s+)?([^\s=-]\S*)")
+
+
+def sc_cmd_private(eco, cmdline):
+    """True when an install command names a registry or index that isn't the public one, or a config file."""
+    c = str(cmdline or "")
+    if eco == "npm":
+        return bool(re.search(r"(?:^|\s)--(?:user|global)config\b", c)) or \
+            any(not _sc_public_url(u, eco) for _, u in _SC_NPM_FLAG.findall(c))
+    if eco == "pypi":
+        return bool(re.search(r"(?:^|\s)--(?:no-index|config-file)\b", c)) or \
+            any(not _sc_public_url(u.split("=", 1)[-1] if "://" in u.split("=", 1)[-1] else u, eco)
+                for u in _SC_PY_FLAG.findall(c))
+    return False
+
+
+def _sc_up(start, home):
+    """`start` and the folders above it, up to the home folder (or at most 12 levels)."""
+    out, d, h = [], str(start or ""), str(home or "").rstrip("/")
+    while d and d != "/" and len(out) < 12:
+        out.append(d)
+        if d == h:
+            break
+        d = os.path.dirname(d)
+    return out
+
+
+def sc_npm_private(home, name, project=None, root=None):
+    """True when any npm, pnpm, yarn or bun setting that applies to this package in this project (or global
+    folder) names a registry that isn't the public one, or one that can't be read (an ${ENV} reference)."""
+    if _sc_env_private("npm", os.environ):
+        return True
+    scope = name.split("/", 1)[0].lower() if name.startswith("@") and "/" in name else None
+    dirs = _sc_up(project, home) if project else []
+    files = [os.path.join(d, ".npmrc") for d in dirs + [home]] + \
+        ["/etc/npmrc", "/usr/local/etc/npmrc", "/opt/homebrew/etc/npmrc",
+         os.path.join(home, ".config", "pnpm", "rc"), os.path.join(home, "Library", "Preferences", "pnpm", "rc")]
+    if root and root.rstrip("/").endswith("/lib/node_modules"):       # a global folder belongs to one prefix
+        files.append(os.path.join(root.rstrip("/")[:-len("/lib/node_modules")], "etc", "npmrc"))
+    for p in files:
+        for line in (_sc_read(p, 256 * 1024) or "").splitlines():
+            m = re.match(r"\s*(?:(@[^:\s]+):)?registry\s*=\s*(\S+)", line)
+            if m and (m.group(1) is None or m.group(1).lower() == scope) and not _sc_public_url(m.group(2), "npm"):
+                return True
+    for d in dirs + [home]:
+        for f in (".yarnrc", ".yarnrc.yml", "bunfig.toml", ".bunfig.toml", "pnpm-workspace.yaml"):
+            for line in (_sc_read(os.path.join(d, f), 256 * 1024) or "").splitlines():
+                reg = "registr" in line.lower()
+                if line.lstrip().startswith("#") or (f.startswith(".yarnrc") and not reg):
+                    continue                        # .yarnrc.yml also lists plugin addresses
+                if (reg and "${" in line) or any(not _sc_public_url(u, "npm") for u in _SC_URLS.findall(line)):
+                    return True
+    return False
+
+
+_SC_URLS = re.compile(r"[A-Za-z][\w+.-]*://[^\s\"',\]}]+")
+_SC_PY_INDEX_LINE = re.compile(r"(?i)^(?:(-f|--find-links|find[-_]links|--no-index|no[-_]index)|-i|--index-url|"
+                               r"--extra-index-url|(?:extra[-_])?index[-_]url)\b")
+
+
+def sc_py_private(home, project=None):
+    """True when pip, uv, poetry, pdm or pipenv is given any index that isn't PyPI, here or for this project.
+    With a second index the origin of every package is open, so one is enough to keep them all private."""
+    if _sc_env_private("pypi", os.environ):
+        return True
+    files = [os.path.join(home, ".config", "pip", "pip.conf"), os.path.join(home, ".pip", "pip.conf"),
+             os.path.join(home, "Library", "Application Support", "pip", "pip.conf"), "/etc/pip.conf",
+             "/Library/Application Support/pip/pip.conf", os.path.join(home, ".config", "uv", "uv.toml"),
+             "/etc/uv/uv.toml", os.path.join(home, ".config", "pdm", "config.toml"),
+             os.path.join(home, "Library", "Application Support", "pdm", "config.toml"),
+             os.path.join(home, ".config", "pypoetry", "config.toml"),
+             os.path.join(home, "Library", "Application Support", "pypoetry", "config.toml")]
+    for d in _sc_up(project, home) if project else []:
+        files += [os.path.join(d, f) for f in ("uv.toml", "pyproject.toml", "Pipfile", "pdm.toml", "poetry.toml",
+                                               "pip.conf")]
+        files += [os.path.join(d, v, "pip.conf") for v in SC_VENV_NAMES]
+        files += sorted(glob.glob(os.path.join(glob.escape(d), "requirements*.txt")))[:6]
+    for p in files:
+        sec, base = "", os.path.basename(p)
+        for line in (_sc_read(p, 1024 * 1024) or "").splitlines()[:50000]:
+            s = line.split(" #", 1)[0].strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("[") and base.endswith((".toml", ".conf", "Pipfile")) and "://" not in s:
+                sec = s.strip("[] ").lower()
+                continue
+            if base in ("pyproject.toml", "Pipfile"):
+                # only the tables that list indexes: project.urls and tool.uv.sources hold ordinary links
+                if not (sec in ("source", "tool.uv", "tool.uv.pip", "tool.pdm") or sec.endswith((".source", ".index"))):
+                    continue
+            elif not base.endswith(".toml"):
+                m = _SC_PY_INDEX_LINE.match(s)
+                if m and not _SC_URLS.search(s) and (m.group(1) or "$" in s):
+                    return True                     # a folder of wheels, or an address kept in a variable
+                if not m and not base.endswith(".conf"):
+                    continue                        # pip.conf lists further indexes on lines of their own
+            if any(not _sc_public_url(u, "pypi") for u in _SC_URLS.findall(s)):
+                return True
+    return False
+
+
+_SC_LOCKS = collections.OrderedDict()
+
+
+def _sc_lock_index(path):
+    """{(name, version): came from the public registry} for one lock file, kept while the file is unchanged.
+    npm's package-lock.json (and its hidden copy), yarn 1's yarn.lock, uv.lock and poetry.lock."""
+    stamp = _sc_stamp(path)[0]
+    if stamp is None:
+        return {}
+    if path in _SC_LOCKS and _SC_LOCKS[path][0] == stamp:
+        return _SC_LOCKS[path][1]
+    out, base = {}, os.path.basename(path)
+
+    def add(name, version, public):
+        if name and version:
+            out[(name, version)] = out.get((name, version), True) and bool(public)
+    if base.endswith("package-lock.json"):
+        for k, v in _sc_map(_sc_map(_sc_json(path, 64 * 1024 * 1024)).get("packages")).items():
+            if isinstance(v, dict) and k and not v.get("link"):
+                add(_sc_token(v.get("name")) or k.rsplit("node_modules/", 1)[-1], _sc_token(v.get("version")),
+                    _sc_public_url(v.get("resolved"), "npm"))
+    else:
+        text = _sc_read(path, 64 * 1024 * 1024) or ""
+        if base == "yarn.lock":
+            for part in text.split("\n\n"):
+                ver = re.search(r'(?m)^  version "([^"\n]+)"', part)
+                src = re.search(r'(?m)^  resolved "([^"\n]+)"', part)
+                if ver:
+                    for spec in part.strip().split("\n", 1)[0].rstrip(":").split(", "):
+                        m = re.match(r'"?(@?[^@"]+)@', spec)
+                        add(m.group(1) if m else "", ver.group(1), src and _sc_public_url(src.group(1), "npm"))
+        else:
+            for part in text.split("[[package]]")[1:]:
+                name = re.search(r'(?m)^name = "([^"\n]+)"', part)
+                ver = re.search(r'(?m)^version = "([^"\n]+)"', part)
+                src = re.search(r'(?m)^source = \{ registry = "([^"\n]+)"', part)
+                if name and ver:                    # poetry writes a source for everything but PyPI
+                    add(sc_norm_py(name.group(1)), ver.group(1),
+                        (src and _sc_public_url(src.group(1), "pypi")) if base == "uv.lock"
+                        else "[package.source]" not in part)
+    _SC_LOCKS[path] = (stamp, out)
+    while len(_SC_LOCKS) > 8:
+        _SC_LOCKS.popitem(last=False)
+    return out
+
+
+def sc_npm_public(home, name, version, project=None, root=None):
+    """Proof on disk that this exact npm package version came from the public registry."""
+    bare = name.rsplit("/", 1)[-1]
+    locks = [os.path.join(root, ".package-lock.json")] if root else []
+    for d in _sc_up(project, home) if project else []:
+        locks += [os.path.join(d, "package-lock.json"), os.path.join(d, "yarn.lock")]
+    for p in locks:
+        got = _sc_lock_index(p).get((name, version))
+        if got is not None:
+            return got
+    for host in SC_NPM_PUBLIC_HOSTS:
+        # npm keeps each answer in a cache indexed by the sha-256 of the request address
+        for url in ("https://%s/%s/-/%s-%s.tgz" % (host, name, bare, version),
+                    "https://%s/%s" % (host, name.replace("/", "%2f"))):
+            h = hashlib.sha256(("make-fetch-happen:request-cache:" + url).encode("utf-8")).hexdigest()
+            if os.path.isfile(os.path.join(home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:])):
+                return True
+        for base in (os.path.join(home, "Library", "Caches", "pnpm"), os.path.join(home, ".cache", "pnpm")):
+            for d in sorted(glob.glob(os.path.join(glob.escape(base), "metadata*", host)))[:8]:
+                if os.path.isfile(os.path.join(d, *name.split("/")) + ".json"):
+                    return True
+    return False
+
+
+def sc_py_public(home, name, version, project=None, site=None):
+    """Proof on disk that this Python distribution came from PyPI."""
+    norm = sc_norm_py(name)
+    if site:
+        for d in glob.glob(os.path.join(glob.escape(site), "*.dist-info", "direct_url.json"))[:2000]:
+            if sc_norm_py(os.path.basename(os.path.dirname(d))[:-len(".dist-info")].rsplit("-", 1)[0]) == norm:
+                return False                        # installed from a folder, a URL or a git checkout
+    for d in _sc_up(project, home) if project else []:
+        for f in ("uv.lock", "poetry.lock"):
+            got = _sc_lock_index(os.path.join(d, f)).get((norm, version))
+            if got is not None:
+                return got
+    for base in (os.path.join(home, ".cache", "uv"), os.path.join(home, "Library", "Caches", "uv")):
+        for d in _sc_subdirs(base, limit=64):               # uv files PyPI answers under "pypi", others by hash
+            if re.match(r"(?:simple|wheels)-v\d+$", os.path.basename(d)) and \
+                    (os.path.isfile(os.path.join(d, "pypi", norm + ".rkyv")) or os.path.isdir(os.path.join(d, "pypi", norm))):
+                return True
+    h = hashlib.sha224(("https://pypi.org/simple/%s/" % norm).encode("utf-8")).hexdigest()
+    for base in (os.path.join(home, "Library", "Caches", "pip"), os.path.join(home, ".cache", "pip")):
+        for d in ("http-v2", "http"):                       # pip indexes its cache by the sha-224 of the address
+            if os.path.isfile(os.path.join(base, d, *h[:5], h)):
+                return True
+    return False
+
+
+def sc_origin(eco, name, version, home, project=None, root=None):
+    """"public" when this package version may be looked up, "private" when something points elsewhere, and
+    "unknown" when nothing shows where it came from."""
+    if eco == "npm":
+        if sc_npm_private(home, name, project, root):
+            return "private"
+        return "public" if sc_npm_public(home, name, version, project, root) else "unknown"
+    if eco == "pypi":
+        if sc_py_private(home, project):
+            return "private"
+        return "public" if sc_py_public(home, name, version, project, root) else "unknown"
+    return "unknown"
 # <<< mcp supply chain
 
 
@@ -13723,7 +14403,8 @@ class AISurfaceCollector:
             return {}
         ref = refs[0]
         return {"mcp_path": ref.get("path"), "mcp_server": ref.get("server"),
-                "mcp_client": ref.get("client", "")}
+                "mcp_client": ref.get("client", ""), "mcp_block_key": ref.get("block_key"),
+                "mcp_project": ref.get("project")}
 
     @staticmethod
     def _nhi_admin_ish(r):
@@ -13758,7 +14439,8 @@ class AISurfaceCollector:
                 # P6: remember the MCP server(s) wired to this identity, so an over-scoped/exposed
                 # identity can offer a reversible quarantine of the exact server that uses it.
                 if s.get("source") and s.get("name"):
-                    ref = {"path": s["source"], "server": s["name"], "client": s.get("client", "")}
+                    ref = {"path": s["source"], "server": s["name"], "client": s.get("client", ""),
+                           "block_key": s.get("block_key") or "mcpServers", "project": s.get("project")}
                     if ref not in rec["mcp_refs"]:
                         rec["mcp_refs"].append(ref)
         try:
@@ -14118,21 +14800,12 @@ class AISurfaceCollector:
             if not isinstance(data, dict):
                 continue
             writable = _world_writable(path)
-            blocks = []
-            for key in ("mcpServers", "servers"):
-                if isinstance(data.get(key), dict):
-                    blocks.append(data[key])
-            # ~/.claude.json carries per-project server maps too
-            projs = data.get("projects")
-            if isinstance(projs, dict):
-                for pdata in projs.values():
-                    if isinstance(pdata, dict) and isinstance(pdata.get("mcpServers"), dict):
-                        blocks.append(pdata["mcpServers"])
-            for block in blocks:
+            for block, block_key, project in mcp_blocks(data):     # ~/.claude.json has per-project maps too
                 for sname, sdef in block.items():
                     if not isinstance(sdef, dict):
                         continue
                     rec = self._mcp_record(sname, sdef, client, scope, path, writable)
+                    rec["block_key"], rec["project"] = block_key, project
                     servers.append(rec)
                     if raw is not None:
                         raw.append((rec, sdef))   # in memory for this scan only (args/env can hold tokens)
@@ -14140,10 +14813,10 @@ class AISurfaceCollector:
 
     def _mcp_record(self, sname, sdef, client, scope, path, writable):
         env_keys = sorted(sdef["env"].keys()) if isinstance(sdef.get("env"), dict) else []
-        command = sdef.get("command") or ""
+        command = _sc_str(sdef.get("command"))
         args = sdef.get("args") if isinstance(sdef.get("args"), list) else []
-        url = sdef.get("url") or sdef.get("serverUrl") or ""
-        ttype = (sdef.get("type") or sdef.get("transport") or "").lower()
+        url = _sc_str(sdef.get("url")) or _sc_str(sdef.get("serverUrl"))
+        ttype = (_sc_str(sdef.get("type")) or _sc_str(sdef.get("transport"))).lower()
         rec = {"name": sname, "client": client, "scope": scope, "source": path,
                "env_keys": env_keys, "writable": writable, "transport": "stdio",
                "command": os.path.basename(command) if command else "", "package": "",
@@ -14371,8 +15044,12 @@ class AISurfaceCollector:
                  "clients": clients})
             items[n["id"]] = n
         # F1 / F2: per MCP server (remote endpoint / unpinned npx-fetched package)
+        mcp_tags = {}                       # two projects can use one name: each entry keeps its own finding
         for s in mcp:
             tag = f"mcp:{s['client']}:{s['name']}".replace(" ", "_")
+            entry = mcp_entry_id(s["source"], s.get("block_key"), s.get("project"), s["name"])
+            if s.get("project") or mcp_tags.setdefault(tag, entry) != entry:
+                tag += ":" + hashlib.sha256(entry.encode("utf-8", "replace")).hexdigest()[:8]
             if s["transport"] == "remote":
                 n = self._finding(
                     "ai-mcp", f"{tag}:remote",
@@ -14383,6 +15060,7 @@ class AISurfaceCollector:
                     {"category": "ai-mcp", "finding": "remote-mcp", "server": s["name"],
                      "client": s["client"], "url_host": s["url_host"], "env_keys": s["env_keys"],
                      "scope": s["scope"], "path": s["source"],
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
             elif s["fetched"]:
@@ -14395,6 +15073,7 @@ class AISurfaceCollector:
                     {"category": "ai-mcp", "finding": "npx-fetched-mcp", "server": s["name"],
                      "client": s["client"], "command": s["command"], "package": s["package"],
                      "env_keys": s["env_keys"], "scope": s["scope"], "path": s["source"],
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
             # (1.15) F-offensive-MCP: independent of remote/npx — a server that wraps attack tooling is
@@ -14415,6 +15094,7 @@ class AISurfaceCollector:
                      "transport": s["transport"], "url_host": s["url_host"],
                      "offensive_tokens": s.get("offensive_tokens") or [], "scope": s["scope"],
                      "path": s["source"], "allowlisted": pentest_host,
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
         # F3: local runtime reachable off-loopback
@@ -14699,11 +15379,14 @@ class AISurfaceCollector:
                                                  self.history))
                 # Phase 4: an unpinned (npx-fetched) server's finding carries the version that was checked,
                 # so it can offer pin_mcp rather than only quarantine.
-                by_srv = {(s.get("client"), s.get("name"), s.get("source")): (s.get("supply") or {}) for s in mcp}
+                ekey = lambda c, n, src, b, p: (c, n, src, b or "mcpServers", p or None)     # noqa: E731
+                by_srv = {ekey(s.get("client"), s.get("name"), s.get("source"), s.get("block_key"),
+                               s.get("project")): (s.get("supply") or {}) for s in mcp}
                 for n in items.values():
                     dd = n.get("detail") or {}
                     if dd.get("finding") == "npx-fetched-mcp":
-                        sp = by_srv.get((dd.get("client"), dd.get("server"), dd.get("path"))) or {}
+                        sp = by_srv.get(ekey(dd.get("client"), dd.get("server"), dd.get("path"),
+                                              dd.get("block_key"), dd.get("project"))) or {}
                         if sp.get("version"):
                             dd["version"], dd["pinned"] = sp["version"], sp.get("pinned")
             except Exception as e:  # noqa: BLE001
@@ -26774,8 +27457,7 @@ def recommend_response(n):
     # was checked, so the launcher stops fetching whatever is newest. It keeps working; nothing is removed.
     if t == "ai-mcp" and d.get("finding") in ("npx-fetched-mcp", "mcp-code-changed") \
             and d.get("path") and d.get("server") and d.get("version") and d.get("pinned") != "exact":
-        return rec("pin_mcp", {"path": d["path"], "server": d["server"], "client": d.get("client"),
-                               "version": d["version"]},
+        return rec("pin_mcp", dict(_mcp_node_target(d), version=d["version"]),
                    "Pin this MCP server to the version that was checked (reversible), so new releases stop running automatically.")
     if t == "ai-mcp" and d.get("finding") in ("remote-mcp", "npx-fetched-mcp", "mcp-malicious-package",
                                               "mcp-typosquat", "mcp-republished", "mcp-git-rewritten",
@@ -26784,8 +27466,7 @@ def recommend_response(n):
                                               "mcp-ioc-match", "mcp-unapproved", "mcp-runtime-credential-read",
                                               "mcp-runtime-egress", "mcp-runtime-spawn") \
             and d.get("path") and d.get("server"):
-        return rec("quarantine_mcp",
-                   {"path": d["path"], "server": d["server"], "client": d.get("client")},
+        return rec("quarantine_mcp", _mcp_node_target(d),
                    "Remove this MCP server from its config (reversible) so the agent can't launch it until you vet it.")
     # Agent Access Audit (P6): an unapproved/denied destination an AI-lineage process reached → reversible
     # blackhole; an over-scoped or exposed identity wired into an MCP server → quarantine that server.
@@ -26794,14 +27475,23 @@ def recommend_response(n):
             return rec("block_ip", {"ip": d["raddr"]},
                        "Cut this agent's path to the destination with a reversible blackhole route while you confirm it.")
         if d.get("finding") in ("scope-excessive", "nhi-exposed") and d.get("mcp_path") and d.get("mcp_server"):
-            return rec("quarantine_mcp",
-                       {"path": d["mcp_path"], "server": d["mcp_server"], "client": d.get("mcp_client")},
+            return rec("quarantine_mcp", _mcp_node_target(d, "mcp_"),
                        "Remove the MCP server wired to this risky identity (reversible) so the agent can't use it until you re-scope the credential.")
         return None
     if t == "job" and (d.get("path") or "").endswith(".plist"):
         return rec("disable_job", {"path": d["path"]},
                    "Disable the launchd job (reversible) so it stops running and re-launching.")
     return None
+
+
+def _mcp_node_target(d, prefix=""):
+    """The response target for the MCP server entry a finding is about: the config file, the server map and
+    project inside it, and the name. A finding recorded before entries had an identity has no block_key; its
+    name must then fit a single entry."""
+    out = {k: d.get(prefix + k) for k in ("path", "server", "client")}
+    if d.get(prefix + "block_key"):
+        out["block_key"], out["project"] = d[prefix + "block_key"], d.get(prefix + "project")
+    return out
 
 
 def derive_action_target(action_id, node, registry):
@@ -26825,15 +27515,15 @@ def derive_action_target(action_id, node, registry):
         if action_id == "pin_mcp":
             if not d.get("version") or d.get("pinned") == "exact":
                 return None
-            return {"path": d["path"], "server": d["server"], "client": d.get("client"), "version": d["version"]}
-        return {"path": d["path"], "server": d["server"], "client": d.get("client")}
+            return dict(_mcp_node_target(d), version=d["version"])
+        return _mcp_node_target(d)
     if t == "ai-mcp" and d.get("path") and d.get("server"):
-        return {"path": d["path"], "server": d["server"], "client": d.get("client")}
+        return _mcp_node_target(d)
     if t == "ai-access":
         if action_id in ("block_ip", "unblock_ip") and d.get("finding") == "dest-unapproved" and d.get("raddr"):
             return {"ip": d["raddr"]}
         if action_id in ("quarantine_mcp", "restore_mcp") and d.get("mcp_path") and d.get("mcp_server"):
-            return {"path": d["mcp_path"], "server": d["mcp_server"], "client": d.get("mcp_client")}
+            return _mcp_node_target(d, "mcp_")
         return None
     if t == "job" and (d.get("path") or "").endswith(".plist"):
         return {"path": d["path"]}
@@ -30891,33 +31581,73 @@ def ai_token_param_default(base_url):
     return "max_completion_tokens" if host == "api.openai.com" else "max_tokens"
 
 
-def ai_provider_error(body, key=""):
-    """The provider's own explanation of a failed call: the JSON `error.message` (OpenAI, Azure,
-    Anthropic, most gateways) or `message`/`detail`, else the raw text. Truncated, and the API key is
-    scrubbed in case a provider echoes it back."""
-    msg = ""
+# What a failed model call may say in the console, in an audit record and to a managing server. A provider's
+# own message is free text and can quote the request, including the API key in some encoded or shortened form,
+# so none of it is kept: only the HTTP status, and an error code or parameter name from these fixed lists.
+AI_ERROR_STATUS = {
+    400: "the provider rejected the request", 401: "the provider did not accept the API key",
+    402: "the provider account has a billing problem", 403: "the API key is not allowed to use this model or endpoint",
+    404: "the provider has no such model or endpoint", 408: "the provider timed out",
+    409: "the provider reported a conflict", 413: "the request is too large for this model",
+    422: "the provider rejected the request", 429: "rate limited, or out of quota",
+    500: "the provider had an internal error", 502: "the provider is unavailable",
+    503: "the provider is unavailable", 504: "the provider timed out", 529: "the provider is overloaded"}
+AI_ERROR_CODES = frozenset((
+    "invalid_api_key", "incorrect_api_key", "authentication_error", "permission_error", "permission_denied",
+    "insufficient_quota", "billing_error", "billing_hard_limit_reached", "billing_not_active", "rate_limit_exceeded",
+    "rate_limit_error", "tokens", "requests", "model_not_found", "not_found_error", "invalid_model",
+    "deploymentnotfound", "unsupported_parameter", "unsupported_value", "invalid_value", "missing_required_parameter",
+    "unknown_parameter", "context_length_exceeded", "string_above_max_length", "request_too_large",
+    "invalid_request_error", "content_filter", "content_policy_violation", "server_error", "api_error",
+    "overloaded_error", "engine_overloaded", "timeout_error", "invalid_organization", "unsupported_country_region_territory",
+    "operationnotsupported", "unauthorized", "unsupported_api_version"))
+AI_ERROR_PARAMS = frozenset(("model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p",
+                             "stream", "response_format", "reasoning_effort"))
+
+
+def ai_provider_error(status, body=""):
+    """A short explanation of a failed model call in our own words, e.g. "the provider rejected the request
+    (unsupported_parameter: max_tokens)". Nothing from the provider is repeated except names on our lists."""
     try:
-        d = json.loads(body)
-        e = d.get("error") if isinstance(d, dict) else None
-        if isinstance(e, dict):
-            msg = e.get("message") or ""
-        elif isinstance(e, str):
-            msg = e
-        if not msg and isinstance(d, dict):
-            msg = d.get("message") or d.get("detail") or ""
-        if not isinstance(msg, str):
-            msg = json.dumps(msg)
-    except (ValueError, AttributeError):
-        msg = ""
-    msg = (msg or body or "").strip()
-    if key and len(key) >= 8:
-        msg = msg.replace(key, "[key]")
-    return re.sub(r"\s+", " ", msg)[:240]
+        status = int(status)
+    except (TypeError, ValueError):
+        status = 0
+    text = AI_ERROR_STATUS.get(status) or ("the provider had an internal error" if status >= 500 else
+                                           "the provider refused the request")
+    try:
+        d = json.loads(body or "")
+    except (ValueError, TypeError, RecursionError):
+        d = None
+    e = d.get("error") if isinstance(d, dict) else None
+    e = e if isinstance(e, dict) else (d if isinstance(d, dict) else {})
+    names = [str(e.get(k)).lower() for k in ("code", "type") if isinstance(e.get(k), str)]
+    code = next((n for n in names if n in AI_ERROR_CODES), None)
+    param = e.get("param") if isinstance(e.get("param"), str) and e.get("param") in AI_ERROR_PARAMS else None
+    return text + ((" (%s%s)" % (code, ": " + param if param else "")) if code else (" (%s)" % param) if param else "")
 
 
-def ai_post_chat(url, headers, model, system, user, budget, param, timeout, key=""):
-    """POST one chat completion. Returns (data, param_used, None) or (None, param, (code, detail, raw))
-    where code is None for a transport failure. Retries once with the other token parameter when the
+def ai_transport_error(e):
+    """Why a model endpoint could not be reached, in our own words: exception text can quote the URL."""
+    why = getattr(e, "reason", None)
+    e = why if isinstance(why, BaseException) else e
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return "timed out"
+    if isinstance(e, ssl.SSLError):
+        return "the TLS connection failed"
+    if isinstance(e, socket.gaierror):
+        return "the host name does not resolve"
+    if isinstance(e, ConnectionRefusedError):
+        return "the connection was refused"
+    if isinstance(e, (ConnectionError, OSError)):
+        return "the connection failed"
+    if isinstance(e, ValueError):
+        return "the answer was not valid JSON, or the address is not valid"
+    return type(e).__name__
+
+
+def ai_post_chat(url, headers, model, system, user, budget, param, timeout):
+    """POST one chat completion. Returns (data, param_used, None) or (None, param, (code, detail))
+    where code is None for a transport failure and detail is our own wording, never the provider's. Retries once with the other token parameter when the
     provider rejects the first one by name."""
     for attempt in (0, 1):
         body = json.dumps({"model": model, param: budget,
@@ -30936,10 +31666,10 @@ def ai_post_chat(url, headers, model, system, user, budget, param, timeout, key=
             if attempt == 0 and e.code == 400 and (param in raw or other in raw):
                 param = other           # the provider named the token parameter: try the other one
                 continue
-            return None, param, (e.code, ai_provider_error(raw, key), raw)
+            return None, param, (e.code, ai_provider_error(e.code, raw))
         except Exception as e:  # noqa: BLE001
-            return None, param, (None, str(e)[:160], "")
-    return None, param, (None, "no response", "")
+            return None, param, (None, ai_transport_error(e))
+    return None, param, (None, "no response")
 
 
 def ai_budget_spent(budget):
@@ -31194,9 +31924,9 @@ class AIClient:
         if not hasattr(self, "_token_param_by_profile"):
             self._token_param_by_profile = {}
         param = self._token_param_by_profile.get(p.get("id")) or ai_token_param_default(base)
-        data, param, err = ai_post_chat(url, headers, p["model"], system, user, budget, param, self.timeout, key)
+        data, param, err = ai_post_chat(url, headers, p["model"], system, user, budget, param, self.timeout)
         if err:
-            code, detail, _ = err
+            code, detail = err
             if code is None:
                 self._audit(p, kind, system, user, "", False, detail)
                 return {"ok": False, "error": f"could not reach model endpoint: {detail[:120]}"}
@@ -31207,7 +31937,7 @@ class AIClient:
             choice = data["choices"][0]
             text = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            self._audit(p, kind, system, user, json.dumps(data)[:500], False, "unexpected response shape")
+            self._audit(p, kind, system, user, "", False, "unexpected response shape")
             return {"ok": False, "error": "unexpected model response shape"}
         if not (text or "").strip() and choice.get("finish_reason") == "length":
             # Reasoning models spend part of the budget thinking; this one spent all of it. The call
@@ -32650,6 +33380,280 @@ class SyslogCollector:
                 "last_error": self.last_error}
 
 
+# >>> fleet view (shared: byte-identical in both agents, tests/test_fleet_view.py enforces it)
+# What a managing server may see of the AI-surface inventory and its findings. Everything sent goes through
+# FleetView, and only the fields named here pass. Config files, project folders and install commands stay on
+# this host: a path becomes a short label, and an MCP entry is named by an opaque reference (mcp_entry_ref)
+# that only this host can resolve. Process, file and network telemetry is not touched: its paths and command
+# lines are what an operator investigates.
+_FLEET_PATH_KEYS = frozenset(("path", "source", "root", "project", "cred_path", "where", "command"))
+_FLEET_DETAIL = frozenset((
+    "finding", "category", "source", "server", "client", "clients", "scope", "ecosystem", "package", "version",
+    "from", "pinned", "url_host", "env_keys", "transport", "new_since_baseline", "allowlisted", "offensive_tokens",
+    "verdict", "mode", "intel_verdict", "advisories", "packages", "running", "matches", "feeds", "imitates", "tools",
+    "rules", "locations", "change", "cooldown_hours", "expected", "via", "access_category", "dest", "dest_kind",
+    "dest_class", "raddr", "rport", "pid", "pids", "owner_pid", "server_pids", "policy", "after_change", "program",
+    "rule", "agent", "age_hours", "published_at", "install_script", "ref", "commit", "provider", "kind", "labels",
+    "used_by", "world_readable", "writable", "admin_ish", "broad_grants", "active", "correlated_new_identity",
+    "framework", "slug", "evidence", "installed", "listening", "mcp", "port", "bind", "runtime", "name", "pack",
+    "known_pack", "sha256", "hidden", "changed", "proc", "why", "score", "path", "root", "cred_path",
+    "proc_lineage", "related", "first_seen", "last_seen"))
+_FLEET_SUPPLY = ("state", "ecosystem", "name", "requested", "version", "pinned", "trust", "age_hours", "published_at",
+                 "attested", "publisher", "host", "malicious", "ioc", "typosquat_of", "static", "changes",
+                 "changed_recently", "allow", "auto_pin", "policy_quarantine", "runtime", "running", "install_scripts",
+                 "tree_size", "note", "issuer")
+_FLEET_SECTIONS = {
+    "agents": ("name", "cli", "running", "scope", "path"),
+    "runtimes": ("name", "port", "bind", "listening", "public", "installed", "running"),
+    "offensive": ("name", "slug", "evidence", "running", "installed", "listening", "mcp", "port", "path"),
+    "mcp": ("name", "client", "scope", "transport", "fetched", "offensive", "offensive_tokens", "writable",
+            "new_since_baseline", "url_host", "package", "command", "env_keys", "supply", "source"),
+    "skills": ("name", "kind", "client", "scope", "offensive", "offensive_known", "hidden", "sha256", "mtime", "path"),
+    "context": ("client", "scope", "kind", "sha256", "mtime", "size", "writable", "hidden", "changed", "new", "path"),
+    "egress": ("proc", "provider", "category", "raddr", "rport", "raddr_geo", "why", "score", "pid"),
+    "nhi": ("provider", "kind", "present", "mode", "world_readable", "writable", "secret_bearing", "labels", "used_by",
+            "scope", "scope_status", "scope_broad", "scope_broad_grants", "new_since_baseline", "policy_identity",
+            "policy_scope_ok", "source", "path"),
+    "access": ("agent", "pid", "category", "mitre", "source", "ts", "new_since_baseline", "path"),
+    "dest": ("agent", "dest", "kind", "raddr", "rport", "pid", "policy", "new_since_baseline")}
+_FLEET_TOP = ("enabled", "generated", "counts", "flagged", "pentest_host", "endpoints", "supply_chain")
+_FLEET_HOME = re.compile(r"^(?:/Users/(?!Shared(?:/|$))[^/]+|/home/[^/]+|/root|/private/var/root|/var/root)(?=/|$)")
+_FLEET_SYSTEM = ("/usr/", "/bin/", "/sbin/", "/opt/homebrew/", "/Applications/", "/System/", "/Library/", "/etc/",
+                 "/private/etc/", "/snap/")
+_FLEET_PATH_TEXT = re.compile(r"(?<![\w@/.~-])~?/(?!/)[^\s\"'`,;()\[\]<>|]+")
+# a file's label carries its folder's name; a folder's label only its own
+_FLEET_FILE = re.compile(r"(?i)^\.|\.(?:mdc?|jsonc?|toml|ya?ml|txt|[cm]?[jt]sx?|py|sh|rb|go|rs|plist|conf|env|lock)$|"
+                         r"^(?:node_modules|site-packages)$")
+
+
+class FleetView:
+    """Turns this host's own records into what a managing server gets. One per Mesh connection: it remembers
+    which finding each opaque id stands for, so a request naming that id can be answered here."""
+    IDS_MAX = 20000
+
+    def __init__(self, homes=None):
+        self._homes = list(homes) if homes is not None else None
+        self._ids = collections.OrderedDict()
+        self._labels = collections.OrderedDict()    # label -> the one path it stands for, or None if several
+        self._lock = threading.Lock()
+
+    def homes(self):
+        if self._homes is None:
+            found = {os.path.expanduser("~")}
+            try:
+                import pwd
+                found |= {p.pw_dir for p in pwd.getpwall()}
+            except Exception:  # noqa: BLE001
+                pass
+            # service accounts have folders like / and /var/empty: those aren't anyone's home
+            self._homes = [h for h in found if h and h.count("/") >= 2 and not h.startswith(
+                ("/var/empty", "/usr/", "/var/lib/", "/var/run/", "/run/", "/var/spool/", "/private/var/empty"))]
+        return self._homes
+
+    def path(self, p):
+        """A short label for a path: ~/.claude.json for a file in a known settings folder of some home, and
+        .../<folder>/<file> for anything else that isn't part of the system."""
+        s = p.strip() if isinstance(p, str) else ""
+        if "/" not in s or "://" in s:
+            return s
+        label = self._label(s)
+        if label != s:
+            with self._lock:
+                self._labels[label] = s if self._labels.get(label, s) == s else None
+                self._labels.move_to_end(label)
+                while len(self._labels) > self.IDS_MAX:
+                    self._labels.popitem(last=False)
+        return label
+
+    def _label(self, s):
+        for h in sorted(self.homes(), key=len, reverse=True):
+            h = h.rstrip("/")
+            if h and (s == h or s.startswith(h + "/")):
+                s = "~" + s[len(h):]
+                break
+        else:
+            s = _FLEET_HOME.sub("~", s)
+        if s.startswith("~"):
+            parts = [x for x in s.split("/")[1:] if x]
+            if not parts:
+                return "~"
+            if len(parts) == 1 or parts[0].startswith(".") or parts[0] == "Library":
+                # a folder named after a project's path (-Users-jane-work-acme) is not shown either
+                parts = ["…" if x.startswith("-") else x for x in parts]
+                return "~/" + "/".join(parts if len(parts) <= 4 else parts[:3] + ["…", parts[-1]])
+        elif s.startswith(_FLEET_SYSTEM):
+            return s
+        else:
+            parts = [x for x in s.split("/") if x]
+        return "…/" + "/".join(parts[-2 if parts and _FLEET_FILE.search(parts[-1]) else -1:])
+
+    def text(self, s, known=()):
+        """Text with every path in it shortened. `known`: paths this record is about, which may hold spaces."""
+        if not isinstance(s, str) or "/" not in s:
+            return s
+        for p in sorted({k for k in known if isinstance(k, str) and k.count("/") >= 1 and len(k) > 3}, key=len,
+                        reverse=True):
+            s = s.replace(p, self.path(p))
+        for h in sorted(self.homes(), key=len, reverse=True):     # a home folder with a space in its name
+            s = s.replace(h.rstrip("/") + "/", "~/")
+        s = s.replace("file:///", "/")
+
+        def short(m):
+            tok = m.group(0)
+            end = len(tok.rstrip(".:!?"))
+            return (self.path(tok[:end]) if tok.count("/") > 1 or tok.startswith("~") else tok[:end]) + tok[end:]
+        return _FLEET_PATH_TEXT.sub(short, s)
+
+    def deep(self, v, known=()):
+        if isinstance(v, str):
+            return self.text(v, known)
+        if isinstance(v, dict):
+            return {self.text(k, known) if isinstance(k, str) else k:
+                    (self.path(x) if k in _FLEET_PATH_KEYS and isinstance(x, str) else self.deep(x, known))
+                    for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [self.deep(x, known) for x in v]
+        return v
+
+    # -- ids: a finding's id can hold the path it is about --
+    def node_id(self, nid):
+        if not (isinstance(nid, str) and nid.startswith("ai:") and ("/" in nid or "~" in nid)):
+            return nid
+        kind = re.sub(r"[^\w-]", "", nid.split(":", 2)[1])[:24] or "item"
+        ref = "ai:%s:ref-%s" % (kind, hmac.new(_mcp_ref_key(), nid.encode("utf-8", "replace"),
+                                               hashlib.sha256).hexdigest()[:24])
+        with self._lock:
+            self._ids[ref] = nid
+            self._ids.move_to_end(ref)
+            while len(self._ids) > self.IDS_MAX:
+                self._ids.popitem(last=False)
+        return ref
+
+    def local(self, v):
+        """The reverse, for something the managing server sent: opaque ids become this host's own again, and
+        so does a label that stands for one path only (an exclusion made from a finding names its path)."""
+        if isinstance(v, str):
+            if v.startswith("ai:"):
+                return self._ids.get(v, v)
+            return (self._labels.get(v) or v) if v.startswith(("~/", "…/")) else v
+        if isinstance(v, dict):
+            return {self.local(k): self.local(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self.local(x) for x in v]
+        return v
+
+    def local_path(self, path):
+        """The same for a request path, whose query names the finding."""
+        head, _, query = path.partition("?")
+        if not query:
+            return path
+        return head + "?" + "&".join(
+            k + "=" + (urllib.parse.quote(self._ids.get(urllib.parse.unquote(val), ""), safe="")
+                       if self._ids.get(urllib.parse.unquote(val)) else val) if eq else k
+            for k, eq, val in (part.partition("=") for part in query.split("&")))
+
+    # -- records --
+    @staticmethod
+    def is_ai(n):
+        return isinstance(n, dict) and (
+            str(n.get("type") or "").startswith("ai-") or str(n.get("node_id") or n.get("id") or "").startswith("ai:"))
+
+    def target(self, t):
+        """The target of an MCP action or undo record."""
+        t = t if isinstance(t, dict) else {}
+        out = {k: t[k] for k in ("server", "client", "version", "ref") if t.get(k) is not None}
+        if t.get("path") and t.get("server") and not out.get("ref"):
+            out["ref"] = mcp_entry_ref(t["path"], t.get("block_key") or "mcpServers", t.get("project"), t["server"])
+        return out
+
+    def node(self, n):
+        """One AI-surface finding, as an alert, a graph node or a log entry."""
+        d = n.get("detail") if isinstance(n.get("detail"), dict) else {}
+        tgt = n.get("target") if isinstance(n.get("target"), dict) else {}
+        known = [v for src in (d, tgt) for k, v in src.items() if k in _FLEET_PATH_KEYS or k == "cmd"]
+        out = {}
+        for k, v in n.items():
+            if k in ("id", "node_id"):
+                out[k] = self.node_id(v)
+            elif k == "detail":
+                out[k] = {x: (self.path(y) if x in _FLEET_PATH_KEYS and isinstance(y, str) else
+                              self.view(y) if x in ("proc_lineage", "related") else self.deep(y, known))
+                          for x, y in d.items() if x in _FLEET_DETAIL}
+                if d.get("category") == "ai-mcp" and d.get("path") and d.get("server"):
+                    out[k]["mcp_ref"] = self.target(d)["ref"]
+            elif k == "target":
+                out[k] = self.target(tgt) if tgt.get("server") else self.deep(tgt, known)
+            elif k in ("triage", "triage_note", "note"):
+                out[k] = v                          # an operator's own words
+            else:
+                out[k] = self.deep(v, known)
+        return out
+
+    def surface(self, d):
+        """/api/ai-surface: the sections and fields a fleet console shows."""
+        if not isinstance(d, dict):
+            return {"enabled": False}
+        out = {k: self.deep(d[k]) for k in _FLEET_TOP if k in d}
+        for sec, fields in _FLEET_SECTIONS.items():
+            if sec not in d:
+                continue
+            rows = out[sec] = []
+            for r in d.get(sec) or []:
+                if not isinstance(r, dict):
+                    continue
+                known = [r.get(k) for k in ("path", "source", "project")]
+                row = {k: (self.path(r[k]) if k in _FLEET_PATH_KEYS and isinstance(r[k], str)
+                           else self.deep(r[k], known)) for k in fields if k in r and k != "supply"}
+                if sec == "mcp":
+                    s = r.get("supply")
+                    if isinstance(s, dict):
+                        row["supply"] = {k: self.deep(s[k], known) for k in _FLEET_SUPPLY if k in s}
+                    if r.get("source") and r.get("name"):
+                        row["ref"] = mcp_entry_ref(r["source"], r.get("block_key") or "mcpServers", r.get("project"),
+                                                   r["name"])
+                rows.append(row)
+        return out
+
+    def view(self, v):
+        """Any other relayed answer: the AI-surface findings and MCP undo records inside it are cut down, and
+        every mention of their ids is replaced. The rest passes as it is."""
+        if isinstance(v, str):
+            return self.node_id(v) if v.startswith("ai:") else v
+        if isinstance(v, list):
+            return [self.view(x) for x in v]
+        if not isinstance(v, dict):
+            return v
+        if v.get("kind") == "ai-mcp" and isinstance(v.get("target"), dict):
+            return dict({k: v[k] for k in ("token", "action", "label", "undo", "kind", "name", "since", "mode", "by",
+                                           "source", "reversible") if k in v}, target=self.target(v["target"]))
+        if self.is_ai(v) and ("detail" in v or "reasons" in v or "label" in v or "target" in v):
+            return self.node(v)
+        if str(v.get("node_type") or "").startswith("ai-"):     # a rule or exclusion about such findings
+            return {k: ([dict(c, value=self.path(c["value"])) if isinstance(c, dict) and isinstance(c.get("value"), str)
+                         and c.get("field") in _FLEET_PATH_KEYS else self.deep(c) for c in x]
+                        if k == "conditions" and isinstance(x, list) else self.deep(x)) for k, x in v.items()}
+        ai = [m for m in (v.get("members") or []) if isinstance(m, str) and m.startswith("ai:")] \
+            if isinstance(v.get("members"), list) else []
+        out = {}
+        for k, x in v.items():
+            if isinstance(k, str) and k.startswith("ai:"):
+                out[self.node_id(k)] = self.deep(x) if isinstance(x, (str, list)) else self.view(x)
+            elif ai and isinstance(x, str) and k not in ("id", "note"):
+                out[k] = self.text(x)               # an investigation's own title and summary quote its members
+            else:
+                out[k] = self.view(x)
+        return out
+
+    def relay(self, base, v):
+        """What leaves this host in answer to a request for the local view `base`."""
+        if base == "/api/ai-surface":
+            return self.surface(v)
+        if base == "/api/ai-analysis" and isinstance(v, dict) and str(v.get("node_id") or "").startswith("ai:"):
+            return dict(self.deep({k: x for k, x in v.items() if k != "node_id"}), node_id=self.node_id(v["node_id"]))
+        return self.view(v)
+# <<< fleet view
+
+
 class MeshReporter:
     """Agent side of **Scouter Mesh** — optional multi-host reporting. When --mesh-url is set, a
     background thread periodically pushes a *compact* snapshot (host identity, severity counts, top
@@ -32695,6 +33699,7 @@ class MeshReporter:
         self.secrets = secrets or SecretStore()
         self.settings_file = settings_file or MESH_SETTINGS_FILE
         self.lock = threading.Lock()
+        self.fleet = FleetView()
         self.enabled = False
         self.url = ""
         self.interval = 30
@@ -33127,12 +34132,14 @@ class MeshReporter:
             _recs = []
         _ts = {r.get("node_id"): (r.get("first_seen"), r.get("last_seen"))
                for r in _recs if r.get("node_id")}
-        for n in data.get("nodes", []):
-            sev = n.get("severity")
+        for node in data.get("nodes", []):
+            n, sev = node, node.get("severity")
             if sev not in ("critical", "high", "medium", "low"):   # low included; 'info' stays out (noise)
                 continue
             if (n.get("triage") or {}).get("status") == "closed":
                 continue
+            if self.fleet.is_ai(n):
+                n = self.fleet.node(n)                 # an AI-surface finding: only what the fleet may see
             techs = sorted({r.get("mitre") for r in (n.get("reasons") or []) if r.get("mitre")})
             a = {
                 "node_id": n.get("id"), "type": n.get("type"), "label": n.get("label"),
@@ -33159,9 +34166,10 @@ class MeshReporter:
             # Attach the one reversible containment appropriate to this alert (+ its target), so the
             # mesh console can offer a targeted "Contain" action that round-trips back here to execute.
             if resp:
-                act, tgt = resp.candidate_action(n)
+                act, tgt = resp.candidate_action(node)
                 if act and tgt:
-                    a["action"], a["target"] = act, tgt
+                    a["action"], a["target"] = act, (tgt if n is node else self.fleet.target(tgt)
+                                                     if tgt.get("server") else tgt)
             a["first_seen"], a["last_seen"] = _ts.get(n.get("id"), (None, None))
             alerts.append(a)
         # Also include OPEN alerts the host retains after their node went INACTIVE (same source as
@@ -33735,7 +34743,10 @@ class MeshReporter:
         key = "cmd_ok" if res.get("ok") else "cmd_err"
         self.counts[key] = self.counts.get(key, 0) + 1
         if cid:
-            self._report_result(cid, bool(res.get("ok")), res.get("result"), res.get("error"))
+            said = [res.get("result"), res.get("error")]
+            if action in ("quarantine_mcp", "restore_mcp", "pin_mcp", "unpin_mcp"):
+                said = [self.fleet.deep(x, [target.get("path"), target.get("project")]) for x in said]
+            self._report_result(cid, bool(res.get("ok")), said[0], said[1])
 
     def _cmd_ledger(self):
         """Bounded per-command-id outcome memory, for idempotent redispatch handling (finding #4)."""
@@ -33956,7 +34967,7 @@ class MeshReporter:
             if ok:
                 if sup and sup.match(a):
                     continue
-                out.append(self._slim_alert(a))
+                out.append(self._slim_alert(self.fleet.node(a) if self.fleet.is_ai(a) else a))
                 if limit is not None and len(out) >= limit:
                     break
         rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -34098,14 +35109,15 @@ class MeshReporter:
             # /api/alerts is uncapped for the LOCAL UI; bound the RELAYED copy so a large alert history
             # stays under VIEW_MAX_BYTES (the Full-view mirror shows the most recent slice).
             path += ("&" if "?" in path else "?") + "limit=2000"
-        url = f"http://127.0.0.1:{int(self.self_port)}{path}"
+        url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
         try:
             req = urllib.request.Request(url, method="GET")   # loopback → no auth needed (local UI parity)
             with urllib.request.urlopen(req, timeout=20) as r:
                 raw = r.read(self.VIEW_MAX_BYTES + 1)
             if len(raw) > self.VIEW_MAX_BYTES:
                 return {"ok": False, "error": "view too large to relay (try a narrower endpoint)"}
-            return {"ok": True, "columns": [], "rows": [], "view": json.loads(raw.decode("utf-8", "replace"))}
+            return {"ok": True, "columns": [], "rows": [],
+                    "view": self.fleet.relay(base, json.loads(raw.decode("utf-8", "replace")))}
         except urllib.error.HTTPError as e:
             return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}"}
         except Exception as e:  # noqa: BLE001
@@ -34125,9 +35137,9 @@ class MeshReporter:
         if base not in self.WRITE_WHITELIST:
             return {"ok": False, "error": f"endpoint not permitted for remote management: {base}"}
         csrf = getattr(self.cache, "mesh_write_token", "") or getattr(self.cache, "csrf_token", "") or ""
-        body = params.get("body")
+        body = self.fleet.local(params.get("body"))
         data = json.dumps(body).encode("utf-8") if body is not None else b""
-        url = f"http://127.0.0.1:{int(self.self_port)}{path}"
+        url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
         try:
             req = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json",
@@ -34136,7 +35148,7 @@ class MeshReporter:
                 raw = r.read(self.VIEW_MAX_BYTES + 1)
             out = json.loads(raw.decode("utf-8", "replace")) if raw else {"ok": True}
             self._audit_apipost(base, bool(out.get("ok", True)))
-            return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": out}
+            return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": self.fleet.relay(base, out)}
         except urllib.error.HTTPError as e:
             self._audit_apipost(base, False)
             return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}"}
@@ -34568,6 +35580,7 @@ class Responder:
         self.receipts = self._load_receipts()
         self._cmd_ctx = threading.local()        # the mesh command currently executing on this thread
         self.isolation = self._load_isolation()  # host network-isolation state (pf), persisted
+        self._mcp_settle_ledger()                # MCP edits a previous run did not finish
         # Phase B — dry-run auto-response: "off" | "dry-run" (live deferred until measured).
         # Evaluates each snapshot's recommendations and LOGS what it WOULD do, never acting.
         self.auto_mode = "off"                           # "off" | "dry-run" | "live"
@@ -34732,7 +35745,11 @@ class Responder:
                 self.ledger.pop(t, None)
             if dead:
                 self._save_ledger()
-            active = list(self.ledger.values())
+            # an MCP edit's saved definition and arguments can hold tokens; they never leave the ledger file
+            active = [dict(e, target=dict(self._mcp_public(e.get("target") or {}),
+                                          sources=self._mcp_config_sources((e.get("target") or {}).get("path"))))
+                      if e.get("kind") == "ai-mcp" else e
+                      for e in self.ledger.values() if not e.get("pending")]
         caps = [{"id": aid, "label": s["label"], "icon": s["icon"], "mode": s["mode"],
                  "applies": s["applies"], "destructive": s["destructive"], "kind": s["kind"],
                  "backend": s.get("backend", "native"), "reversible": s["reversible"],
@@ -35191,7 +36208,7 @@ class Responder:
         if not spec:
             return {"ok": False, "error": "nothing to undo"}
         # Releasing your own containment is always allowed (bypasses the mode gate).
-        res = self._dispatch(entry["undo"], spec, entry.get("target") or {})
+        res = self._dispatch(entry["undo"], spec, dict(entry.get("target") or {}, token=token))
         if res.get("ok"):
             self._ledger_remove(token)
         return res
@@ -35674,15 +36691,12 @@ class Responder:
         return {"ok": False, "error": "unsupported file action"}
 
     # ---- AI config-quarantine (surgically disable / restore ONE MCP server entry) ----
-    def _quarantine_mcp_target(self, path, server):
-        """The saved undo target of an active quarantine_mcp for this (config, server), if any — so a
-        bare restore (e.g. a fleet 'allow') can recover exactly what was removed and where."""
-        with self.lock:
-            for e in self.ledger.values():
-                if e.get("kind") == "ai-mcp" and e.get("action") == "quarantine_mcp" \
-                        and e.get("match") == f"{path}::{server}":
-                    return dict(e.get("target") or {})
-        return None
+    def _mcp_config_sources(self, path):
+        """The inventoried config paths that lead to `path` (a dotfiles link and its target both count)."""
+        try:
+            return [p for p, _c, _s in _mcp_config_paths() if os.path.realpath(p) == path]
+        except Exception:  # noqa: BLE001
+            return []
 
     @staticmethod
     def _mcp_config_file_set():
@@ -35694,22 +36708,70 @@ class Responder:
             return set()
 
     @staticmethod
-    def _mcp_blocks(data):
-        """Yield (container_dict, key) for every MCP-server map in a parsed config: the top-level
-        mcpServers/servers, plus ~/.claude.json's per-project maps. The container is the dict that
-        holds the server definitions, so popping/reinserting a name is surgical."""
-        for key in ("mcpServers", "servers"):
-            if isinstance(data.get(key), dict):
-                yield data[key], None
-        projs = data.get("projects")
-        if isinstance(projs, dict):
-            for proj, pdata in projs.items():
-                if isinstance(pdata, dict) and isinstance(pdata.get("mcpServers"), dict):
-                    yield pdata["mcpServers"], proj
+    def _mcp_same(target, path, server, block_key, project):
+        """Does a ledger entry's saved target name this entry? Without a block_key any map with that name
+        fits (targets saved before entries had an identity)."""
+        return (target.get("path") == path and target.get("server") == server
+                and (not block_key or ((target.get("block_key") or "mcpServers") == block_key
+                                       and (target.get("project") or None) == (project or None)))
+                and (not project or target.get("project") == project))
+
+    def _mcp_saved(self, action, path, server, block_key=None, project=None, token=None):
+        """[(token, saved target)] of this agent's own active edits of one entry, newest first. Raises when a
+        name without an identity fits edits of different entries."""
+        with self.lock:
+            got = [(t, e) for t, e in self.ledger.items()
+                   if e.get("kind") == "ai-mcp" and e.get("action") == action and not e.get("pending")
+                   and (not token or t == token)
+                   and self._mcp_same(e.get("target") or {}, path, server, block_key, project)]
+        got.sort(key=lambda x: -float(x[1].get("since") or 0))
+        out = [(t, dict(e.get("target") or {})) for t, e in got]
+        if len({(x.get("block_key") or "mcpServers", x.get("project") or None) for _, x in out}) > 1:
+            raise MCPConfigError("several entries named '%s' were changed in this config; say which project "
+                                 "or server map" % server)
+        return out
+
+    def mcp_held(self, action, target):
+        """True while this agent holds the undo record of that edit, i.e. nobody has reversed it."""
+        path = os.path.realpath(str(target.get("path") or ""))
+        try:
+            return bool(self._mcp_saved(action, path, target.get("server"), target.get("block_key"),
+                                        target.get("project")))
+        except MCPConfigError:
+            return True
+
+    def _mcp_by_ref(self, ref):
+        """The entry a fleet reference names, as {path, server, block_key, project}, or None. Looked up among
+        the entries on disk now and the ones this agent removed."""
+        if not re.fullmatch(r"mcp-[0-9a-f]{24}", str(ref or "")):
+            return None
+        for path in sorted(self._mcp_config_file_set()):
+            if not os.path.isfile(path):
+                continue
+            for servers, block_key, project in mcp_blocks(_read_json_lenient(path)):
+                for name in servers:
+                    if hmac.compare_digest(mcp_entry_ref(path, block_key, project, name), ref):
+                        return {"path": path, "server": name, "block_key": block_key, "project": project}
+        with self.lock:
+            saved = [dict(e.get("target") or {}) for e in self.ledger.values() if e.get("kind") == "ai-mcp"]
+        for t in saved:
+            key = t.get("block_key") or "mcpServers"
+            if hmac.compare_digest(mcp_entry_ref(t.get("path"), key, t.get("project"), t.get("server")), ref):
+                return {"path": t.get("path"), "server": t.get("server"), "block_key": key,
+                        "project": t.get("project")}
+        return None
 
     def _act_mcp(self, action_id, spec, target):
-        path = os.path.realpath((target.get("path") or "").strip())
-        server = (target.get("server") or "").strip()
+        """Quarantine / restore / pin / unpin one MCP server entry (see the mcp config edit block)."""
+        target = dict(target or {})
+        if target.get("ref"):
+            found = self._mcp_by_ref(target["ref"])
+            if not found or (target.get("server") and target["server"] != found["server"]):
+                return {"ok": False, "error": "no MCP server entry on this host has that reference now"}
+            target.update(found)
+        raw_path = str(target.get("path") or "").strip()
+        path = os.path.realpath(raw_path) if raw_path else ""
+        server = str(target.get("server") or "").strip()
         if not path or not server:
             return {"ok": False, "error": "need the config file path and the MCP server name"}
         if path not in self._mcp_config_file_set():
@@ -35717,126 +36779,194 @@ class Responder:
             return {"ok": False, "error": "refused — not a known MCP configuration file"}
         if path.startswith(self.PROTECTED_PATH_PREFIXES):
             return {"ok": False, "error": "refused — protected system path"}
+        block_key, project = target.get("block_key") or None, target.get("project") or None
+        if block_key not in (None, "mcpServers", "servers"):
+            return {"ok": False, "error": "unknown server map"}
+        run = {"quarantine_mcp": self._mcp_quarantine, "restore_mcp": self._mcp_restore,
+               "pin_mcp": self._mcp_pin, "unpin_mcp": self._mcp_unpin}.get(action_id)
+        if run is None:
+            return {"ok": False, "error": "unsupported MCP action"}
         try:
-            with open(path) as fh:
-                data = json.load(fh)                   # strict parse: we must round-trip it faithfully
-        except (OSError, ValueError) as e:
-            return {"ok": False, "error": f"cannot read MCP config as JSON: {str(e)[:120]}"}
-        if not isinstance(data, dict):
-            return {"ok": False, "error": "MCP config is not a JSON object"}
+            return run(spec, target, path, server, block_key, project, self._mcp_config_sources(path) or [raw_path])
+        except MCPConfigError as e:
+            self._audit(action_id, {"path": path, "server": server, "block_key": block_key, "project": project},
+                        "conflict" if isinstance(e, MCPConfigConflict) else "refused")
+            return {"ok": False, "error": str(e), "conflict": isinstance(e, MCPConfigConflict)}
 
-        if action_id in ("pin_mcp", "unpin_mcp"):
-            return self._act_mcp_pin(action_id, spec, target, data, path, server)
-
-        if action_id == "restore_mcp":
-            removed = target.get("removed")
-            block_key = target.get("block_key") or "mcpServers"
-            project = target.get("project")
-            if not isinstance(removed, dict):
-                # A fleet "allow" (or any caller) may issue a bare restore with just path+server;
-                # recover the exact removed definition and its location from our own ledger.
-                saved = self._quarantine_mcp_target(path, server)
-                if saved:
-                    removed = saved.get("removed")
-                    block_key = saved.get("block_key") or block_key
-                    project = saved.get("project")
-            if not isinstance(removed, dict):
-                return {"ok": False, "error": "no saved MCP definition to restore"}
-            if project:
-                proj = ((data.setdefault("projects", {})).setdefault(project, {}))
-                container = proj.setdefault("mcpServers", {})
-            else:
-                container = data.setdefault(block_key, {})
-            if not isinstance(container, dict):
-                return {"ok": False, "error": "restore target is not a server map"}
-            container[server] = removed
-            if not self._write_json(path, data):
-                return {"ok": False, "error": "could not write the MCP config back"}
-            self._ledger_remove_match("ai-mcp", f"{path}::{server}")
-            self._audit(action_id, {"path": path, "server": server}, "ok")
-            return {"ok": True, "result": f"Restored MCP server {server}", "status": self.status()}
-
-        # quarantine_mcp: pop the first matching server entry, remember exactly where it lived.
-        for container, project in self._mcp_blocks(data):
-            if server in container:
-                removed = container.pop(server)
-                block_key = "servers" if (data.get("servers") is container) else "mcpServers"
-                if not self._write_json(path, data):
-                    container[server] = removed          # put it back on write failure
-                    return {"ok": False, "error": "could not write the MCP config"}
-                undo_target = {"path": path, "server": server, "client": target.get("client"),
-                               "block_key": block_key, "project": project, "removed": removed}
-                token = self._ledger_add(action_id, spec, undo_target, server, f"{path}::{server}")
-                self._audit(action_id, {"path": path, "server": server, "project": project}, "ok")
-                return {"ok": True, "undo_token": token,
-                        "result": f"Quarantined MCP server {server} (removed from "
-                                  f"{os.path.basename(path)}, reversible)", "status": self.status()}
-        return {"ok": False, "error": f"MCP server '{server}' not found in {os.path.basename(path)}"}
-
-    def _act_mcp_pin(self, action_id, spec, target, data, path, server):
-        """pin_mcp: rewrite the one argument that names the package so the launcher fetches the checked
-        version; the original argument list is kept in the ledger. unpin_mcp: put it back, but only while
-        the entry still holds exactly what the pin wrote, so a later hand edit is never overwritten."""
-        match = f"{path}::{server}::pin"
-        found = None
-        for container, project in self._mcp_blocks(data):
-            if isinstance(container.get(server), dict):
-                found = (container, project)
-                break
-        if not found:
-            return {"ok": False, "error": f"MCP server '{server}' not found in {os.path.basename(path)}"}
-        sdef = found[0][server]
-        if action_id == "unpin_mcp":
-            # The arguments to restore come only from this agent's own ledger, never from the request,
-            # so no caller (local or remote) can write arbitrary arguments into a config this way.
-            saved = None
-            with self.lock:
-                for e in self.ledger.values():
-                    if e.get("kind") == "ai-mcp" and e.get("action") == "pin_mcp" and e.get("match") == match:
-                        saved = dict(e.get("target") or {})
-                        break
-            if not saved or not isinstance(saved.get("orig_args"), list):
-                return {"ok": False, "error": "no saved pin to undo for this server"}
-            if sdef.get("args") != saved.get("pinned_args"):
-                return {"ok": False, "error": "the server's arguments changed after the pin; left as they are"}
-            sdef["args"] = list(saved["orig_args"])
-            if not self._write_json(path, data):
-                return {"ok": False, "error": "could not write the MCP config back"}
-            self._ledger_remove_match("ai-mcp", match)
-            self._audit(action_id, {"path": path, "server": server}, "ok")
-            return {"ok": True, "result": f"Unpinned MCP server {server}", "status": self.status()}
-        new_args, old, new = sc_pin_args(sdef, target.get("version"))
-        if new_args is None:
-            return {"ok": False, "error": f"cannot pin {server}: {old}"}
-        orig = list(sdef.get("args") or [])
-        sdef["args"] = new_args
-        if not self._write_json(path, data):
-            return {"ok": False, "error": "could not write the MCP config"}
-        undo_target = {"path": path, "server": server, "client": target.get("client"),
-                       "version": target.get("version"), "orig_args": orig, "pinned_args": new_args}
-        token = self._ledger_add(action_id, spec, undo_target, server, match)
-        self._audit(action_id, {"path": path, "server": server, "from": old, "to": new}, "ok")
+    def _mcp_quarantine(self, spec, target, path, server, block_key, project, sources):
+        def change(data):
+            got = mcp_pick(data, server, block_key, project)
+            if not got:
+                raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
+            return {"path": path, "server": server, "client": target.get("client"), "block_key": got[1],
+                    "project": got[2], "removed": got[0].pop(server)}
+        saved, token = mcp_config_edit(path, change, sources, self._mcp_begin("quarantine_mcp", spec),
+                                       self._ledger_abort)
+        self._ledger_commit(token)
+        self._audit("quarantine_mcp", self._mcp_public(saved), "ok")
         return {"ok": True, "undo_token": token,
-                "result": f"Pinned MCP server {server}: {old} → {new} (reversible)", "status": self.status()}
+                "result": f"Quarantined MCP server {server} (removed from "
+                          f"{os.path.basename(path)}, reversible)", "status": self.status()}
+
+    def _mcp_restore(self, spec, target, path, server, block_key, project, sources):
+        # The definition to put back comes only from this agent's own ledger, never from the request, so no
+        # caller (local or remote) can write a server of its choosing into a config this way.
+        saved = self._mcp_saved("quarantine_mcp", path, server, block_key, project, target.get("token"))
+        if not saved or not isinstance(saved[0][1].get("removed"), dict):
+            return {"ok": False, "error": "no saved MCP definition to restore"}
+        was = saved[0][1]
+        block_key, project = was.get("block_key") or "mcpServers", was.get("project") or None
+
+        def change(data):
+            hold = data
+            if project:
+                for k in ("projects", project):
+                    hold = hold.setdefault(k, {})
+                    if not isinstance(hold, dict):
+                        raise MCPConfigError("restore target is not a server map")
+            servers = hold.setdefault(block_key, {})
+            if not isinstance(servers, dict):
+                raise MCPConfigError("restore target is not a server map")
+            if server in servers:
+                if servers[server] == was["removed"]:
+                    return None                         # already back: only the record is left to clear
+                raise MCPConfigError("a server named '%s' is in this config again; left as it is" % server)
+            servers[server] = was["removed"]
+            return was
+        mcp_config_edit(path, change, sources)
+        self._ledger_drop([t for t, _ in saved])
+        self._audit("restore_mcp", self._mcp_public(was), "ok")
+        return {"ok": True, "result": f"Restored MCP server {server}", "status": self.status()}
+
+    def _mcp_pin(self, spec, target, path, server, block_key, project, sources):
+        """Rewrite the one argument that names the package so the launcher fetches the checked version; the
+        original argument list is kept in the ledger."""
+        def change(data):
+            got = mcp_pick(data, server, block_key, project)
+            if not got or not isinstance(got[0][server], dict):
+                raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
+            sdef = got[0][server]
+            new_args, old, new = sc_pin_args(sdef, target.get("version"))
+            if new_args is None:
+                raise MCPConfigError("cannot pin %s: %s" % (server, old))
+            saved = {"path": path, "server": server, "client": target.get("client"), "block_key": got[1],
+                     "project": got[2], "version": target.get("version"), "orig_args": list(sdef.get("args") or []),
+                     "pinned_args": new_args, "from": old, "to": new}
+            sdef["args"] = new_args
+            return saved
+        saved, token = mcp_config_edit(path, change, sources, self._mcp_begin("pin_mcp", spec),
+                                       self._ledger_abort)
+        self._ledger_commit(token)
+        self._audit("pin_mcp", dict(self._mcp_public(saved), **{"from": saved["from"], "to": saved["to"]}), "ok")
+        return {"ok": True, "undo_token": token, "result": f"Pinned MCP server {server}: {saved['from']} → "
+                f"{saved['to']} (reversible)", "status": self.status()}
+
+    def _mcp_unpin(self, spec, target, path, server, block_key, project, sources):
+        """Put the original arguments back, from this agent's own ledger and only while the entry still holds
+        exactly what the pin wrote, so a later hand edit is never overwritten."""
+        saved = [x for x in self._mcp_saved("pin_mcp", path, server, block_key, project, target.get("token"))
+                 if isinstance(x[1].get("orig_args"), list)]
+        if not saved:
+            return {"ok": False, "error": "no saved pin to undo for this server"}
+        was = saved[0][1]
+
+        def change(data):
+            got = mcp_pick(data, server, was.get("block_key") or "mcpServers", was.get("project"))
+            if not got or not isinstance(got[0][server], dict):
+                raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
+            sdef = got[0][server]
+            if sdef.get("args") == was["orig_args"]:
+                return None                             # already back: only the record is left to clear
+            if sdef.get("args") != was.get("pinned_args"):
+                raise MCPConfigError("the server's arguments changed after the pin; left as they are")
+            sdef["args"] = list(was["orig_args"])
+            return was
+        mcp_config_edit(path, change, sources)
+        self._ledger_drop([saved[0][0]])
+        self._audit("unpin_mcp", self._mcp_public(was), "ok")
+        return {"ok": True, "result": f"Unpinned MCP server {server}", "status": self.status()}
 
     @staticmethod
-    def _write_json(path, data):
-        """Atomically rewrite a config file, preserving mode. Pretty-printed (2-space) because the
-        AI tools that own these files write them that way, so the diff stays minimal and readable."""
-        try:
+    def _mcp_public(target):
+        """What may be shown or logged about a saved MCP edit. The saved definition and argument lists can hold
+        tokens, so they stay in the ledger file."""
+        return {k: target.get(k) for k in ("path", "server", "client", "block_key", "project", "version")
+                if target.get(k) is not None}
+
+    def _mcp_begin(self, action_id, spec):
+        """The write-ahead step of an MCP edit: the undo is on disk before the config changes."""
+        def begin(saved):
+            match = mcp_entry_id(saved["path"], saved["block_key"], saved["project"], saved["server"],
+                                 *(["pin"] if action_id == "pin_mcp" else []))
+            token = uuid.uuid4().hex[:12]
+            with self.lock:
+                self.ledger[token] = {"token": token, "action": action_id, "label": spec["label"],
+                                      "undo": spec.get("undo"), "kind": spec["kind"], "target": saved,
+                                      "match": match, "name": saved["server"], "since": round(time.time(), 3),
+                                      "pending": True}
+                if self._save_ledger():
+                    return token
+                self.ledger.pop(token, None)
+            raise MCPConfigError("could not save the undo record, so the config was not changed (check disk "
+                                 "space and permissions on the agent folder)")
+        return begin
+
+    def _ledger_commit(self, token):
+        """The edit landed: the entry is now an active containment, with this command's receipt."""
+        with self.lock:
+            if token in self.ledger:
+                self.ledger[token].pop("pending", None)
+                self._receipt_locked("add", token)
+                self._save_ledger()
+
+    def _ledger_abort(self, token):
+        with self.lock:
+            if self.ledger.pop(token, None) is not None:
+                self._save_ledger()
+
+    def _ledger_drop(self, tokens):
+        """The undo landed: forget these entries."""
+        with self.lock:
+            gone = [t for t in tokens if self.ledger.pop(t, None) is not None]
+            receipt = self._receipt_locked("remove")
+            if gone or receipt:
+                self._save_ledger()
+
+    def _mcp_settle_ledger(self):
+        """At start: give MCP entries saved by older versions their full identity, and settle edits a previous
+        run did not finish. An undo record whose edit reached the config is kept; one whose edit did not is
+        dropped."""
+        changed = False
+        for token, e in list(self.ledger.items()):
+            t = e.get("target") if isinstance(e, dict) and e.get("kind") == "ai-mcp" else None
+            if not isinstance(t, dict):
+                continue
+            pin = e.get("action") == "pin_mcp"
+            match = mcp_entry_id(t.get("path"), t.get("block_key"), t.get("project"), t.get("server"),
+                                 *(["pin"] if pin else []))
+            if e.get("match") != match:
+                e["match"], changed = match, True
+            if not e.get("pending"):
+                continue
             try:
-                mode = os.stat(path).st_mode & 0o777
-            except OSError:
-                mode = 0o600
-            tmp = path + ".scouter.tmp"
-            with open(tmp, "w") as fh:
-                json.dump(data, fh, indent=2)
-                fh.write("\n")
-            os.chmod(tmp, mode)
-            os.replace(tmp, path)
-            return True
-        except OSError:
-            return False
+                f = _MCPConfigFile(str(t.get("path")), self._mcp_config_sources(t.get("path")))
+                try:
+                    got = mcp_pick(_mcp_parse(f.read()[0]), t.get("server"), t.get("block_key") or "mcpServers",
+                                   t.get("project"))
+                finally:
+                    f.close()
+            except (MCPConfigError, OSError):
+                continue                                # unreadable now: keep the record and look again next start
+            now = got[0][t["server"]] if got else None
+            landed = (isinstance(now, dict) and now.get("args") == t.get("pinned_args")) if pin \
+                else now != t.get("removed")
+            changed = True
+            if landed:
+                e.pop("pending", None)
+            else:
+                self.ledger.pop(token, None)
+        if changed:
+            self._save_ledger()
 
     # ---- Velociraptor-backed actions (headless `velociraptor query`) ----
     def _act_vr(self, action_id, spec, target):
@@ -37412,7 +38542,8 @@ def make_handler(cache):
                 elif isinstance(payload, dict) and isinstance(payload.get("policy"), dict):
                     # Phase 4: allowlist / mode / auto-pin / cool-down, set here or pushed by a managing server
                     src = "mesh" if getattr(self, "_mesh_write", False) else "local"
-                    res = sc.set_policy(payload["policy"], source=src)
+                    res = sc.set_policy(payload["policy"], source=src,
+                                        by=(payload.get("by") if src == "mesh" else "local console"))
                     ais = getattr(cache, "ai_surface", None)
                     if res.get("ok") and ais is not None and hasattr(ais, "rescan"):
                         ais.rescan()                 # apply it now, not at the next scheduled pass

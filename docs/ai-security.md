@@ -109,9 +109,11 @@ as files; git itself is never run, because a repository's config can make git ru
   certificate from the same issuer isn't a change.
 - **Lookups** (on by default) ask public registries for a version's publish time and provenance
   (npm, PyPI), ask the MCP Registry for trusted publishers' names, and read a remote server's
-  certificate. They send a public package name and version, or a host name, and nothing else. A
-  package installed from a private registry or a custom index is never looked up. Lookups pause while the host is isolated, and
-  `--no-supply-chain-lookups` turns them off.
+  certificate. They send a public package name and version, or a host name, and nothing else. An
+  installed package is looked up only when a lock file or the package manager's cache shows that it came
+  from npm or PyPI, and no registry setting that applies to it (project, folders above it, home, system,
+  environment or install command) points anywhere else. Otherwise its name stays on the host. Lookups
+  pause while the host is isolated, and `--no-supply-chain-lookups` turns them off.
 
 **Provenance and trust.** For a public npm or PyPI package, lookups also read whether the version
 was published with a signed provenance attestation (npm's Sigstore attestations, PyPI's PEP 740), who
@@ -123,7 +125,7 @@ PyPI release with no wheel). Each server gets a trust label:
 | verified | Published with a signed provenance attestation |
 | new | No attestation, and younger than the cool-down |
 | established | No attestation, older than the cool-down |
-| unknown | Not looked up (lookups off, a private registry, or not a package) |
+| unknown | Not looked up (lookups off, a private or unknown registry, or not a package) |
 
 A version's facts never change once published, so each is looked up once and kept.
 
@@ -153,7 +155,9 @@ in `mcp-supply-chain.json`; raw server definitions, which can hold tokens in the
 used in memory and never written down. `/api/mcp-supply-chain` returns the settings and counts; the
 per-server detail rides on `/api/ai-surface`, with scan results as counts and file locations only.
 The code excerpts behind each match are served by `/api/mcp-supply-chain/scan` to the local console
-alone; a managing server can't fetch it.
+alone; a managing server can't fetch it. What a managing server does get is a fixed list of fields,
+without project folders, config paths or install commands. It names servers by references that only this
+host can resolve.
 
 ### When an agent does something dangerous
 
@@ -199,7 +203,10 @@ AI findings use the same reversible, posture-gated response ladder as everything
 [Automatic response](response.md)):
 
 - **Quarantine an MCP server:** `quarantine_mcp` removes one server entry from its config file and
-  leaves everything else alone. The removed definition is kept so `restore_mcp` puts it back exactly.
+  leaves everything else alone, including an edit its client makes at the same moment. The file keeps
+  its owner and permissions. The removed definition is kept on this host only, so `restore_mcp` can put
+  it back exactly. When the same server name appears in several projects, only the one you picked
+  changes.
 - **Quarantine a tampered instruction file** with the ordinary file quarantine.
 - **Block a destination** an agent shouldn't reach with `block_ip`.
 

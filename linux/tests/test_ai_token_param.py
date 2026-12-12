@@ -4,24 +4,36 @@
 OpenAI's newer models (o-series, GPT-5 and later) answer `max_tokens` with a 400 and want
 `max_completion_tokens`; most other OpenAI-compatible servers only know `max_tokens`. A fake provider on
 loopback plays each side, so these tests pin: the retry with the other parameter, remembering what
-worked, surfacing the provider's own error text (with the key scrubbed), not retrying unrelated 400s,
+worked, explaining a failed call in our own words (never the provider's text, which can quote the key), not retrying unrelated 400s,
 and a reasoning model that spends its whole budget before answering.
 
 Never touches the keyring or the real audit log: secrets use a temporary file store, the key is stubbed,
 and every file is temporary.
 """
+import base64
 import json
 import os
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import agent  # noqa: E402
 
-FAKE_KEY = "sk-test-0123456789abcdef"
+FAKE_KEY = "sk-test/0123+456789=abcdef"          # characters that look different once encoded
+
+
+def key_forms(key):
+    """The dummy key as a provider might quote it: literal, encoded, and partly hidden."""
+    b64 = base64.b64encode(("Bearer " + key).encode()).decode()
+    return {"literal": key, "url": urllib.parse.quote(key, safe=""), "url twice": urllib.parse.quote(
+        urllib.parse.quote(key, safe=""), safe=""), "json": key.replace("/", "\\/"), "base64": b64,
+        "hex": key.encode().hex(), "html": key.replace("+", "&#43;"), "first part": key[:12] + "************",
+        "last part": "****" + key[-8:], "spaced": " ".join(key)}
 
 
 class FakeProvider(BaseHTTPRequestHandler):
@@ -60,6 +72,8 @@ class FakeProvider(BaseHTTPRequestHandler):
                                               "type": "invalid_request_error", "param": "model"}})
         if mode == "echo-key":
             return self._send(401, {"error": {"message": "Incorrect API key provided: " + FAKE_KEY}})
+        if isinstance(mode, tuple):                         # (status, body)
+            return self._send(*mode)
         if mode == "reasoning-empty":
             return self._send(200, {"choices": [{"message": {"role": "assistant", "content": ""},
                                                  "finish_reason": "length"}]})
@@ -119,19 +133,53 @@ class TokenParamBase(unittest.TestCase):
         r = self.chat()
         self.assertFalse(r["ok"])
         self.assertEqual(len(FakeProvider.seen), 1)
-        self.assertEqual(r["error"], "model API error 400: Invalid model 'ChatGPT Sol 6.2'.")
+        self.assertEqual(r["error"], "model API error 400: the provider rejected the request (invalid_request_error: model)")
         with open(self.ai.audit_file) as fh:
-            self.assertIn("Invalid model", fh.read())
+            self.assertIn("invalid_request_error: model", fh.read())
 
-    def test_provider_error_never_echoes_the_key(self):
-        FakeProvider.mode = "echo-key"
-        r = self.chat()
-        self.assertFalse(r["ok"])
-        self.assertIn("401", r["error"])
-        self.assertNotIn(FAKE_KEY, r["error"])
-        self.assertIn("[key]", r["error"])
-        with open(self.ai.audit_file) as fh:
-            self.assertNotIn(FAKE_KEY, fh.read())
+    def test_nothing_the_provider_wrote_is_repeated(self):
+        """1.18 follow-up review, finding 7: a key can come back encoded or partly hidden, so no free text is
+        kept at all. Every place a provider can put text is tried with every form of the key."""
+        tail = FAKE_KEY[-8:]
+        for name, form in key_forms(FAKE_KEY).items():
+            bodies = [(401, {"error": {"message": "Incorrect API key provided: " + form, "code": form, "type": form,
+                                       "param": form}}),
+                      (400, {"error": form}), (403, {"message": form}), (500, {"detail": [form]}), (418, [form]), (400, form),
+                      (200, {"unexpected": form}), (200, {"choices": [{"text": form}]})]
+            for mode in bodies:
+                with self.subTest(form=name, status=mode[0]):
+                    FakeProvider.mode = mode
+                    r = self.chat()
+                    self.assertFalse(r["ok"])
+                    with open(self.ai.audit_file) as fh:
+                        said = r["error"] + fh.read()
+                    for bad in (FAKE_KEY, form, tail, FAKE_KEY[:12]):
+                        self.assertNotIn(bad, said)
+
+    def test_known_codes_are_named_and_others_are_not(self):
+        f = agent.ai_provider_error
+        self.assertEqual(f(401, '{"error": {"code": "invalid_api_key"}}'),
+                         "the provider did not accept the API key (invalid_api_key)")
+        self.assertEqual(f(400, '{"error": {"code": "unsupported_parameter", "param": "temperature"}}'),
+                         "the provider rejected the request (unsupported_parameter: temperature)")
+        self.assertEqual(f(429, '{"type": "error", "error": {"type": "rate_limit_error"}}'),
+                         "rate limited, or out of quota (rate_limit_error)")
+        self.assertEqual(f(599, "<html>oops</html>"), "the provider had an internal error")
+        self.assertEqual(f(None, None), "the provider refused the request")
+        self.assertEqual(f(400, "[" * 100000), "the provider rejected the request")
+        self.assertEqual(f(400, '{"error": {"code": "new_code_we_do_not_know", "param": "secret_param"}}'),
+                         "the provider rejected the request")
+
+    def test_transport_errors_are_in_our_own_words(self):
+        f = agent.ai_transport_error
+        url = "https://user:%s@models.example/v1" % FAKE_KEY
+        for e, want in ((TimeoutError(url), "timed out"), (ConnectionRefusedError(61, url), "the connection was refused"),
+                        (OSError(url), "the connection failed"), (RuntimeError(url), "RuntimeError"),
+                        (ValueError("unknown url type: " + url), "the answer was not valid JSON, or the address is not valid")):
+            self.assertEqual(f(e), want)
+            wrapped = urllib.error.URLError(e)
+            self.assertEqual(f(wrapped), want)
+            self.assertNotIn(FAKE_KEY, f(wrapped))
 
     def test_budget_spent_on_reasoning(self):
         FakeProvider.mode = "reasoning-empty"

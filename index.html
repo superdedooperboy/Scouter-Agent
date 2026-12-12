@@ -3808,9 +3808,11 @@ function aiPkgToggle(){
     h+=sub('Installs and updates');
     h+=(d.events||[]).length?tbl(['When','Package','Change','By','Published','Folder'],d.events.slice(0,40).map(e=>{
         const age=e.age_hours!=null?(e.age_hours<48?Math.round(e.age_hours)+' h before':Math.round(e.age_hours/24)+' days before'):'—';
+        const why=e.age_hours!=null?'':e.origin==='private'?'This package or project uses a registry of its own, so its name was not sent to the public one.'
+          :e.origin==='unknown'?'Nothing on this host shows that this package came from the public registry, so its name was not sent there.':'';
         return '<tr><td style="white-space:nowrap">'+esc(ago(e.ts))+'</td><td><code>'+esc(e.name+'@'+e.version)+'</code></td><td>'+esc(e.kind==='updated'?('from '+(e.from||'?')):'added')+'</td>'+
           '<td'+(e.cmd?(' title="'+esc(e.cmd)+'"'):'')+'>'+(e.by?aiChip(e.by,'var(--sev-medium)'):'<span class="hint">'+(e.cmd?'a person or script':'unknown')+'</span>')+'</td>'+
-          '<td>'+(e.young?aiChip(age,'var(--sev-high)'):'<span class="hint">'+esc(age)+'</span>')+'</td><td class="hint" style="word-break:break-all">'+esc(e.root)+'</td></tr>'; }))
+          '<td>'+(e.young?aiChip(age,'var(--sev-high)'):'<span class="hint"'+(why?(' title="'+esc(why)+'"'):'')+'>'+esc(why?'not looked up':age)+'</span>')+'</td><td class="hint" style="word-break:break-all">'+esc(e.root)+'</td></tr>'; }))
       :'<div class="hint">No installs or updates seen since the first survey.</div>';
     h+=sub('Cloned tools');
     h+=(d.repos||[]).length?tbl(['Folder','Origin','Commit','Last change'],d.repos.map(r=>{
@@ -4046,7 +4048,8 @@ function aiSurfDraw(){
        const detail = s.transport==='remote' ? ('host: '+esc(s.url_host||'—'))
                       : (s.package ? ('pkg: '+esc(s.package)) : ('cmd: '+esc(s.command||'—')));
        const envk=(s.env_keys||[]).length?('<span class="hint" title="'+esc((s.env_keys||[]).join(', '))+'">'+(s.env_keys.length)+' env key'+(s.env_keys.length>1?'s':'')+'</span>'):'<span class="hint">—</span>';
-       return '<td>'+esc(s.name)+'</td><td>'+esc(s.client||'')+'</td><td>'+esc(s.transport||'')+'</td><td class="hint">'+detail+'</td><td>'+aiSupplyCode(s.supply)+'</td><td>'+envk+'</td><td>'+(flags.join(' ')||'')+'</td>';
+       const proj=s.project?(' <span class="hint" title="'+esc(s.project)+'">in '+esc(String(s.project).split('/').filter(Boolean).pop()||s.project)+'</span>'):'';
+       return '<td>'+esc(s.name)+proj+'</td><td>'+esc(s.client||'')+'</td><td>'+esc(s.transport||'')+'</td><td class="hint">'+detail+'</td><td>'+aiSupplyCode(s.supply)+'</td><td>'+envk+'</td><td>'+(flags.join(' ')||'')+'</td>';
      }, ['Server','Client','Transport','Detail','Code','Env',''], aiSupplyBar(d.supply_chain));
   // --- Packages and cloned tools (MCP supply chain, part 5) ---
   h+=aiPkgSection(d.supply_chain&&d.supply_chain.packages);
@@ -8831,7 +8834,9 @@ function respTarget(type,det){
   if(type==='file'||type==='download'||type==='ai-context') return det.path?{path:det.path}:null;
   // an untrusted MCP server entry — reversibly removable from its config (Phase 6 config-quarantine)
   // a version that was checked and is not yet pinned exactly lets it be pinned (pin_mcp) instead
+  // two projects in one config can each have a server by this name: block_key and project say which entry
   if(type==='ai-mcp')  return (det.path&&det.server)?Object.assign({path:det.path,server:det.server,client:det.client},
+                         det.block_key?{block_key:det.block_key}:{}, det.project?{project:det.project}:{},
                          (det.version&&det.pinned!=='exact')?{version:det.version}:{}):null;
   if(type==='job')     return (det.path&&/\.plist$/.test(det.path))?{path:det.path}:null;
   return null;
@@ -8851,7 +8856,8 @@ function respActiveFor(type,target){     // is this artifact currently contained
     if(e.kind==='process') return type==='process' && String(e.match)===String(target.pid);
     if(e.kind==='network') return type==='remote' && String(e.match)===String(target.ip);
     if(e.kind==='file')    return (type==='file'||type==='download'||type==='ai-context') && e.match===target.path;
-    if(e.kind==='ai-mcp')  return type==='ai-mcp' && (e.match===(target.path+'::'+target.server)||e.match===(target.path+'::'+target.server+'::pin'));
+    if(e.kind==='ai-mcp'){ const t=e.target||{}; return type==='ai-mcp' && (t.path===target.path||(t.sources||[]).includes(target.path)) && t.server===target.server &&
+                             (t.block_key||'mcpServers')===(target.block_key||'mcpServers') && (t.project||'')===(target.project||''); }
     if(e.kind==='launchd') return type==='job' && e.match===target.path;
     return false;
   })||null;

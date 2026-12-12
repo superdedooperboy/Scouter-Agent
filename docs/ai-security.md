@@ -110,8 +110,8 @@ as files; git itself is never run, because a repository's config can make git ru
 - **Lookups** (on by default) ask public registries for a version's publish time and provenance
   (npm, PyPI), ask the MCP Registry for trusted publishers' names, and read a remote server's
   certificate. They send a public package name and version, or a host name, and nothing else. An
-  installed package is looked up only when a lock file or the package manager's cache shows that it came
-  from npm or PyPI, and no registry setting that applies to it (project, folders above it, home, system,
+  installed package is looked up only when a lock file, or the downloaded file in the cache of npm, pip or
+  uv, shows that this exact version came from npm or PyPI, and no registry setting that applies to it (project, folders above it, home, system,
   environment or install command) points anywhere else. Otherwise its name stays on the host. Lookups
   pause while the host is isolated. The MCP policy turns them off, for one host or for a managed site, and
   `--no-supply-chain-lookups` keeps them off whatever the policy says.

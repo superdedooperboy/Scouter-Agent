@@ -353,7 +353,8 @@ agents, versioned independently.
   - An MCP allowlist, held on the endpoint and edited in the AI Surface (*Edit policy*) or pushed
     with `POST /api/mcp-supply-chain {"policy": {...}}`. One server per line: `npm:`, `pypi:`, `oci:`
     (by digest), `remote:` (by host) or `server:` (by name), with optional versions and hashes. A bad
-    line rejects the whole change. Each server is marked *approved*, *not on allowlist* or *version
+    line rejects the whole change, and so does one that would approve more than it says (`npm:pkg 1.2.3`,
+    `pypi:pkg==`). Each server is marked *approved*, *not on allowlist* or *version
     not approved*.
   - New finding *MCP server not on the allowlist* (T1195): low in advisory mode, medium in quarantine
     mode. In quarantine mode an armed host (Defensive or Counter) removes an unapproved server from
@@ -370,7 +371,7 @@ agents, versioned independently.
   - On a managed host the managing server is the authority, site by site, and the host opts into nothing.
     Each report names the policy the host runs, and the server sends its site's policy again when that
     differs: after the host was offline, enrolled late, changed sites or had its policy edited locally
-    (Mesh 0.7.93 or later).
+    (Mesh 0.7.94 or later).
   - The Linux console's response panel now offers the MCP actions (quarantine, restore, pin and
     unpin) on MCP findings, as the macOS console does.
 - **MCP supply-chain trust, part 5: the same checks beyond MCPs.** Both agents, on the endpoint,
@@ -477,7 +478,15 @@ agents, versioned independently.
 - **MCP actions change exactly the server you picked.** Both agents. `~/.claude.json` can hold a server of
   the same name at the top level and in several projects, and Scouter acted on the first one it found.
   Findings, actions and undo records now carry the config file, the server map, the project and the name.
-  A request that fits more than one entry is refused.
+  A request that fits more than one entry is refused. A pin made by an earlier 1.18 build, saved without its
+  project, is matched by the arguments it wrote; when several entries fit, the undo asks which one is meant.
+- **An action applies only to the MCP server it was decided about.** Both agents. A server replaced between the
+  check and the edit could be quarantined or pinned in place of the one that was checked. Findings and policy
+  actions now carry a digest of the definition, every attempt at the edit compares it, and a server that
+  changed is left alone and checked again at once.
+- **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client
+  wrote a removed server back, each repeat of the quarantine left its own undo record. After an undo, an older
+  record could make the policy remove the restored server again.
 - **A removed MCP server's definition stays on the host.** Both agents, since 1.14.0. The response status
   that a managing server can read included the undo record of a quarantined MCP server, with its
   environment variables and so any tokens in them. The record now stays in the agent's own file, which only
@@ -496,8 +505,9 @@ agents, versioned independently.
   new in 1.18, never released. The young-install check looked only at the home folder's and the system's
   registry settings. It now also reads the project's own settings and those of the folders above it, scoped
   registries, environment variables, and the registry flags of the install command. It also needs proof on
-  disk (a lock file or the package manager's cache) that this version came from npm or PyPI. Otherwise the
-  event says *not looked up* and why.
+  disk that this exact version came from npm or PyPI: a lock file, or the downloaded file itself in the
+  package manager's cache. A cached package listing doesn't count. Otherwise the event says *not looked up*
+  and why.
 - **A failed MCP policy action is tried again.** Both agents; new in 1.18, never released. One failed write
   kept a server that the policy rejects in place for good, and the same server could be picked for both
   quarantine and pinning. Quarantine now comes first, failures are retried with growing pauses, and an

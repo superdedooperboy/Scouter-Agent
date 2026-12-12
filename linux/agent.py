@@ -10765,6 +10765,15 @@ class MCPConfigConflict(MCPConfigError):
     """The config changed while it was being edited."""
 
 
+class MCPEntryChanged(MCPConfigError):
+    """The entry no longer holds the definition the decision was about."""
+
+
+class MCPEntryAmbiguous(MCPConfigError):
+    """Several entries fit; `choices` lists them as {"block_key", "project"}."""
+    choices = ()
+
+
 def mcp_blocks(data):
     """Yield (server map, its key, project) for every MCP server map in a parsed config: the top-level
     mcpServers / servers, then the per-project maps of ~/.claude.json."""
@@ -12869,7 +12878,7 @@ class MCPSupplyChain:
                 "client": rec.get("client"), "path": rec.get("source"), "scope": rec.get("scope"),
                 "block_key": rec.get("block_key") or "mcpServers", "project": rec.get("project"),
                 "ecosystem": s.get("ecosystem"), "package": s.get("name"), "version": s.get("version"),
-                "pinned": s.get("pinned"), "mcp_key": self.server_key(rec)}
+                "pinned": s.get("pinned"), "mcp_key": self.server_key(rec), "def": rec.get("def")}
         who = "%s (%s)" % (rec.get("name"), rec.get("client"))
 
         def add(suffix, label, score, mitre, text, extra, sev=None):
@@ -13546,7 +13555,7 @@ class MCPSupplyChain:
             if self.responder is None:
                 return False                        # still starting: ask again when the ledger can be read
             held = getattr(self.responder, "mcp_held", None)
-            if held is None or not held(action, target):
+            if held is None or not held(action, dict(target, **{"def": digest})):
                 was.update(outcome="reversed", reversed_ts=int(now))
                 return False
         return now >= float(was.get("retry_at") or 0)
@@ -13595,9 +13604,14 @@ class MCPSupplyChain:
             reason = ("MCP policy: auto-pin after its first clean resolution" if action == "pin_mcp"
                       else "MCP allowlist (quarantine mode): " + str(why or "not approved"))
             try:
-                res = r.act(action, target, confirm=True, auto=True, reason=reason)
+                # "def" is the definition this was decided about: the edit is refused when the entry holds
+                # another one by then, which the next pass judges on its own.
+                res = r.act(action, dict(target, **{"def": digest}), confirm=True, auto=True, reason=reason)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "error": str(e)[:120]}
+            if res.get("changed"):
+                self._policy_audit("auto-act", {"action": action, "target": target}, "changed-since-the-check")
+                continue
             with self.lock:
                 st = self.state["servers"].get(key)
                 if st is not None:
@@ -13745,7 +13759,7 @@ class MCPSupplyChain:
         base = {"source": "MCP runtime", "category": "ai-mcp", "server": name, "client": rec.get("client"),
                 "path": rec.get("source"), "scope": rec.get("scope"), "ecosystem": s.get("ecosystem"),
                 "block_key": rec.get("block_key") or "mcpServers", "project": rec.get("project"),
-                "package": s.get("name"), "version": s.get("version"), "mcp_key": key,
+                "package": s.get("name"), "version": s.get("version"), "mcp_key": key, "def": rec.get("def"),
                 "owner_pid": roots[0] if roots else None, "server_pids": list(roots)[:8]}
 
         def add(kind, item, label, score, mitre, text, extra, first):
@@ -14082,11 +14096,15 @@ _SC_ALLOW_ID_RE = re.compile(r"^[A-Za-z0-9@/._:+~-]{1,214}$")
 
 
 def sc_def_digest(sdef):
-    """Identifies how a server is started, so a policy decision about one definition isn't applied to another
-    one under the same name. A digest only: arguments can hold tokens. Environment values are left out."""
+    """Identifies how a server is started, so a decision about one definition isn't applied to another one under
+    the same name. A digest only: arguments can hold tokens. Environment values are left out, except whether
+    they name a private registry; the variables' names are in it."""
     d = sdef if isinstance(sdef, dict) else {}
-    return hashlib.sha256(json.dumps([d.get(k) for k in ("command", "args", "url", "serverUrl", "type", "transport")],
-                                     sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+    env = _sc_map(d.get("env"))
+    return hashlib.sha256(json.dumps(
+        [d.get(k) for k in ("command", "args", "url", "serverUrl", "type", "transport", "cwd")]
+        + [sorted(map(str, env)), _sc_env_private("npm", env), _sc_env_private("pypi", env)],
+        sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
 
 def sc_pin_args(sdef, version):
@@ -14162,12 +14180,18 @@ def sc_allow_parse(items):
             if not line:
                 continue
             toks = line.split()
-            head, hashes = toks[0], [t.lower() for t in toks[1:] if t.lower().startswith("sha256:")]
+            head, hashes = toks[0], [t.lower() for t in toks[1:]]
+            if any(not t.startswith("sha256:") for t in hashes):       # 'npm:pkg 1.2.3' must not mean any version
+                errors.append("%s: only sha256:<hex> may follow the name" % line[:60])
+                continue
             if ":" not in head:
                 errors.append("%s: start with npm:, pypi:, oci:, remote: or server:" % head[:60])
                 continue
             eco, rest = head.split(":", 1)
             kind, ident, vers = _SC_ALLOW_KINDS.get(eco.lower()), rest, []
+            if kind in ("npm", "pypi") and rest[-1:] in ("@", "=", "|", ","):
+                errors.append("%s: a version is missing" % line[:60])
+                continue
             if kind == "npm":
                 n, ver = sc_npm_spec(rest)
                 ident, vers = (n or ""), [x for x in re.split(r"[|,]", ver or "") if x]
@@ -15105,22 +15129,37 @@ def sc_npm_public(home, name, version, project=None, root=None):
         if got is not None:
             return got
     for host in SC_NPM_PUBLIC_HOSTS:
-        # npm keeps each answer in a cache indexed by the sha-256 of the request address
-        for url in ("https://%s/%s/-/%s-%s.tgz" % (host, name, bare, version),
-                    "https://%s/%s" % (host, name.replace("/", "%2f"))):
-            h = hashlib.sha256(("make-fetch-happen:request-cache:" + url).encode("utf-8")).hexdigest()
-            if os.path.isfile(os.path.join(home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:])):
-                return True
-        for base in (os.path.join(home, "Library", "Caches", "pnpm"), os.path.join(home, ".cache", "pnpm")):
-            for d in sorted(glob.glob(os.path.join(glob.escape(base), "metadata*", host)))[:8]:
-                if os.path.isfile(os.path.join(d, *name.split("/")) + ".json"):
-                    return True
+        # npm keeps each answer in a cache indexed by the sha-256 of the request address. Only the tarball's
+        # counts: a cached package listing (npm's or pnpm's) shows that the name exists, not which version
+        # was installed from where.
+        url = "https://%s/%s/-/%s-%s.tgz" % (host, name, bare, version)
+        h = hashlib.sha256(("make-fetch-happen:request-cache:" + url).encode("utf-8")).hexdigest()
+        if os.path.isfile(os.path.join(home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:])):
+            return True
     return False
 
 
+def _sc_pip_listing(path):
+    """The text of one answer in pip's cache (kept as received, so usually gzip), or ""."""
+    f = _sc_open_regular(path)
+    if f is None:
+        return ""
+    try:
+        with f:
+            raw = f.read(SC_FETCH_CAP)
+        if raw[:2] == b"\x1f\x8b":
+            raw = zlib.decompressobj(31).decompress(raw, 2 * SC_FETCH_CAP)
+    except (OSError, zlib.error):
+        return ""
+    return raw.decode("utf-8", "replace")
+
+
 def sc_py_public(home, name, version, project=None, site=None):
-    """Proof on disk that this Python distribution came from PyPI."""
-    norm = sc_norm_py(name)
+    """Proof on disk that this version of a Python distribution came from PyPI. A cached package listing shows
+    only that the name exists there, so it counts when it leads to this version's own cached file."""
+    norm, version = sc_norm_py(name), str(version or "")
+    if not version:
+        return False
     if site:
         for d in glob.glob(os.path.join(glob.escape(site), "*.dist-info", "direct_url.json"))[:2000]:
             if sc_norm_py(os.path.basename(os.path.dirname(d))[:-len(".dist-info")].rsplit("-", 1)[0]) == norm:
@@ -15130,15 +15169,27 @@ def sc_py_public(home, name, version, project=None, site=None):
             got = _sc_lock_index(os.path.join(d, f)).get((norm, version))
             if got is not None:
                 return got
+    # uv files what it downloaded from PyPI under "pypi" (other indexes by hash), one entry for each wheel or
+    # sdist: [<name>-]<version>-<tags>. Its .msgpack entries are metadata, read without installing anything.
+    wheel = re.compile(r"(?:[a-z0-9_.-]+-)?%s-[^-]+-[^-]+-[^/]+$" % re.escape(version.replace("+", "_")), re.I)
     for base in (os.path.join(home, ".cache", "uv"), os.path.join(home, "Library", "Caches", "uv")):
-        for d in _sc_subdirs(base, limit=64):               # uv files PyPI answers under "pypi", others by hash
-            if re.match(r"(?:simple|wheels)-v\d+$", os.path.basename(d)) and \
-                    (os.path.isfile(os.path.join(d, "pypi", norm + ".rkyv")) or os.path.isdir(os.path.join(d, "pypi", norm))):
+        for d in _sc_subdirs(base, limit=64):
+            kind, at = os.path.basename(d).split("-v", 1)[0], os.path.join(d, "pypi", norm)
+            try:
+                names = os.listdir(at)[:2000] if kind in ("wheels", "sdists") else []
+            except OSError:
+                continue
+            if any(n == version if kind == "sdists" else not n.endswith(".msgpack") and wheel.match(n) for n in names):
                 return True
+    # pip indexes its cache by the sha-224 of the address, and the listing has each file's address.
+    file_url = re.compile(r"https://files\.pythonhosted\.org/[^\"'#\s<>\\]*/%s-%s(?:-[^\"'#\s<>\\/]+\.whl|\.tar\.gz|\.zip)" % (
+        "[-_.]+".join(re.escape(x) for x in norm.split("-")), re.escape(version)), re.I)
     h = hashlib.sha224(("https://pypi.org/simple/%s/" % norm).encode("utf-8")).hexdigest()
     for base in (os.path.join(home, "Library", "Caches", "pip"), os.path.join(home, ".cache", "pip")):
-        for d in ("http-v2", "http"):                       # pip indexes its cache by the sha-224 of the address
-            if os.path.isfile(os.path.join(base, d, *h[:5], h)):
+        top = os.path.join(base, "http-v2")
+        for url in set(file_url.findall(_sc_pip_listing(os.path.join(top, *h[:5], h + ".body")))):
+            u = hashlib.sha224(url.encode("utf-8")).hexdigest()
+            if os.path.isfile(os.path.join(top, *u[:5], u)):
                 return True
     return False
 
@@ -15268,7 +15319,7 @@ class AISurfaceCollector:
         ref = refs[0]
         return {"mcp_path": ref.get("path"), "mcp_server": ref.get("server"),
                 "mcp_client": ref.get("client", ""), "mcp_block_key": ref.get("block_key"),
-                "mcp_project": ref.get("project")}
+                "mcp_project": ref.get("project"), "mcp_def": ref.get("def")}
 
     @staticmethod
     def _nhi_admin_ish(r):
@@ -15304,7 +15355,8 @@ class AISurfaceCollector:
                 # identity can offer a reversible quarantine of the exact server that uses it.
                 if s.get("source") and s.get("name"):
                     ref = {"path": s["source"], "server": s["name"], "client": s.get("client", ""),
-                           "block_key": s.get("block_key") or "mcpServers", "project": s.get("project")}
+                           "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
+                           "def": s.get("def")}
                     if ref not in rec["mcp_refs"]:
                         rec["mcp_refs"].append(ref)
         try:
@@ -15664,7 +15716,7 @@ class AISurfaceCollector:
                     if not isinstance(sdef, dict):
                         continue
                     rec = self._mcp_record(sname, sdef, client, scope, path, writable)
-                    rec["block_key"], rec["project"] = block_key, project
+                    rec["block_key"], rec["project"], rec["def"] = block_key, project, sc_def_digest(sdef)
                     servers.append(rec)
                     if raw is not None:
                         raw.append((rec, sdef))   # in memory for this scan only (args/env can hold tokens)
@@ -15917,7 +15969,7 @@ class AISurfaceCollector:
                     {"category": "ai-mcp", "finding": "remote-mcp", "server": s["name"],
                      "client": s["client"], "url_host": s["url_host"], "env_keys": s["env_keys"],
                      "scope": s["scope"], "path": s["source"],
-                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"), "def": s.get("def"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
             elif s["fetched"]:
@@ -15930,7 +15982,7 @@ class AISurfaceCollector:
                     {"category": "ai-mcp", "finding": "npx-fetched-mcp", "server": s["name"],
                      "client": s["client"], "command": s["command"], "package": s["package"],
                      "env_keys": s["env_keys"], "scope": s["scope"], "path": s["source"],
-                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"), "def": s.get("def"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
             # (1.15) F-offensive-MCP: a server wrapping attack tooling is its own high exposure (see macOS).
@@ -15950,7 +16002,7 @@ class AISurfaceCollector:
                      "transport": s["transport"], "url_host": s["url_host"],
                      "offensive_tokens": s.get("offensive_tokens") or [], "scope": s["scope"],
                      "path": s["source"], "allowlisted": pentest_host,
-                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"),
+                     "block_key": s.get("block_key") or "mcpServers", "project": s.get("project"), "def": s.get("def"),
                      "new_since_baseline": s.get("new_since_baseline", False)})
                 items[n["id"]] = n
         # F3: local runtime reachable off-loopback
@@ -27847,6 +27899,8 @@ def _mcp_node_target(d, prefix=""):
     out = {k: d.get(prefix + k) for k in ("path", "server", "client")}
     if d.get(prefix + "block_key"):
         out["block_key"], out["project"] = d[prefix + "block_key"], d.get(prefix + "project")
+    if d.get(prefix + "def"):
+        out["def"] = d[prefix + "def"]      # the definition the finding is about: an edit checks it is still there
     return out
 
 
@@ -32798,7 +32852,7 @@ class Responder:
             if (n.get("triage") or {}).get("status") == "closed":
                 continue
             nid = n.get("id")
-            sig = f"{nid}|{rec['action']}"
+            sig = f"{nid}|{rec['action']}|{(rec['target'] or {}).get('def') or ''}"
             with self.lock:
                 if sig in self._auto_seen:
                     continue
@@ -32811,6 +32865,9 @@ class Responder:
                 if ok:
                     self._note_breaker()
                     self._notify_auto(n, rec, res)
+                elif res.get("changed"):
+                    with self.lock:
+                        self._auto_seen.discard(sig)    # the entry holds something else now; look again
                 self._auto_record(n, rec, executed=ok, result=res.get("result") or res.get("error"))
                 self._audit("auto-act", {"node": nid, "action": rec["action"],
                                          "target": rec["target"], "severity": n.get("severity")},
@@ -33114,7 +33171,9 @@ class Responder:
             return {"ok": False, "error": "no handler for this action"}
         return handler(action_id, spec, target)
 
-    def undo(self, token):
+    def undo(self, token, entry_at=None):
+        """Reverse one containment. entry_at ({"block_key", "project"}) says which config entry is meant when a
+        pin from an older version fits several; for anything else it changes nothing."""
         with self.lock:
             entry = self.ledger.get(token)
         if not entry:
@@ -33123,7 +33182,10 @@ class Responder:
         if not spec:
             return {"ok": False, "error": "nothing to undo"}
         # Releasing your own containment is always allowed (bypasses the mode gate).
-        res = self._dispatch(entry["undo"], spec, dict(entry.get("target") or {}, token=token))
+        target = dict(entry.get("target") or {}, token=token)
+        if entry.get("kind") == "ai-mcp" and not target.get("block_key") and isinstance(entry_at, dict):
+            target.update({k: entry_at.get(k) for k in ("block_key", "project")})
+        res = self._dispatch(entry["undo"], spec, target)
         if res.get("ok"):
             self._ledger_remove(token)
         return res
@@ -33543,8 +33605,10 @@ class Responder:
 
     @staticmethod
     def _mcp_same(target, path, server, block_key, project):
-        """Does a ledger entry's saved target name this entry? Without a block_key any map with that name
-        fits (targets saved before entries had an identity)."""
+        """Does a ledger entry's saved target name this entry? Without a block_key on either side any map with
+        that name fits (pins saved before entries had an identity, see _mcp_place)."""
+        if "orig_args" in target and not target.get("block_key"):
+            return target.get("path") == path and target.get("server") == server
         return (target.get("path") == path and target.get("server") == server
                 and (not block_key or ((target.get("block_key") or "mcpServers") == block_key
                                        and (target.get("project") or None) == (project or None)))
@@ -33560,19 +33624,58 @@ class Responder:
                    and self._mcp_same(e.get("target") or {}, path, server, block_key, project)]
         got.sort(key=lambda x: -float(x[1].get("since") or 0))
         out = [(t, dict(e.get("target") or {})) for t, e in got]
-        if len({(x.get("block_key") or "mcpServers", x.get("project") or None) for _, x in out}) > 1:
+        known = [x for _, x in out if x.get("block_key") or "removed" in x]
+        if len({(x.get("block_key") or "mcpServers", x.get("project") or None) for x in known}) > 1 \
+                or (known and len(known) < len(out) and not block_key):
             raise MCPConfigError("several entries named '%s' were changed in this config; say which project "
                                  "or server map" % server)
         return out
 
     def mcp_held(self, action, target):
-        """True while this agent holds the undo record of that edit, i.e. nobody has reversed it."""
-        path = os.path.realpath(str(target.get("path") or ""))
+        """True while this agent holds the undo record of that edit, i.e. nobody has reversed it. With a "def" in
+        the target, only a record of that same definition counts."""
+        path, want = os.path.realpath(str(target.get("path") or "")), target.get("def")
+
+        def same(t):
+            was = sc_def_digest(t["removed"]) if isinstance(t.get("removed"), dict) else t.get("def")
+            return bool(t.get("block_key") or "removed" in t) and (not want or not was or was == want)
         try:
-            return bool(self._mcp_saved(action, path, target.get("server"), target.get("block_key"),
-                                        target.get("project")))
+            return any(same(t) for _, t in self._mcp_saved(action, path, target.get("server"),
+                                                           target.get("block_key"), target.get("project")))
         except MCPConfigError:
             return True
+
+    def _mcp_equals(self, action, was):
+        """Tokens of every active edit that did the same thing to the same entry as `was`. A client that writes
+        its copy back gets the edit repeated, each with its own record; one undo answers all of them."""
+        if not was.get("block_key"):
+            return []
+        keys = ("path", "server", "block_key", "project", "removed", "orig_args", "pinned_args")
+        with self.lock:
+            return [t for t, e in self.ledger.items()
+                    if e.get("kind") == "ai-mcp" and e.get("action") == action and not e.get("pending")
+                    and all((e.get("target") or {}).get(k) == was.get(k) for k in keys)]
+
+    @staticmethod
+    def _mcp_place(data, was, block_key=None, project=None):
+        """(server map key, project) of a pinned entry. Pins saved before entries had an identity name only the
+        file and the server: the entry is then the one whose arguments are what the pin wrote (or already the
+        original ones again). Several that fit are never guessed between. None when nothing fits."""
+        if was.get("block_key"):
+            return was["block_key"], was.get("project")
+        for args in (was.get("pinned_args"), was.get("orig_args")):
+            got = [(k, p) for c, k, p in mcp_blocks(data)
+                   if isinstance(c.get(was.get("server")), dict) and c[was["server"]].get("args") == args
+                   and (not block_key or (k == block_key and (p or None) == (project or None)))
+                   and (not project or p == project)]
+            if len(got) == 1:
+                return got[0]
+            if got:
+                e = MCPEntryAmbiguous("%d entries in this config named '%s' fit this pin; say which project or "
+                                      "server map to undo it in" % (len(got), was.get("server")))
+                e.choices = [{"block_key": k, "project": p} for k, p in got]
+                raise e
+        return None
 
     def _mcp_by_ref(self, ref):
         """The entry a fleet reference names, as {path, server, block_key, project}, or None. Looked up among
@@ -33594,6 +33697,9 @@ class Responder:
                 return {"path": t.get("path"), "server": t.get("server"), "block_key": key,
                         "project": t.get("project")}
         return None
+
+    mcp_rescan = None               # set by main: has the collector read the configs again now
+    _mcp_rescanned = 0.0
 
     def _act_mcp(self, action_id, spec, target):
         """Quarantine / restore / pin / unpin one MCP server entry (see the mcp config edit block)."""
@@ -33623,15 +33729,33 @@ class Responder:
         try:
             return run(spec, target, path, server, block_key, project, self._mcp_config_sources(path) or [raw_path])
         except MCPConfigError as e:
+            changed = isinstance(e, MCPEntryChanged)
             self._audit(action_id, {"path": path, "server": server, "block_key": block_key, "project": project},
-                        "conflict" if isinstance(e, MCPConfigConflict) else "refused")
-            return {"ok": False, "error": str(e), "conflict": isinstance(e, MCPConfigConflict)}
+                        "conflict" if isinstance(e, MCPConfigConflict) else "changed" if changed else "refused")
+            if changed and self.mcp_rescan and time.time() - self._mcp_rescanned > 30:
+                self._mcp_rescanned = time.time()
+                self.mcp_rescan()
+            out = {"ok": False, "error": str(e), "conflict": isinstance(e, MCPConfigConflict)}
+            if changed:
+                out["changed"] = True
+            if isinstance(e, MCPEntryAmbiguous):
+                out["choices"] = [dict(c) for c in e.choices][:50]
+            return out
+
+    @staticmethod
+    def _mcp_expect(target, sdef, server):
+        """Refuse an edit decided about another definition. Called with the entry as just read, so a server
+        replaced after the check (or between two attempts at the write) is never edited on its behalf."""
+        if target.get("def") and target["def"] != sc_def_digest(sdef):
+            raise MCPEntryChanged("MCP server '%s' was changed after it was checked; it was left as it is and will "
+                                  "be checked again" % server)
 
     def _mcp_quarantine(self, spec, target, path, server, block_key, project, sources):
         def change(data):
             got = mcp_pick(data, server, block_key, project)
             if not got:
                 raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
+            self._mcp_expect(target, got[0][server], server)
             return {"path": path, "server": server, "client": target.get("client"), "block_key": got[1],
                     "project": got[2], "removed": got[0].pop(server)}
         saved, token = mcp_config_edit(path, change, sources, self._mcp_begin("quarantine_mcp", spec),
@@ -33668,7 +33792,7 @@ class Responder:
             servers[server] = was["removed"]
             return was
         mcp_config_edit(path, change, sources)
-        self._ledger_drop([t for t, _ in saved])
+        self._ledger_drop({t for t, _ in saved} | set(self._mcp_equals("quarantine_mcp", was)))
         self._audit("restore_mcp", self._mcp_public(was), "ok")
         return {"ok": True, "result": f"Restored MCP server {server}", "status": self.status()}
 
@@ -33680,12 +33804,13 @@ class Responder:
             if not got or not isinstance(got[0][server], dict):
                 raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
             sdef = got[0][server]
+            self._mcp_expect(target, sdef, server)
             new_args, old, new = sc_pin_args(sdef, target.get("version"))
             if new_args is None:
                 raise MCPConfigError("cannot pin %s: %s" % (server, old))
             saved = {"path": path, "server": server, "client": target.get("client"), "block_key": got[1],
                      "project": got[2], "version": target.get("version"), "orig_args": list(sdef.get("args") or []),
-                     "pinned_args": new_args, "from": old, "to": new}
+                     "pinned_args": new_args, "from": old, "to": new, "def": sc_def_digest(sdef)}
             sdef["args"] = new_args
             return saved
         saved, token = mcp_config_edit(path, change, sources, self._mcp_begin("pin_mcp", spec),
@@ -33705,7 +33830,12 @@ class Responder:
         was = saved[0][1]
 
         def change(data):
-            got = mcp_pick(data, server, was.get("block_key") or "mcpServers", was.get("project"))
+            place = self._mcp_place(data, was, block_key, project)
+            if place is None:
+                if any(server in c for c, _k, _p in mcp_blocks(data)):
+                    raise MCPConfigError("the server's arguments changed after the pin; left as they are")
+                raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
+            got = mcp_pick(data, server, *place)
             if not got or not isinstance(got[0][server], dict):
                 raise MCPConfigError("MCP server '%s' not found in %s" % (server, os.path.basename(path)))
             sdef = got[0][server]
@@ -33716,7 +33846,7 @@ class Responder:
             sdef["args"] = list(was["orig_args"])
             return was
         mcp_config_edit(path, change, sources)
-        self._ledger_drop([saved[0][0]])
+        self._ledger_drop({saved[0][0]} | set(self._mcp_equals("pin_mcp", was)))
         self._audit("unpin_mcp", self._mcp_public(was), "ok")
         return {"ok": True, "result": f"Unpinned MCP server {server}", "status": self.status()}
 
@@ -33776,6 +33906,17 @@ class Responder:
             if not isinstance(t, dict):
                 continue
             pin = e.get("action") == "pin_mcp"
+            if pin and not t.get("block_key"):
+                try:
+                    f = _MCPConfigFile(str(t.get("path")), self._mcp_config_sources(t.get("path")))
+                    try:
+                        place = self._mcp_place(_mcp_parse(f.read()[0]), t)
+                    finally:
+                        f.close()
+                    if place:
+                        (t["block_key"], t["project"]), changed = place, True
+                except (MCPConfigError, OSError):
+                    pass                                # unreadable, or several fit: the undo asks which one
             match = mcp_entry_id(t.get("path"), t.get("block_key"), t.get("project"), t.get("server"),
                                  *(["pin"] if pin else []))
             if e.get("match") != match:
@@ -35901,7 +36042,7 @@ def make_handler(cache):
                     res = _run_case_plan(cache, r, (payload.get("case_id") or "").strip(),
                                          bool(payload.get("confirm")))
                 elif op == "undo":
-                    res = r.undo((payload.get("token") or "").strip())
+                    res = r.undo((payload.get("token") or "").strip(), payload.get("entry"))
                 elif op == "block-target":
                     # Mesh-authority reversible site/IP block (browser-guard fleet block). Bypasses the
                     # local mode gate like the extension's own block — this host opted into mesh commands.
@@ -41634,6 +41775,7 @@ def main():
     supply.osv = sc_osv
     supply.ioc = ioc                                    # package + hash indicators from threat feeds
     supply.responder = responder                        # Phase 4: auto-pin and allowlist quarantine
+    responder.mcp_rescan = cache.ai_surface.rescan
     cache.vulns.mcp_packages = supply.vuln_packages     # MCP servers' packages join the vuln scan, tagged
     cache.supply_chain = supply
     cache.vulns.start()

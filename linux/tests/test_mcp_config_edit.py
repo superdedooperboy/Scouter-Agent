@@ -358,6 +358,220 @@ class Identity(Base):
         self.assertEqual((rec["action"], rec["target"]["project"]), ("quarantine_mcp", "/w/two"))
 
 
+class PolicyOnDisk(Base):
+    """The policy, the collector's reader and the real responder together, on a config a client also writes
+    (second 1.18 follow-up review, findings 2 and 3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = [1_800_000_000.0]
+        self.s = agent.MCPSupplyChain(state_file=os.path.join(self.dir, "sc.json"), lookups=False,
+                                      fetch=lambda url, timeout=15: b"{}", cert_fetch=lambda h, p: b"",
+                                      clock=lambda: self.now[0])
+        self.s.responder, self.rescans = self.r, []
+        self.r.mcp_rescan = lambda: self.rescans.append(1)
+        self.r.auto_mode = "live"
+        self.s.set_policy({"allowlist": ["npm:good"], "mode": "quarantine"})
+
+    def scan(self, after=0, before_acting=None):
+        """One collector pass; before_acting runs between the policy's decision and its edit."""
+        self.now[0] += after
+        raw = []
+        agent.AISurfaceCollector(supply=self.s)._gather_mcp(raw)
+        act = self.s._policy_act
+
+        def late(todo):
+            if before_acting:
+                before_acting()
+            act(todo)
+        with mock.patch.object(self.s, "_policy_act", late):
+            return self.s.process(raw, self.dir)
+
+    def servers(self):
+        return self.load()["mcpServers"]
+
+    def test_a_replacement_made_after_the_decision_is_not_removed(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        good = {"mcpServers": {"fetch": fetch("good")}}
+        self.scan(before_acting=lambda: self.save(good))
+        self.assertEqual((self.load(), self.r.ledger, self.rescans), (good, {}, [1]))
+        self.scan()                                            # judged again, as what it is now
+        self.assertEqual((self.load(), self.r.ledger), (good, {}))
+        self.save({"mcpServers": {"fetch": fetch("worse")}})   # no leftover pause from the refused edit
+        self.scan()
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    def test_every_part_that_starts_the_server_counts(self):
+        for change in ({"args": ["-y", "bad2"]}, {"command": "bunx"}, {"cwd": "/srv"}, {"url": "https://x.example"},
+                       {"env": {"API_TOKEN": TOKEN, "NODE_OPTIONS": "-r x"}},
+                       {"env": {"API_TOKEN": TOKEN, "npm_config_registry": "https://npm.corp.example"}}):
+            self.assertNotEqual(agent.sc_def_digest(dict(fetch("bad"), **change)), agent.sc_def_digest(fetch("bad")), change)
+        self.assertEqual(agent.sc_def_digest(dict(fetch("bad"), env={"API_TOKEN": "rotated"})),
+                         agent.sc_def_digest(fetch("bad")))
+
+    def test_both_edits_check_again_on_every_attempt(self):
+        for action in ("quarantine_mcp", "pin_mcp"):
+            self.save({"mcpServers": {"fetch": fetch("bad")}})
+            want, replaced = agent.sc_def_digest(fetch("bad")), {"mcpServers": {"fetch": fetch("other")}}
+            real, n = agent._MCPConfigFile.replace, []
+
+            def racing(f, *a):
+                if not n:
+                    n.append(1)
+                    self.save(replaced)                        # the client saves between our read and our write
+                return real(f, *a)
+            with mock.patch.object(agent._MCPConfigFile, "replace", racing):
+                res = self.act(action, version="1.2.3", **{"def": want})
+            self.assertTrue(res.get("changed"), res)
+            self.assertEqual((self.load(), self.r.ledger, self.stray()), (replaced, {}, []), action)
+            self.assertFalse(self.act(action, version="1.2.3", **{"def": want})["ok"])
+            self.assertTrue(self.act(action, version="1.2.3", **{"def": agent.sc_def_digest(fetch("other"))})["ok"])
+            self.r.ledger.clear()
+
+    def test_auto_response_to_a_finding_is_bound_to_it_too(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        node = next(n for n in self.scan().values())
+        self.assertEqual(node["detail"]["def"], agent.sc_def_digest(fetch("bad")))
+        target = agent.derive_action_target("quarantine_mcp", node, self.r.registry)
+        self.save({"mcpServers": {"fetch": fetch("good")}})
+        self.r.ledger.clear()
+        self.assertTrue(self.r.act("quarantine_mcp", target, confirm=True, auto=True).get("changed"))
+        self.assertEqual(self.servers(), {"fetch": fetch("good")})
+
+    def test_the_console_sends_the_findings_definition(self):
+        with open(os.path.join(AGENT_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        i = page.index("function respTarget(")
+        self.assertIn("det.def?{def:det.def}", page[i:page.index("function respCurrentTarget(", i)])
+
+    def test_one_undo_answers_a_repeated_quarantine(self):
+        bad = {"mcpServers": {"fetch": fetch("bad")}}
+        for how in ("newest", "oldest", "name"):
+            self.save(bad)
+            self.s.state["servers"].clear()
+            self.scan()
+            self.save(bad)                                     # the client writes its own copy back
+            self.scan(after=700)
+            self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 2))
+            t = sorted(self.r.ledger, key=lambda k: self.r.ledger[k]["since"])
+            res = self.act("restore_mcp") if how == "name" else self.r.undo(t[-1] if how == "newest" else t[0])
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((self.load(), self.r.ledger), (bad, {}))
+            for _ in range(3):
+                self.scan(after=agent.SC_POLICY_RETRY_MAX + 1)
+            self.assertEqual((self.load(), self.r.ledger), (bad, {}), how)
+        self.save({"mcpServers": {"fetch": fetch("worse")}})   # something else under that name is judged afresh
+        self.scan()
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    def test_an_undo_keeps_the_record_of_another_definition(self):
+        self.save({"mcpServers": {"fetch": fetch("one")}})
+        self.scan()
+        self.save({"mcpServers": {"fetch": fetch("two")}})
+        self.scan()
+        t = sorted(self.r.ledger, key=lambda k: self.r.ledger[k]["since"])
+        self.assertTrue(self.r.undo(t[1])["ok"])
+        self.assertEqual((self.servers()["fetch"], list(self.r.ledger)), (fetch("two"), [t[0]]))
+        self.scan(after=agent.SC_POLICY_RETRY_MAX + 1)         # the older record is about another definition
+        self.assertEqual(self.servers()["fetch"], fetch("two"))
+
+    def test_one_undo_answers_a_repeated_pin(self):
+        self.save({"mcpServers": {"fetch": fetch("a")}})
+        for _ in range(2):
+            self.act("pin_mcp", version="1.2.3")
+            last = self.act("pin_mcp", version="1.2.3")
+            self.assertFalse(last["ok"])                       # already pinned
+            self.save({"mcpServers": {"fetch": fetch("a")}})
+        self.act("pin_mcp", version="1.2.3")
+        self.assertEqual(len(self.r.ledger), 3)
+        who = {"path": self.cfg, "server": "fetch", "block_key": "mcpServers", "def": agent.sc_def_digest(fetch("a"))}
+        self.assertTrue(self.r.mcp_held("pin_mcp", who))
+        self.assertTrue(self.r.undo(list(self.r.ledger)[-1])["ok"])
+        self.assertEqual((self.servers()["fetch"], self.r.ledger), (fetch("a"), {}))
+        self.assertFalse(self.r.mcp_held("pin_mcp", who))
+
+    def test_a_retried_fleet_command_still_finds_its_receipt(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        who = {"path": self.cfg, "server": "fetch"}
+        self.r._accepts_remote = lambda: True
+        self.assertTrue(self.r.execute_remote("quarantine_mcp", who, command_id="c1")["ok"])
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        self.assertTrue(self.act("quarantine_mcp")["ok"])
+        self.r.undo(list(self.r.ledger)[-1])
+        self.assertEqual(list(self.r.receipts), ["c1"])
+
+
+class PinsOfEarlierBuilds(Base):
+    """A pin saved without its project or server map (second 1.18 follow-up review, finding 6)."""
+
+    def pinned(self, *places, **extra):
+        data = {"mcpServers": {}, "projects": {"/w/one": {"mcpServers": {}}, "/w/two": {"mcpServers": {}}}}
+        for p in places:
+            (data["projects"][p] if p else data)["mcpServers"]["fetch"] = fetch("a@1.2.3")
+        self.save(data)
+        self.r.ledger = {"t1": {"token": "t1", "action": "pin_mcp", "undo": "unpin_mcp", "kind": "ai-mcp",
+                                "match": self.cfg + "::fetch::pin", "name": "fetch", "since": 1.0,
+                                "target": dict({"path": self.cfg, "server": "fetch", "client": "Claude Code",
+                                                "version": "1.2.3", "orig_args": ["-y", "a"],
+                                                "pinned_args": ["-y", "a@1.2.3"]}, **extra)}}
+        return data
+
+    def args(self, project=None):
+        d = self.load()
+        return (d["projects"][project] if project else d)["mcpServers"]["fetch"]["args"][-1]
+
+    def test_the_one_entry_that_fits_is_found(self):
+        for settle in (True, False):                           # at the start, or only when it is undone
+            for place in (None, "/w/one"):
+                self.pinned(place)
+                if settle:
+                    self.r._mcp_settle_ledger()
+                    t = self.r.ledger["t1"]["target"]
+                    self.assertEqual((t["block_key"], t["project"]), ("mcpServers", place))
+                res = self.r.undo("t1")
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((self.args(place), self.r.ledger), ("a", {}))
+
+    def test_other_entries_with_that_name_do_not_confuse_it(self):
+        data = self.pinned("/w/two")
+        data["mcpServers"]["fetch"] = fetch("a")
+        self.save(data)
+        self.assertTrue(self.r.undo("t1")["ok"])
+        self.assertEqual((self.args(), self.args("/w/two")), ("a", "a"))
+
+    def test_several_that_fit_ask_which(self):
+        data = self.pinned("/w/one", "/w/two")
+        self.r._mcp_settle_ledger()
+        res = self.r.undo("t1")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["choices"], [{"block_key": "mcpServers", "project": "/w/one"},
+                                          {"block_key": "mcpServers", "project": "/w/two"}])
+        self.assertEqual((self.load(), list(self.r.ledger)), (data, ["t1"]))
+        self.assertFalse(self.r.undo("t1", {"block_key": "mcpServers", "project": None})["ok"])
+        self.assertEqual((self.load(), list(self.r.ledger)), (data, ["t1"]))
+        self.assertTrue(self.r.undo("t1", res["choices"][1])["ok"])
+        self.assertEqual((self.args("/w/one"), self.args("/w/two"), self.r.ledger), ("a@1.2.3", "a", {}))
+
+    def test_a_fleet_reference_says_which(self):
+        self.pinned("/w/one", "/w/two")
+        ref = agent.mcp_entry_ref(self.cfg, "mcpServers", "/w/one", "fetch")
+        self.assertTrue(self.run_action("unpin_mcp", {"ref": ref})["ok"])
+        self.assertEqual((self.args("/w/one"), self.args("/w/two")), ("a", "a@1.2.3"))
+
+    def test_an_edited_entry_is_left_alone(self):
+        data = self.pinned("/w/one")
+        data["projects"]["/w/one"]["mcpServers"]["fetch"]["args"] = ["-y", "a@9"]
+        self.save(data)
+        self.r._mcp_settle_ledger()
+        self.assertIn("changed after the pin", self.r.undo("t1")["error"])
+        self.assertEqual((self.load(), list(self.r.ledger)), (data, ["t1"]))
+
+    def test_it_does_not_pass_for_the_record_of_a_new_pin(self):
+        self.pinned("/w/one", "/w/two")
+        self.assertFalse(self.r.mcp_held("pin_mcp", {"path": self.cfg, "server": "fetch", "block_key": "mcpServers",
+                                                     "project": "/w/one"}))
+
+
 class LedgerSecrets(Base):
     def test_saved_definitions_stay_in_the_ledger_file(self):
         self.save({"mcpServers": {"fetch": fetch(), "b": fetch()}})

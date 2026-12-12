@@ -8812,9 +8812,17 @@ function respSetMode(mode){
     .then(r=>r.json()).then(res=>{ if(res&&res.ok){ respState=res.status; respRender(res.status); respRenderPill(res.status); if(selId) renderDetail(selId); }
       else alert((res&&res.error)||'Could not change mode'); }).catch(()=>{});
 }
-function respUndo(token){
-  fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'undo',token})})
-    .then(r=>r.json()).then(res=>{ respAfterAction(res, 'Containment reversed.'); }).catch(()=>{ toastShow('Response','Undo failed — network error','high',null); });
+function respUndo(token, entry){
+  fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'undo',token,entry})})
+    .then(r=>r.json()).then(res=>{
+      if(res && !res.ok && Array.isArray(res.choices) && res.choices.length && !entry){   // an older pin that fits several entries
+        const pick=prompt('This pin fits several entries. Which one should be undone?\n\n'
+          +res.choices.map((c,i)=>(i+1)+'. '+(c.project?'Project '+c.project:'Top level ('+c.block_key+')')).join('\n')+'\n\nType its number:');
+        const c=res.choices[parseInt(pick,10)-1];
+        if(c) respUndo(token, c);
+        return;
+      }
+      respAfterAction(res, 'Containment reversed.'); }).catch(()=>{ toastShow('Response','Undo failed — network error','high',null); });
 }
 function respIsolate(){
   if(!confirm('Isolate this Mac from the network?\n\nALL traffic will be blocked except loopback — the Scouter UI keeps working, but the host can no longer beacon, spread, or reach the internet. Use this to contain a compromise.\n\nThis is REVERSIBLE — "Lift isolation" restores networking.')) return;
@@ -8838,6 +8846,7 @@ function respTarget(type,det){
   // two projects in one config can each have a server by this name: block_key and project say which entry
   if(type==='ai-mcp')  return (det.path&&det.server)?Object.assign({path:det.path,server:det.server,client:det.client},
                          det.block_key?{block_key:det.block_key}:{}, det.project?{project:det.project}:{},
+                         det.def?{def:det.def}:{},     // the definition this finding is about: the agent refuses when it changed
                          (det.version&&det.pinned!=='exact')?{version:det.version}:{}):null;
   if(type==='job')     return (det.path&&/\.plist$/.test(det.path))?{path:det.path}:null;
   return null;

@@ -14,6 +14,7 @@ Everything runs against a scratch home with fake package folders and git checkou
 calls, no real home folder, no real Keychain and no git binary. Pure stdlib.
     python3 -m unittest discover -s tests -v
 """
+import gzip
 import hashlib
 import json
 import os
@@ -298,9 +299,19 @@ def npm_cached(home, name, version, host="registry.npmjs.org"):
     write(os.path.join(home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:]), "x")
 
 
-def pip_cached(home, name, top="http-v2"):
-    h = hashlib.sha224(("https://pypi.org/simple/%s/" % name).encode()).hexdigest()
-    write(os.path.join(home, ".cache", "pip", top, *h[:5], h), "x")
+def pip_cached(home, name, files=(), got=(), gz=True):
+    """pip's cache of one PyPI listing that names `files`, and of the files in `got`."""
+    def put(url, body):
+        h = hashlib.sha224(url.encode()).hexdigest()
+        p = os.path.join(home, ".cache", "pip", "http-v2", *h[:5], h)
+        write(p, "x")
+        with open(p + ".body", "wb") as f:
+            f.write(body)
+    url = "https://files.pythonhosted.org/packages/ab/cd/%s"
+    body = json.dumps({"name": name, "files": [{"filename": f, "url": url % f} for f in files]}).encode()
+    put("https://pypi.org/simple/%s/" % name, gzip.compress(body) if gz else body)
+    for f in got:
+        put(url % f, b"PK")
 
 
 class Origin(Base):
@@ -355,11 +366,9 @@ class Origin(Base):
               'lib@^1, lib@~1.0:\n  version "1.0.0"\n  resolved "https://npm.corp.example/lib.tgz"\n' %
               "https://registry.yarnpkg.com/@s/a/-/a-1.0.0.tgz")
         self.assertEqual((self.npm("@s/a"), self.npm("lib")), ("public", "unknown"))
-        write(os.path.join(self.home, ".cache", "pnpm", "metadata-v1.3", "registry.npmjs.org", "@s", "b.json"), "{}")
-        self.assertEqual(self.npm("@s/b"), "public")
 
     def test_python_evidence(self):
-        pip_cached(self.home, "lib")
+        pip_cached(self.home, "lib", ["lib-1.0.0-py3-none-any.whl", "lib-1.0.0.tar.gz"], ["lib-1.0.0-py3-none-any.whl"])
         self.assertEqual(self.py(), "public")
         d = os.path.join(self.site, "lib-1.0.0.dist-info")
         write(os.path.join(d, "direct_url.json"), '{"url": "file:///srv/lib"}')
@@ -372,8 +381,53 @@ class Origin(Base):
         write(os.path.join(self.proj, "poetry.lock"), '[[package]]\nname = "d"\nversion = "1.0.0"\n\n[[package]]\n'
               'name = "e"\nversion = "1.0.0"\n\n[package.source]\ntype = "legacy"\nurl = "https://idx.corp.example"\n')
         self.assertEqual([self.py(n) for n in "de"], ["public", "unknown"])
-        write(os.path.join(self.home, ".cache", "uv", "simple-v16", "pypi", "f-g.rkyv"), "x")
+
+    def test_a_package_listing_alone_proves_nothing(self):
+        """Second review, finding 4: a name that exists publicly says nothing about the version installed here."""
+        h = hashlib.sha256(b"make-fetch-happen:request-cache:https://registry.npmjs.org/lib").hexdigest()
+        write(os.path.join(self.home, ".npm", "_cacache", "index-v5", h[:2], h[2:4], h[4:]), "x")
+        write(os.path.join(self.home, ".cache", "pnpm", "metadata-v1.3", "registry.npmjs.org", "lib.json"), "{}")
+        write(os.path.join(self.home, ".cache", "uv", "simple-v16", "pypi", "lib.rkyv"), "x")
+        self.assertEqual((self.npm(), self.py()), ("unknown", "unknown"))
+        npm_cached(self.home, "lib", "1.0.1")
+        for files, got in (((), ()), (("lib-1.0.1.tar.gz",), ("lib-1.0.1.tar.gz",)),
+                           (("lib-1.0.0.tar.gz",), ()),                          # listed, never downloaded
+                           (("lib-1.0.0.1.tar.gz", "lib-1.0.0rc1-py3-none-any.whl", "my-lib-1.0.0.tar.gz"),) * 2,
+                           (("lib-1.0.0.tar.gz.asc", "lib-1.0.0-py3-none-any.whl.metadata"),) * 2):
+            pip_cached(self.home, "lib", files, got)
+            self.assertEqual((self.npm(), self.py()), ("unknown", "unknown"), files)
+        pip_cached(self.home, "lib", ["Lib-1.0.0.tar.gz"], ["Lib-1.0.0.tar.gz"], gz=False)
+        npm_cached(self.home, "lib", "1.0.0")
+        self.assertEqual((self.npm(), self.py()), ("public", "public"))
+
+    def test_uv_downloads(self):
+        uv = os.path.join(self.home, ".cache", "uv")
+        for rel in ("wheels-v5/pypi/f-g/1.0.1-py3-none-any.http", "wheels-v5/pypi/f-g/1.0.0-py3-none-any.msgpack",
+                    "wheels-v5/pypi/f-g/1.0.0.1-py3-none-any.http", "wheels-v5/index/abc/f-g/1.0.0-py3-none-any.http",
+                    "sdists-v9/pypi/f-g/1.0.1/metadata.msgpack"):
+            write(os.path.join(uv, *rel.split("/")), "x")
+        self.assertEqual(self.py("F_G"), "unknown")
+        write(os.path.join(uv, "wheels-v5", "pypi", "f-g", "1.0.0-py3-none-any.http"), "x")
         self.assertEqual(self.py("F_G"), "public")
+        write(os.path.join(uv, "sdists-v9", "pypi", "h", "1.0.0", "revision.http"), "x")
+        self.assertEqual(self.py("h"), "public")
+
+    def test_an_unproven_version_is_never_asked_about(self):
+        sc = self.sc(lookups=True)
+        self.survey(sc)
+        site = os.path.join(self.home, ".local", "pipx", "venvs", "lib", "lib", "python3.12", "site-packages")
+        npm_pkg(self.nvm, "lib", "99.99.99")
+        py_dist(site, "lib", "99.0")
+        npm_cached(self.home, "lib", "1.0.0")
+        pip_cached(self.home, "lib", ["lib-1.0.0.tar.gz", "lib-99.0.tar.gz"], ["lib-1.0.0.tar.gz"])
+        calls = []
+        sc.fetch = lambda url, timeout=15: calls.append(url) or b"{}"
+        self.survey(sc)
+        self.assertEqual([u for u in calls if "lib" in u], [])
+        npm_pkg(self.nvm, "lib2", "2.0.0")                     # the same steps with proof for the version are asked
+        npm_cached(self.home, "lib2", "2.0.0")
+        self.survey(sc)
+        self.assertTrue([u for u in calls if "lib2" in u], calls)
 
     def test_npm_settings_anywhere_keep_names_here(self):
         self.lock("https://registry.npmjs.org/lib/-/lib-1.0.0.tgz")
@@ -401,7 +455,7 @@ class Origin(Base):
         self.assertEqual((self.npm("lib"), self.npm("@corp/x")), ("public", "private"))
 
     def test_python_settings_anywhere_keep_names_here(self):
-        pip_cached(self.home, "lib")
+        pip_cached(self.home, "lib", ["lib-1.0.0.tar.gz"], ["lib-1.0.0.tar.gz"])
         idx = "https://idx.corp.example/simple"
         for rel, text in (((".config", "pip", "pip.conf"), "[global]\nindex-url = " + idx),
                           ((".config", "pip", "pip.conf"), "[global]\nextra-index-url =\n    https://pypi.org/simple\n    " + idx),

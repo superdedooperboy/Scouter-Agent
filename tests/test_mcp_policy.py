@@ -12,11 +12,13 @@ Nothing here touches the network, the real home folder, the real Keychain or a r
 is a temporary file and the responder's files are redirected. Pure stdlib.
     python3 -m unittest discover -s tests -v
 """
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT_DIR = os.path.dirname(HERE)
@@ -95,6 +97,18 @@ class Allowlist(unittest.TestCase):
     def test_bad_lines_are_reported(self):
         _, errors = agent.sc_allow_parse(["mcp-fetch", "cargo:thing", "npm:x@1.0;rm", "oci:img@sha256:zz"])
         self.assertEqual(len(errors), 4)
+
+    def test_the_corpus_both_repositories_share(self):
+        """The managing server checks a site's policy with its own copy of this grammar. The same corpus, with the
+        same digest, is in its tests: whatever it accepts every agent applies, and the other way around."""
+        with open(os.path.join(HERE, "mcp_allowlist_corpus.json"), "rb") as f:
+            raw = f.read()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), "7606e72284385c507fa61b513574973de236b2544d9c2d4dc0f63e7c8e2fa660")
+        for row in json.loads(raw):
+            got, errors = agent.sc_allow_parse([row["line"]])
+            self.assertEqual(not errors and len(got) == 1, row["ok"], row["line"])
+            if row["ok"]:
+                self.assertEqual({k: v for k, v in got[0].items() if k != "line"}, row["entry"])
 
     def test_verdicts(self):
         entries, _ = agent.sc_allow_parse(["npm:mcp-fetch@1.2.3", "remote:mcp.example.com",
@@ -222,7 +236,7 @@ class PolicyActions(Base):
         self.run_once(sc)
         self.assertEqual(r.acts, [("pin_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
                                                "block_key": "mcpServers", "project": None,
-                                               "version": "1.2.3"}, True)])
+                                               "version": "1.2.3", "def": mock.ANY}, True)])
         r.held.clear()
         self.run_once(sc)
         self.assertEqual(len(r.acts), 1)                       # an operator's unpin is not overruled

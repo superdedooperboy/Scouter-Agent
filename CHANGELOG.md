@@ -485,6 +485,13 @@ agents, versioned independently.
   actions now carry a digest of the definition, every attempt at the edit compares it, and a server that
   changed is left alone and checked again at once. The same goes for the MCP policy and the response mode:
   once a policy change or a disarm has returned, nothing decided before it can still change a config.
+- **Switching automatic response off stops what it had already chosen.** Both agents. An alert response picked while
+  automatic response was live could still run just after it was switched off, and the same went for the AI stage.
+  Every automatic action, not only MCP edits, is now either finished when the switch returns or never runs.
+- **A setting that can't be saved no longer reports success.** Both agents. An MCP policy or cool-down that can't be
+  written to disk is refused, the earlier one stays in force, and the audit log says so. A change of response mode
+  still takes effect, because switching off must work on a full disk too, but the answer, the console and the audit
+  log now say that it wasn't saved and may not survive a restart.
 - **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client
   wrote a removed server back, each repeat of the quarantine left its own undo record. After an undo, an older
   record could make the policy remove the restored server again. Records of other definitions quarantined under

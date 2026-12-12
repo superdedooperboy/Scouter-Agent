@@ -8630,7 +8630,7 @@ function respSetAiAuto(mode){
     if((typed||'').trim().toUpperCase()!=='LIVE') return;
   }
   fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'set-ai-auto',mode})})
-    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ respState=res.status; respRender(res.status); respRenderPill(res.status); }
+    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ if(res.warning) alert(res.warning); respState=res.status; respRender(res.status); respRenderPill(res.status); }
       else alert((res&&res.error)||'Could not change AI in-the-loop'); }).catch(()=>{});
 }
 function respSetLaunchPolicy(policy){
@@ -8796,7 +8796,7 @@ function respSetAuto(mode){
     if((typed||'').trim().toUpperCase()!=='LIVE') return;
   }
   fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'set-auto',mode})})
-    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ respState=res.status; respRender(res.status); respRenderPill(res.status); }
+    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ if(res.warning) alert(res.warning); respState=res.status; respRender(res.status); respRenderPill(res.status); }
       else alert((res&&res.error)||'Could not change auto-response'); }).catch(()=>{});
 }
 function respSetMode(mode){
@@ -8809,7 +8809,7 @@ function respSetMode(mode){
     if(!confirm('Arm DEFENSIVE mode?\n\nEnables reversible containment (suspend, block-IP, disable job, quarantine) + VR forensics.')) return;
   }
   fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'set-mode',mode})})
-    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ respState=res.status; respRender(res.status); respRenderPill(res.status); if(selId) renderDetail(selId); }
+    .then(r=>r.json()).then(res=>{ if(res&&res.ok){ if(res.warning) alert(res.warning); respState=res.status; respRender(res.status); respRenderPill(res.status); if(selId) renderDetail(selId); }
       else alert((res&&res.error)||'Could not change mode'); }).catch(()=>{});
 }
 function respUndo(token, entry){
@@ -8847,6 +8847,8 @@ function respTarget(type,det){
   if(type==='ai-mcp')  return (det.path&&det.server)?Object.assign({path:det.path,server:det.server,client:det.client},
                          det.block_key?{block_key:det.block_key}:{}, det.project?{project:det.project}:{},
                          det.def?{def:det.def}:{},     // the definition this finding is about: the agent refuses when it changed
+                         // only the allowlist objects to this one, so only while that policy stands (0 is a valid number)
+                         (det.finding==='mcp-unapproved'&&det.policy_gen!=null)?{policy_gen:det.policy_gen}:{},
                          (det.version&&det.pinned!=='exact')?{version:det.version}:{}):null;
   if(type==='job')     return (det.path&&/\.plist$/.test(det.path))?{path:det.path}:null;
   return null;

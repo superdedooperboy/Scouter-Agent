@@ -12311,15 +12311,43 @@ class MCPSupplyChain:
         return d
 
     def _save(self):
+        self._write(self.state)
+
+    def _write(self, state, durable=False):
+        """Replace the state file. Returns None, or why it could not be written (the old file is then intact)."""
         if not self.state_file:
-            return
+            return None
         tmp = self.state_file + ".tmp"
         try:
             with open(tmp, "w") as f:
-                json.dump(self.state, f, separators=(",", ":"))
+                json.dump(state, f, separators=(",", ":"))
+                if durable:
+                    f.flush()
+                    _fsync_file(f.fileno())
             os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+        except (OSError, TypeError, ValueError) as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return getattr(e, "strerror", None) or type(e).__name__
+        if durable:
+            _fsync_dir(self.state_file)
+        return None
+
+    def _commit_policy(self, changes):
+        """Save changes to the policy settings and only then use them, so what is in force is always what a
+        restart would load. Returns None, or why nothing was changed. Called with both locks held (policy_gen)."""
+        changes = dict(changes, policy_gen=self.policy_gen() + 1)
+        err = self._write(dict(self.state, **changes), durable=True)
+        if err is None:
+            self.state.update(changes)
+        return err
+
+    def _policy_unsaved(self, what, err, source, by):
+        self._policy_audit(what, {"attempted_source": source, "attempted_by": by}, "error:not saved: " + err)
+        return {"ok": False, "saved": False, "error": "Not saved (%s). Nothing was changed: the earlier policy is "
+                                                      "still in force." % err}
 
     def cooldown_hours(self):
         v = self.state.get("cooldown_hours")
@@ -12339,11 +12367,13 @@ class MCPSupplyChain:
         if err:
             return {"ok": False, "error": err}
         with self.lock, _MCP_EDIT_LOCK:
-            self.state["cooldown_hours"] = h
+            new = {"cooldown_hours": h}
             if isinstance(self.state.get("policy"), dict):
-                self.state["policy"]["rev"] = None      # no longer exactly what the managing server sent
-            self.state["policy_gen"] = self.policy_gen() + 1
-            self._save()
+                new["policy"] = dict(self.state["policy"], rev=None)    # no longer exactly what the mesh sent
+            err = self._commit_policy(new)
+        if err:
+            return self._policy_unsaved("mcp-cooldown", err, "local", None)
+        self._policy_audit("mcp-cooldown", {"hours": h}, "ok")
         return {"ok": True, "cooldown_hours": h}
 
     def policy_gen(self):
@@ -13526,10 +13556,9 @@ class MCPSupplyChain:
         new["updated"] = int(self.clock())
         with self.lock, _MCP_EDIT_LOCK:                 # see policy_gen
             new = dict(self.policy(), **new)
-            self.state["policy"], self.state["policy_gen"] = new, self.policy_gen() + 1
-            if hours is not None:
-                self.state["cooldown_hours"] = hours
-            self._save()
+            err = self._commit_policy(dict({"policy": new}, **({} if hours is None else {"cooldown_hours": hours})))
+        if err:
+            return self._policy_unsaved("mcp-policy", err, new["source"], new["by"])
         self._policy_audit("mcp-policy", {"mode": new["mode"], "auto_pin": new["auto_pin"], "lookups": new["lookups"],
                                           "entries": len(new["allowlist"])}, "ok")
         return {"ok": True, "policy": self.policy_view()}
@@ -13623,8 +13652,8 @@ class MCPSupplyChain:
                 # What this was decided about and under: the edit is refused when the entry holds another
                 # definition by then, or the policy or the auto-response setting has changed. The next pass
                 # decides anew.
-                res = r.act(action, dict(target, **{"def": digest, "policy_gen": gen, "auto_live": action == "pin_mcp"}),
-                            confirm=True, auto=True, reason=reason)
+                res = r.act(action, dict(target, **{"def": digest, "policy_gen": gen}), confirm=True, auto=True,
+                            reason=reason, stage="auto_mode" if action == "pin_mcp" else None)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "error": str(e)[:120]}
             if res.get("changed"):
@@ -32568,6 +32597,8 @@ class Responder:
         # ones. "off" | "dry-run" (reason + log only) | "live" (autonomously acts, reversible-only).
         self.ai_auto = "off"
         self.auto_log = collections.deque(maxlen=300)   # recent would-be / executed actions
+        self._auto_gate = threading.RLock()              # taken first, before _MCP_EDIT_LOCK and self.lock
+        self._settings_lock = threading.Lock()           # one settings write at a time
         self._auto_seen = set()                          # dedup: f"{node_id}|{action}" handled
         self._ai_seen = set()                            # dedup: node_id already AI-reviewed
         self._auto_acts = collections.deque()            # timestamps of live auto-actions (breaker)
@@ -32654,15 +32685,35 @@ class Responder:
             return {}
 
     def _save_settings(self):
-        try:
-            tmp = self.settings_file + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump({"launch_policy": self.launch_policy, "mode": self.mode,
-                           "auto_mode": self.auto_mode, "ai_auto": self.ai_auto,
-                           "remote_enabled": self.remote_enabled}, fh, indent=2)
-            os.replace(tmp, self.settings_file)
-        except OSError:
-            pass
+        """Returns None, or why the settings could not be written (the old file is then intact)."""
+        tmp = self.settings_file + ".tmp"
+        with self._settings_lock:
+            try:
+                with open(tmp, "w") as fh:
+                    json.dump({"launch_policy": self.launch_policy, "mode": self.mode,
+                               "auto_mode": self.auto_mode, "ai_auto": self.ai_auto,
+                               "remote_enabled": self.remote_enabled}, fh, indent=2)
+                    fh.flush()
+                    _fsync_file(fh.fileno())
+                os.replace(tmp, self.settings_file)
+            except (OSError, TypeError, ValueError) as e:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return getattr(e, "strerror", None) or type(e).__name__
+            _fsync_dir(self.settings_file)
+        return None
+
+    def _posture_set(self, what, fields, err, **out):
+        """Audit a posture change and answer it. The change is in force either way, because disarming must work
+        on a full disk too; when it could not be saved, the audit line and the answer say that it won't last."""
+        self._audit(what, fields, "ok" if not err else "applied, not saved: " + err)
+        out = dict({"ok": True}, **(out or {"status": self.status()}))
+        if err:
+            out.update(saved=False, warning="This is in force now, but it could not be saved (%s). After a restart "
+                                            "the earlier setting can come back." % err)
+        return out
 
     def _apply_settings(self):
         """Decide the launch posture. The per-user launch_policy governs it:
@@ -32694,10 +32745,13 @@ class Responder:
         own preference. Allowed even while locked (it only affects a future, unlocked launch)."""
         if policy not in self.LAUNCH_POLICIES:
             return {"ok": False, "error": "launch policy must be 'scouting' or 'restore'"}
-        self.launch_policy = policy
-        self._audit("launch-policy-change", {"to": policy}, "ok")
-        self._save_settings()
-        return {"ok": True, "status": self.status()}
+        prev, self.launch_policy = self.launch_policy, policy
+        err = self._save_settings()
+        if err:                                          # it is only about the next launch, so unsaved is undone
+            self.launch_policy = prev
+            self._audit("launch-policy-change", {"to": policy}, "error:not saved: " + err)
+            return {"ok": False, "saved": False, "error": "Not saved (%s). The restart policy was not changed." % err}
+        return self._posture_set("launch-policy-change", {"to": policy}, None)
 
     # ---- remote management (mesh-issued reversible containment) ----
     def candidate_action(self, node):
@@ -32728,9 +32782,8 @@ class Responder:
         if self.locked and on:
             return {"ok": False, "error": "response is locked (--no-response) — cannot accept remote containment"}
         self.remote_enabled = bool(on)
-        self._save_settings()
-        self._audit("remote_containment", {}, "enabled" if self.remote_enabled else "disabled")
-        return {"ok": True, "remote_enabled": self.remote_enabled}
+        return self._posture_set("remote_containment", {"to": "enabled" if self.remote_enabled else "disabled"},
+                                 self._save_settings(), remote_enabled=self.remote_enabled)
 
     def execute_remote(self, action, target=None, source="mesh", command_id=None):
         """Run one mesh-issued command (see _execute_remote). `command_id` links whatever effect it
@@ -32818,7 +32871,8 @@ class Responder:
         if mode not in self.allowed_modes():
             return {"ok": False, "error": "response is locked (--no-response) — "
                     "relaunch without that flag to enable Defensive / Counter-Offensive"}
-        with _MCP_EDIT_LOCK, self.lock:                 # an MCP config edit is either done or sees the new mode
+        # What is being carried out is either done or sees the new mode (_auto_gate: anything automatic).
+        with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
             prev, self.mode = self.mode, mode
             # live auto requires an armed mode — disarming to Scouting downgrades both stages to dry-run
             downgraded = mode == "scouting" and (self.auto_mode == "live" or self.ai_auto == "live")
@@ -32827,11 +32881,9 @@ class Responder:
                     self.auto_mode = "dry-run"
                 if self.ai_auto == "live":
                     self.ai_auto = "dry-run"
-        self._audit("mode-change", {"from": prev, "to": mode}, "ok")
         if downgraded:
             self._audit("auto-mode-change", {"to": "dry-run", "reason": "disarmed"}, "ok")
-        self._save_settings()
-        return {"ok": True, "status": self.status()}
+        return self._posture_set("mode-change", {"from": prev, "to": mode}, self._save_settings())
 
     # ---- Phase B/C: auto-response ("dry-run" logs; "live" acts, reversible-only) ----
     def set_auto_mode(self, mode):
@@ -32841,11 +32893,9 @@ class Responder:
             return {"ok": False, "error": "response is locked (--no-response)"}
         if mode == "live" and self.mode == "scouting":
             return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live auto-response"}
-        with _MCP_EDIT_LOCK, self.lock:
+        with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
             self.auto_mode = mode
-        self._audit("auto-mode-change", {"to": mode}, "ok")
-        self._save_settings()
-        return {"ok": True, "status": self.status()}
+        return self._posture_set("auto-mode-change", {"to": mode}, self._save_settings())
 
     def set_ai_auto(self, mode):
         """Enable/level the in-the-loop AI second stage. live requires an armed mode AND a
@@ -32858,11 +32908,9 @@ class Responder:
             return {"ok": False, "error": "configure AI assist (endpoint + model) before enabling the in-the-loop AI"}
         if mode == "live" and self.mode == "scouting":
             return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live AI response"}
-        with self.lock:
+        with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
             self.ai_auto = mode
-        self._audit("ai-auto-change", {"to": mode}, "ok")
-        self._save_settings()
-        return {"ok": True, "status": self.status()}
+        return self._posture_set("ai-auto-change", {"to": mode}, self._save_settings())
 
     def auto_evaluate(self, nodes):
         """Called once per snapshot. STAGE 1 (deterministic): for each flagged node whose
@@ -32876,6 +32924,8 @@ class Responder:
         if self.auto_mode not in ("dry-run", "live"):
             return
         for n in nodes:
+            if self.auto_mode not in ("dry-run", "live"):
+                return                           # switched off while this pass was running
             rec = n.get("rec")
             if not rec or not rec.get("reversible"):
                 continue
@@ -32895,14 +32945,14 @@ class Responder:
             if self.auto_mode == "live" and not self._breaker_tripped():
                 reason = f"auto-response (confidence {rec.get('confidence')}): {rec.get('rationale','')}"
                 res = self.act(rec["action"], rec["target"], confirm=True,
-                               node_id=nid, auto=True, reason=reason)
+                               node_id=nid, auto=True, reason=reason, stage="auto_mode")
                 ok = bool(res.get("ok"))
                 if ok:
                     self._note_breaker()
                     self._notify_auto(n, rec, res)
                 elif res.get("changed"):
                     with self.lock:
-                        self._auto_seen.discard(sig)    # the entry holds something else now; look again
+                        self._auto_seen.discard(sig)    # what it was decided on has changed; look again
                 self._auto_record(n, rec, executed=ok, result=res.get("result") or res.get("error"))
                 self._audit("auto-act", {"node": nid, "action": rec["action"],
                                          "target": rec["target"], "severity": n.get("severity")},
@@ -32962,7 +33012,7 @@ class Responder:
             self._auto_acts.append(time.time())
 
     def _trip_breaker(self):
-        with self.lock:
+        with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
             if self.auto_mode == "live":
                 self.auto_mode = "dry-run"
             if self.ai_auto == "live":
@@ -33125,14 +33175,18 @@ class Responder:
                 reason = f"AI in-the-loop ({conf} confidence): {assessment}"
                 if do_action_id:
                     r = self.act(do_action_id, do_target, confirm=True, node_id=nid,
-                                 auto=True, reason=reason)
+                                 auto=True, reason=reason, stage="ai_auto")
                 else:
-                    r = self.undo(undo_token)
+                    with self._auto_gate:
+                        r = self.undo(undo_token) if self.ai_auto == "live" else dict(self.AUTO_OFF)
                     if r.get("ok") and self.lifecycle:
                         self.lifecycle.on_action(nid, "undo", r.get("result") or "released",
                                                  auto=True, reason=reason)
                 executed = bool(r.get("ok"))
                 result = r.get("result") or r.get("error")
+                if r.get("changed"):
+                    with self.lock:
+                        self._ai_seen.discard(nid)       # not carried out: look again if it is switched back on
                 if executed:
                     self._note_breaker()
         elif do_action_id or undo_token:                 # dry-run: would act, but doesn't
@@ -33170,19 +33224,32 @@ class Responder:
             pass
 
     # ---- action dispatch ----
-    def act(self, action_id, target, confirm=False, node_id=None, auto=False, reason=None):
+    AUTO_OFF = {"ok": False, "changed": True, "error": "automatic response or the response mode was "
+                                                       "switched off before this was carried out; nothing was done"}
+
+    def act(self, action_id, target, confirm=False, node_id=None, auto=False, reason=None, stage=None):
+        """stage: "auto_mode" or "ai_auto" when the action is only allowed while that automatic stage is live. It
+        is then carried out holding _auto_gate, which the switches take too: once "off" has returned, nothing the
+        stage decided before can still happen."""
         spec = self.registry.get(action_id)
         if not spec or spec.get("hidden"):
             return {"ok": False, "error": "unknown action"}
         if not self._action_live(spec):
+            if stage:
+                return dict(self.AUTO_OFF)
             return {"ok": False, "error": f"{spec['label']} requires "
                     f"{'Counter-Offensive' if spec['mode'] == 'counter' else 'Defensive'} "
                     f"mode (current: {self.mode})"}
         if spec["destructive"] and not confirm:
             return {"ok": False, "needs_confirm": True, "error": "confirmation required"}
         if spec["kind"] == "ai-mcp":                    # still armed when the config is written, not only now
-            target = dict(target or {}, while_mode=spec["mode"])
-        res = self._dispatch(action_id, spec, target or {})
+            target = dict(target or {}, while_mode=spec["mode"], while_live=stage)
+        if stage:
+            with self._auto_gate:
+                live = getattr(self, stage) == "live" and self._action_live(spec)
+                res = self._dispatch(action_id, spec, target or {}) if live else dict(self.AUTO_OFF)
+        else:
+            res = self._dispatch(action_id, spec, target or {})
         if res.get("ok") and node_id:
             self._record_action(node_id, action_id, res.get("result") or action_id, auto, reason)
         return res
@@ -33786,7 +33853,7 @@ class Responder:
         the edit lock held, on every attempt, so a change that landed meanwhile always wins."""
         if target.get("while_mode") and self._rank(self.mode) < self._rank(target["while_mode"]):
             raise MCPEntryChanged("the response mode was changed; MCP server '%s' was left as it is" % server)
-        if target.get("auto_live") and self.auto_mode != "live":
+        if target.get("while_live") and getattr(self, target["while_live"]) != "live":
             raise MCPEntryChanged("auto-response was turned off; MCP server '%s' was left as it is" % server)
         if target.get("policy_gen") is not None and (
                 self.mcp_policy_gen is None or target["policy_gen"] != self.mcp_policy_gen()):
@@ -35529,7 +35596,7 @@ def make_handler(cache):
                     res = {"ok": False, "error": "nothing to change"}
                 else:
                     res = sc.set_cooldown(payload.get("cooldown_hours"))
-                self._send_json(res, status=200 if res.get("ok") else 400)
+                self._send_json(res, status=200 if res.get("ok") else 500 if res.get("saved") is False else 400)
             elif u.path == "/api/pqc-probe":
                 # The one switch for ALL outbound PQC activity (probes, cert name-learning, DNS lookups).
                 # On the Mesh write whitelist: the Mesh is the authority for a managed host. Turning it ON
@@ -39270,7 +39337,13 @@ class MeshReporter:
             return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": self.fleet.relay(base, out)}
         except urllib.error.HTTPError as e:
             self._audit_apipost(base, False)
-            return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}"}
+            why = ""
+            if base == "/api/mcp-supply-chain":          # a refused or unsaved policy: the mesh shows the reason
+                try:
+                    why = str(json.loads(e.read(65536).decode("utf-8", "replace")).get("error") or "")[:300]
+                except (OSError, ValueError, AttributeError):
+                    pass
+            return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}" + (why and ": " + why)}
         except Exception as e:  # noqa: BLE001
             self._audit_apipost(base, False)
             return {"ok": False, "error": f"could not reach local endpoint: {str(e)[:120]}"}

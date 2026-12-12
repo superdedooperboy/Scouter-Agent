@@ -133,13 +133,15 @@ class FakeResponder:
     def __init__(self, mode="defensive", auto_mode="live", locked=False):
         self.mode, self.auto_mode, self.locked = mode, auto_mode, locked
         self.acts, self.audits, self.logged = [], [], []
+        self.stages = []
         self.fail, self.held = False, set()            # held: the edits it still has an undo record for
 
     def mcp_held(self, action, target):
         return (action, target["server"]) in self.held
 
-    def act(self, action, target, confirm=False, node_id=None, auto=False, reason=None):
+    def act(self, action, target, confirm=False, node_id=None, auto=False, reason=None, stage=None):
         self.acts.append((action, dict(target), auto))
+        self.stages.append(stage)
         if self.fail:
             return {"ok": False, "error": "could not write the MCP config: No space left on device"}
         self.held.add((action, target["server"]))
@@ -236,8 +238,8 @@ class PolicyActions(Base):
         self.run_once(sc)
         self.assertEqual(r.acts, [("pin_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
                                                "block_key": "mcpServers", "project": None,
-                                               "version": "1.2.3", "def": mock.ANY, "policy_gen": 0,
-                                               "auto_live": True}, True)])
+                                               "version": "1.2.3", "def": mock.ANY, "policy_gen": 0}, True)])
+        self.assertEqual(r.stages, ["auto_mode"])              # a pin needs live auto-response until it is written
         r.held.clear()
         self.run_once(sc)
         self.assertEqual(len(r.acts), 1)                       # an operator's unpin is not overruled

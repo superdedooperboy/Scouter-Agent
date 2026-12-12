@@ -15,7 +15,10 @@ Nothing here touches the real home folder, the real Keychain or a real config. P
 """
 import json
 import os
+import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,6 +32,8 @@ sys.path.insert(0, AGENT_DIR)
 import agent  # noqa: E402
 
 TOKEN = "tok-dummy-5f1c9a"
+JS_ENGINE = next((p for p in ("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc",
+                              shutil.which("node")) if p and os.path.exists(p)), None)
 
 
 def fetch(pkg="mcp-fetch"):
@@ -502,6 +507,240 @@ class PolicyOnDisk(Base):
         self.s.set_policy({"cooldown_hours": 24})
         self.assertEqual((self.s.policy_gen(), self.s.cooldown_hours()), (g + 1, 24))
         self.assertEqual(agent.MCPSupplyChain(state_file=self.s.state_file).policy_gen(), g + 1)
+
+    # -- fourth review, finding 1: what an automatic stage decided ends with that stage --
+    def bad_node(self, finding="mcp-malicious-package"):
+        """An alert the evaluator may act on, as the snapshot hands it over, about the entry in the config now."""
+        d = {"finding": finding, "path": self.cfg, "server": "fetch", "client": "Claude Code",
+             "block_key": "mcpServers", "project": None, "def": agent.sc_def_digest(self.servers()["fetch"])}
+        n = {"id": "ai:%s:fetch" % finding, "type": "ai-mcp", "label": "fetch", "severity": "critical", "detail": d}
+        n["rec"] = dict(agent.recommend_response(n), confidence="certain", confidence_rank=5, reversible=True)
+        n["plan"] = {"source": "test", "actions": [n["rec"]]}
+        return n
+
+    def switches(self):
+        return {"off": lambda: self.r.set_auto_mode("off"), "dry-run": lambda: self.r.set_auto_mode("dry-run"),
+                "disarm": lambda: self.r.set_mode("scouting"), "breaker": self.r._trip_breaker}
+
+    def test_an_alert_response_ends_with_the_live_mode_it_was_chosen_under(self):
+        """Through the evaluator. The switch lands after the alert was selected: before the action starts, or
+        between the edit's read and its write."""
+        real_act, real_replace = self.r.act, agent._MCPConfigFile.replace
+        for how in self.switches():
+            for when in ("dispatch", "write"):
+                self.r.mode, self.r.auto_mode = "defensive", "live"
+                self.r._auto_acts.clear()
+                self.save({"mcpServers": {"fetch": fetch("bad")}})
+                before, node, n = self.raw(), self.bad_node(), []
+
+                def act(*a, **kw):
+                    if when == "dispatch":
+                        n.append(1)
+                        self.switches()[how]()
+                    return real_act(*a, **kw)
+
+                def replace(f, *a):
+                    if when == "write" and not n:
+                        n.append(1)
+                        self.save({"mcpServers": {"fetch": fetch("bad")}, "touched": 1})    # so it has to try again
+                        self.switches()[how]()
+                    return real_replace(f, *a)
+                with mock.patch.object(self.r, "act", act), mock.patch.object(agent._MCPConfigFile, "replace", replace):
+                    self.r.auto_evaluate([node])
+                self.assertEqual((n, self.r.ledger, self.stray()), ([1], {}, []), (how, when))
+                if when == "dispatch":
+                    self.assertEqual(self.raw(), before, how)
+                self.assertEqual(self.servers(), {"fetch": fetch("bad")}, (how, when))
+                self.assertFalse(self.r.auto_log[-1]["executed"])
+        self.r.mode, self.r.auto_mode = "defensive", "live"     # switched back on: the same alert is taken up again
+        with mock.patch.object(agent, "notify_all", lambda *a, **kw: None):
+            self.r.auto_evaluate([node])
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    def test_the_rest_of_a_pass_stops_when_it_is_switched_off(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        nodes, logged = [self.bad_node(), dict(self.bad_node(), id="ai:other")], []
+        with mock.patch.object(self.r, "act", lambda *a, **kw: self.r.set_auto_mode("off") and {"ok": False}), \
+                mock.patch.object(self.r, "_auto_record", lambda n, *a, **kw: logged.append(n["id"])):
+            self.r.auto_evaluate(nodes)
+        self.assertEqual(logged, [nodes[0]["id"]])
+
+    def test_every_automatic_action_waits_its_turn_with_the_switch(self):
+        """Not only MCP edits: once "off" has returned, nothing an automatic stage chose before can still run."""
+        target = {"path": os.path.join(self.dir, "x")}
+        for stage, switch in (("auto_mode", self.r.set_auto_mode), ("ai_auto", self.r.set_ai_auto)):
+            setattr(self.r, stage, "live")
+            ran, order, started = [], [], threading.Event()
+
+            def handler(*a):
+                started.set()
+                time.sleep(0.2)
+                order.append("action")
+                return {"ok": True, "result": "x"}
+            with mock.patch.object(self.r, "_dispatch", handler):
+                t = threading.Thread(target=lambda: ran.append(
+                    self.r.act("quarantine", target, confirm=True, auto=True, stage=stage)))
+                t.start()
+                started.wait(5)
+                self.assertTrue(switch("off")["ok"])
+                order.append("off")
+                t.join(5)
+                late = self.r.act("quarantine", target, confirm=True, auto=True, stage=stage)
+                by_hand = self.r.act("quarantine", target, confirm=True)
+            self.assertEqual((order, ran[0]["ok"]), (["action", "off", "action"], True), stage)
+            self.assertEqual((late["ok"], late["changed"], by_hand["ok"]), (False, True, True), stage)
+
+    def test_the_ai_stage_ends_with_its_own_switch(self):
+        self.r.ai = mock.Mock()
+        self.r.ai.available.return_value = True
+        self.r.set_ai_auto("live")
+        victim = os.path.join(self.dir, "dropper")
+        self.save({}, victim)
+        node = {"id": "file:x", "type": "file", "label": "x", "severity": "high", "detail": {"path": victim}}
+
+        def decide(decision, off):
+            def answer(payload):
+                if off:
+                    self.r.set_ai_auto("off")
+                return {"ok": True, "decision": decision, "assessment": "", "confidence": "high"}
+            return answer
+        real_act, real_undo = self.r.act, self.r.undo
+
+        def late(real):
+            def call(*a, **kw):
+                self.r.set_ai_auto("off")
+                return real(*a, **kw)
+            return call
+        with mock.patch.object(agent, "notify_all", lambda *a, **kw: None):
+            for patch, off in ((real_act, True), (late(real_act), False)):
+                self.r.ai_auto = "live"
+                self.r.ai.decide_response = decide("act", off)
+                with mock.patch.object(self.r, "act", patch):
+                    self.r._process_ai_job(node)
+                self.assertTrue(os.path.exists(victim))
+                self.assertEqual(self.r.ledger, {})
+            self.r.ai_auto, self.r.ai.decide_response = "live", decide("act", False)
+            self.r._process_ai_job(node)                       # the positive control
+            self.assertFalse(os.path.exists(victim))
+            self.assertEqual(len(self.r.ledger), 1)
+            token, trip = next(iter(self.r.ledger)), self.r._breaker_tripped
+            with mock.patch.object(self.r, "_active_token_for_node", lambda n: token), \
+                    mock.patch.object(self.r, "_breaker_tripped", lambda: self.r.set_ai_auto("off") and trip()):
+                self.r.ai.decide_response = decide("undo", False)
+                self.r._process_ai_job(node)
+            self.assertFalse(os.path.exists(victim))           # nor does a release the AI chose
+        self.assertEqual((real_undo(token)["ok"], os.path.exists(victim)), (True, True))
+
+    def test_the_sites_quarantine_mode_needs_an_armed_host_not_live_response(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        self.r.auto_mode = "live"
+        self.scan(before_acting=lambda: self.r.set_auto_mode("off"))
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    # -- fourth review, finding 2: the console's own button --
+    def press(self, node, action="quarantine_mcp"):
+        """What the shipped console posts when the operator presses the button on this alert."""
+        page = open(os.path.join(AGENT_DIR, "index.html"), encoding="utf-8").read()
+        js = [re.search(r"^function %s\(.*?^}" % f, page, re.S | re.M).group(0)
+              for f in ("respTarget", "respCurrentTarget", "respDo")]
+        js.append(re.search(r"^function respAct\(.*$", page, re.M).group(0))
+        path = os.path.join(self.dir, "press.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("const say=(typeof print==='function')?print:console.log, document={};\n"
+                    "let selId='n1', histAlerts=[], respState={capabilities:[{id:%s,label:'x'}]};\n"
+                    "const R=new Map([['n1',{type:'ai-mcp',data:%s}]]);\n"
+                    "const alert=say, confirm=()=>true, respAfterAction=()=>{}, toastShow=()=>{};\n"
+                    "const fetch=(u,o)=>{ say(o.body); return {then(){return this},catch(){return this}}; };\n%s\nrespAct(%s);\n"
+                    % (json.dumps(action), json.dumps(node), "\n".join(js), json.dumps(action)))
+        out = subprocess.run([JS_ENGINE, path], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return json.loads(out.stdout)
+
+    @unittest.skipUnless(JS_ENGINE, "no JavaScript engine here")
+    def test_the_button_on_an_old_allowlist_finding_is_refused(self):
+        for gen in (0, None):                                  # 0: decided before any policy change was counted
+            self.s.set_policy({"allowlist": ["npm:good"], "mode": "quarantine"})
+            if gen == 0:
+                self.s.state["policy_gen"] = 0
+            self.r.mode = "scouting"
+            self.save({"mcpServers": {"fetch": fetch("bad")}})
+            before = self.raw()
+            node = next(n for n in self.scan().values() if n["detail"]["finding"] == "mcp-unapproved")
+            self.r.mode = "defensive"
+            body = self.press(node)
+            self.assertEqual(body["target"]["policy_gen"], node["detail"]["policy_gen"])
+            self.s.set_policy({"allowlist": ["npm:good", "npm:bad"]})
+            res = self.r.act(body["action"], body["target"], body["confirm"], node_id=body["node_id"])
+            self.assertEqual((res["ok"], res["changed"], self.raw(), self.r.ledger), (False, True, before, {}))
+            self.assertIn("policy was changed", res["error"])
+        self.s.set_policy({"allowlist": ["npm:good"], "mode": "advisory"})
+        node = next(n for n in self.scan().values() if n["detail"]["finding"] == "mcp-unapproved")
+        body = self.press(node)                                # the policy still stands: the button works
+        self.assertTrue(self.r.act(body["action"], body["target"], body["confirm"])["ok"])
+        self.assertEqual(self.servers(), {})
+
+    @unittest.skipUnless(JS_ENGINE, "no JavaScript engine here")
+    def test_a_malicious_package_does_not_depend_on_the_allowlist(self):
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        node = self.bad_node()
+        node["detail"]["policy_gen"] = self.s.policy_gen()
+        body = self.press(node)
+        self.assertNotIn("policy_gen", body["target"])
+        self.s.set_policy({"allowlist": ["npm:bad"]})
+        self.assertTrue(self.r.act(body["action"], body["target"], body["confirm"])["ok"])
+
+    # -- fourth review, finding 3: a policy that could not be saved --
+    def audited(self):
+        with open(self.r.audit_file, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def reloaded(self):
+        s = agent.MCPSupplyChain(state_file=self.s.state_file)
+        return s.policy(), s.cooldown_hours(), s.policy_gen()
+
+    def test_a_policy_that_cannot_be_saved_is_not_applied(self):
+        self.assertTrue(self.s.set_policy({"allowlist": ["npm:good"], "mode": "quarantine", "cooldown_hours": 24},
+                                          source="mesh", by="site-a", rev="1" * 24)["ok"])
+        before = self.reloaded()
+        real = {"replace": os.replace, "fsync": agent._fsync_file}
+
+        def refuse(*a):
+            if len(a) == 2 and a[1] != self.s.state_file:
+                return real["replace"](*a)
+            raise OSError(28, "No space left on device")
+        new = {"allowlist": ["npm:good", "npm:bad"], "mode": "advisory", "cooldown_hours": 96}
+        for broken in (mock.patch.object(agent.os, "replace", refuse), mock.patch.object(agent, "_fsync_file", refuse)):
+            for change in (lambda: self.s.set_policy(new, source="mesh", by="site-b", rev="2" * 24),
+                           lambda: self.s.set_cooldown(96)):
+                with broken:
+                    res = change()
+                self.assertEqual((res["ok"], res["saved"]), (False, False))
+                self.assertIn("No space left on device", res["error"])
+                now = (self.s.policy(), self.s.cooldown_hours(), self.s.policy_gen())
+                self.assertEqual((now, self.reloaded()), (before, before))      # in force = what a restart loads
+                line = self.audited()[-1]
+                self.assertTrue(line["result"].startswith("error:not saved"), line)
+                self.assertFalse(os.path.exists(self.s.state_file + ".tmp"))
+        self.assertEqual(self.s.policy()["rev"], "1" * 24)         # so the mesh sees it has not arrived and sends it again
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        self.scan()                                            # and the policy that stayed is still enforced
+        self.assertEqual(self.servers(), {})
+        res = self.s.set_policy(new, source="mesh", by="site-b", rev="2" * 24)
+        policy, hours, gen = self.reloaded()
+        self.assertEqual((res["ok"], policy["mode"], policy["rev"], policy["by"], hours, gen),
+                         (True, "advisory", "2" * 24, "site-b", 96, before[2] + 1))
+        self.assertEqual(self.audited()[-1]["result"], "ok")
+
+    def test_a_posture_that_cannot_be_saved_says_so(self):
+        self.r.launch_policy = "restore"
+        self.assertNotIn("warning", self.r.set_auto_mode("live"))
+        self.r.settings_file = os.path.join(self.dir, "missing", "settings.json")
+        res = self.r.set_auto_mode("off")                      # switching off works on a full disk as well
+        self.assertEqual((res["ok"], res["saved"], self.r.auto_mode), (True, False, "off"))
+        self.assertIn("After a restart", res["warning"])
+        self.assertTrue(self.audited()[-1]["result"].startswith("applied, not saved"))
+        self.assertFalse(self.r.set_launch_policy("scouting")["ok"])
+        self.assertEqual(self.r.launch_policy, "restore")
 
     def test_every_part_that_starts_the_server_counts(self):
         for change in ({"args": ["-y", "bad2"]}, {"command": "bunx"}, {"cwd": "/srv"}, {"url": "https://x.example"},

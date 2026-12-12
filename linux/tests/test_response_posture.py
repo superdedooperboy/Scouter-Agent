@@ -36,6 +36,35 @@ class Held:
         return self.lock.__exit__(*a)
 
 
+class AfterGate:
+    """The gate, which runs `then` on another thread once it's open again after `check` was called."""
+
+    def __init__(self, lock, then):
+        self.lock, self.then, self.depth, self.armed = lock, then, 0, False
+
+    def after(self, check):
+        def call():
+            self.armed = True
+            return check()
+        return call
+
+    def __enter__(self):
+        got = self.lock.__enter__()
+        self.depth += 1
+        return got
+
+    def __exit__(self, *a):
+        self.depth -= 1
+        run = self.then if self.armed and not self.depth else None
+        if run:
+            self.then = None
+        self.lock.__exit__(*a)
+        if run:
+            t = threading.Thread(target=run)
+            t.start()
+            t.join(15)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -190,7 +219,7 @@ class Saving(Base):
         self.r.set_auto_mode("live")
         nodes = [self.alert(str(i)) for i in range(self.r.BREAKER_MAX + 1)]
         with self.no_space():
-            self.r.auto_evaluate(nodes)
+            self.r.auto_evaluate([dict(n, severity="info") for n in nodes])     # "info": none go to the AI worker
             self.assertEqual([self.there(n) for n in nodes], [False] * self.r.BREAKER_MAX + [True])
             self.assertEqual(self.posture(self.r), ("defensive", "dry-run", "dry-run", "restore"))
             self.assertEqual(self.posture(self.responder())[1:3], ("live", "live"))     # what the warning is about
@@ -211,12 +240,17 @@ class Saving(Base):
         self.retried()
         self.assertEqual(self.responder().auto_mode, "off")
 
+    def over_the_limit(self, stage=None):
+        """One more automatic choice when the breaker has no slot left."""
+        self.r._auto_acts.extend([time.time()] * self.r.BREAKER_MAX)
+        return self.r._auto_act(stage or self.r.auto_stage("auto_mode"), lambda: self.fail("it was carried out"))
+
     def test_a_later_save_covers_the_pending_one(self):
         self.r.SETTINGS_RETRY = 0.5
         self.r.set_launch_policy("restore")
         self.r.set_auto_mode("live")
         with self.no_space():
-            self.assertTrue(self.r._trip_breaker())
+            self.assertIsNone(self.over_the_limit())
         self.assertNotIn("warning", self.r.set_auto_mode("live"))       # the operator's later choice saves it all
         self.retried()
         self.assertEqual((self.r.auto_mode, self.responder().auto_mode), ("live", "live"))
@@ -224,15 +258,17 @@ class Saving(Base):
 
     def test_a_breaker_with_nothing_left_to_pause_says_nothing(self):
         self.r.auto_mode = "live"
+        stage = self.r.auto_stage("auto_mode")
         self.r.set_auto_mode("off")
-        self.assertFalse(self.r._trip_breaker())
-        self.assertEqual((self.r.auto_mode, self.notes), ("off", []))
+        self.assertTrue(self.over_the_limit(stage)["changed"])
+        self.assertEqual((self.r.auto_mode, self.notes, self.audited("auto-breaker-trip")), ("off", [], []))
 
 
 class Breaker(Base):
     """Fifth review: both automatic stages share one limit."""
 
     def go_live(self, used):
+        self.r.set_launch_policy("restore")                     # so that responder() shows what was saved
         self.r.set_auto_mode("live")
         self.r.set_ai_auto("live")
         self.r._auto_acts.extend([time.time()] * used)
@@ -293,11 +329,66 @@ class Breaker(Base):
         self.assertEqual(len(self.r._auto_acts), self.r.BREAKER_MAX)
         self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
 
+    def trip_then_enable(self, ai):
+        """What happens meanwhile: the AI stage meets the full window, then the operator switches rules on again."""
+        def run():
+            self.r._process_ai_job(ai)
+            self.assertTrue(self.r.set_auto_mode("live")["ok"])
+        return run
+
+    def check_still_live(self, rule):
+        """One pause for the old alerts, then the operator's choice stands until a new alert meets the limit."""
+        self.assertEqual((self.r.auto_mode, self.responder().auto_mode, len(self.r._auto_acts)),
+                         ("live", "live", self.r.BREAKER_MAX))
+        self.assertEqual((len(self.audited("auto-breaker-trip")), len(self.r.ledger)), (1, 0))
+        self.assertTrue(self.there(rule))
+        fresh = self.alert("fresh")
+        self.r.auto_evaluate([dict(fresh, severity="info")])
+        self.assertEqual((self.r.auto_mode, self.there(fresh)), ("dry-run", True))
+        self.assertEqual(len(self.audited("auto-breaker-trip")), 2)
+
+    def test_an_old_check_does_not_pause_what_was_switched_on_again(self):
+        """Sixth review: the evaluator has seen the full window, and the rest happens as soon as the gate opens."""
+        self.go_live(self.r.BREAKER_MAX)
+        self.decide("act")
+        rule = self.alert("rule")
+        self.r._auto_gate = gate = AfterGate(self.r._auto_gate, self.trip_then_enable(self.alert("ai")))
+        with mock.patch.object(self.r, "_breaker_tripped", gate.after(self.r._breaker_tripped)):
+            self.r.auto_evaluate([dict(rule, severity="info")])
+        self.assertIsNone(gate.then)
+        self.check_still_live(rule)
+
+    def test_nor_does_a_choice_held_before_the_check(self):
+        self.go_live(self.r.BREAKER_MAX)
+        self.decide("act")
+        rule, meanwhile, real = self.alert("rule"), [self.trip_then_enable(self.alert("ai"))], self.r._auto_act
+
+        def late(*a):
+            if meanwhile:
+                meanwhile.pop()()
+            return real(*a)
+        with mock.patch.object(self.r, "_auto_act", late):
+            self.r.auto_evaluate([dict(rule, severity="info")])
+        self.check_still_live(rule)
+
+    def test_switching_on_before_the_pause_is_saved(self):
+        self.go_live(self.r.BREAKER_MAX)
+        rule, real = self.alert("rule"), self.r._breaker_paused
+
+        def slow():
+            self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
+            self.assertTrue(self.r.set_auto_mode("live")["ok"])
+            real()
+        with mock.patch.object(self.r, "_breaker_paused", slow):
+            self.r.auto_evaluate([dict(rule, severity="info")])
+        self.assertEqual(self.responder().ai_auto, "dry-run")
+        self.check_still_live(rule)
+
     def test_a_failed_action_gives_its_slot_back(self):
         self.go_live(self.r.BREAKER_MAX - 1)
         gone, node = self.alert("gone"), self.alert("a")
         os.remove(gone["detail"]["path"])
-        self.r.auto_evaluate([gone, node])
+        self.r.auto_evaluate([dict(n, severity="info") for n in (gone, node)])
         self.assertEqual((self.there(node), len(self.r._auto_acts)), (False, self.r.BREAKER_MAX))
         self.assertEqual(self.r.auto_mode, "live")              # full, not exceeded: the next one pauses it
 

@@ -33055,20 +33055,22 @@ class Responder:
 
     # ---- circuit breaker (live auto) ----
     def _auto_act(self, stage, run):
-        """Carry out one choice of an automatic stage. Checking the breaker, acting and counting are one step under
-        the gate both stages use, so together they can't exceed the limit. A failed action takes no slot. Returns the
-        result, or None when the breaker had no slot left and has paused both stages."""
+        """Carry out one choice of an automatic stage. Checking the breaker, then acting and counting or pausing, is
+        one step under the gate both stages and the switches use: together the stages can't exceed the limit, and a
+        pause can't land on a stage that was switched on again after the check. A failed action takes no slot.
+        Returns the result, or None when the breaker had no slot left and has paused both stages."""
         with self._auto_gate:
             if not self._stage_holds(stage):
-                return dict(self.AUTO_OFF)
-            full = self._breaker_tripped()
-            if not full:
+                return dict(self.AUTO_OFF)               # also when the other stage's choice tripped the breaker
+            if not self._breaker_tripped():
                 res = run()
                 if res.get("ok"):
                     self._note_breaker()
                 return res
-        # outside the gate: this saves and notifies. If the other stage got here first, its pause counts for both.
-        return None if self._trip_breaker() else dict(self.AUTO_OFF)
+            with _MCP_EDIT_LOCK, self.lock:
+                self._pause_live()
+        self._breaker_paused()
+        return None
 
     def _breaker_tripped(self):
         now = time.time()
@@ -33081,13 +33083,10 @@ class Responder:
         with self.lock:
             self._auto_acts.append(time.time())
 
-    def _trip_breaker(self):
-        """Pause both automatic stages (one breaker bounds them). Returns False when neither was live any more."""
-        with self._auto_gate, _MCP_EDIT_LOCK, self.lock:
-            paused = self._pause_live()
-        if not paused:
-            return False
-        err = self._save_settings()                      # the pause is in force either way
+    def _breaker_paused(self):
+        """Save and report the breaker's pause, which is in force by now. Not under the gate: both can be slow. The
+        settings are saved as they are by then, so a stage switched on again meanwhile stays on."""
+        err = self._save_settings()
         self._audit("auto-breaker-trip",
                     {"max": self.BREAKER_MAX, "window_s": self.BREAKER_WINDOW},
                     "downgraded live -> dry-run" + (", not saved: " + err if err else ""))
@@ -33099,7 +33098,6 @@ class Responder:
                             if err else ""), None)
         except Exception:  # noqa: BLE001
             pass
-        return True
 
     def _notify_auto(self, n, rec, res):
         try:

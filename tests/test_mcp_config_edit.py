@@ -556,8 +556,12 @@ class PolicyOnDisk(Base):
         return n
 
     def switches(self):
+        def trip():
+            """Another automatic choice, with no slot left in the breaker."""
+            self.r._auto_acts.extend([time.time()] * self.r.BREAKER_MAX)
+            self.assertIsNone(self.r._auto_act(self.r.auto_stage("auto_mode"), lambda: self.fail("it was carried out")))
         return {"off": lambda: self.r.set_auto_mode("off"), "dry-run": lambda: self.r.set_auto_mode("dry-run"),
-                "disarm": lambda: self.r.set_mode("scouting"), "breaker": self.r._trip_breaker}
+                "disarm": lambda: self.r.set_mode("scouting"), "breaker": trip}
 
     def test_an_alert_response_ends_with_the_live_mode_it_was_chosen_under(self):
         """Through the evaluator. The switch lands after the alert was selected: before the action starts, or
@@ -589,6 +593,7 @@ class PolicyOnDisk(Base):
                     self.assertEqual(self.raw(), before, how)
                 self.assertEqual(self.servers(), {"fetch": fetch("bad")}, (how, when))
                 self.assertFalse(self.r.auto_log[-1]["executed"])
+        self.r._auto_acts.clear()
         self.r.mode, self.r.auto_mode = "defensive", "live"     # switched back on: the same alert is taken up again
         with mock.patch.object(agent, "notify_all", lambda *a, **kw: None):
             self.r.auto_evaluate([node])

@@ -502,6 +502,7 @@ agents, versioned independently.
   pass had already planned.
 - **The circuit breaker's limit holds for both automatic stages together.** Both agents. When an alert response and
   the AI stage acted at the same moment, each could take the last slot, so one action more than the limit went through.
+  And a pause that one of them had already decided on can no longer undo your choice to switch the stage back on.
 - **`--launch-policy` applies to one launch, as documented.** Both agents; released since it was added. Saving any
   response setting wrote it to disk, so a single start with `--launch-policy restore` made later starts resume armed.
 - **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client

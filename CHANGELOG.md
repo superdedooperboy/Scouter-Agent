@@ -365,6 +365,12 @@ agents, versioned independently.
   - Malicious-package and threat-intel matches on MCP servers now count as intel-corroborated, so
     live auto-response in Defensive mode quarantines them.
   - Saving the policy starts a rescan at once rather than waiting for the next 10-minute pass.
+  - The policy also turns registry lookups on (the default) or off. `--no-supply-chain-lookups` still keeps
+    them off whatever the policy says.
+  - On a managed host the managing server is the authority, site by site, and the host opts into nothing.
+    Each report names the policy the host runs, and the server sends its site's policy again when that
+    differs: after the host was offline, enrolled late, changed sites or had its policy edited locally
+    (Mesh 0.7.93 or later).
   - The Linux console's response panel now offers the MCP actions (quarantine, restore, pin and
     unpin) on MCP findings, as the macOS console does.
 - **MCP supply-chain trust, part 5: the same checks beyond MCPs.** Both agents, on the endpoint,

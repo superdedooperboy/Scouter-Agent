@@ -5239,7 +5239,7 @@ function renderAiSurface(){
 function aiSupplyBar(sc){
   if(!sc||sc.enabled===false) return '<div class="hint" style="margin:0 0 8px">MCP supply-chain checks are off (started with <code>--no-supply-chain</code>).</div>';
   const osv=sc.osv||{}, intel=(osv.npm||osv.pypi)?'ready':(osv.available?'loading':'unavailable');
-  const look=sc.lookups_active?'on':(sc.lookups?'paused while isolated':'off');
+  const look=sc.lookups_active?'on':(sc.lookups?'paused while isolated':((sc.policy||{}).lookups_locked_off?'off (--no-supply-chain-lookups)':'off'));
   return '<div style="margin:0 0 8px;display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;font-size:12px" class="hint">'+
     '<span><b>Supply chain</b> · '+(sc.resolved||0)+' of '+(sc.servers||0)+' resolved to code</span>'+
     '<span title="Malicious-package matches come from the offline OSV archive; package names never leave this host for them.">Malicious-package intel: '+esc(intel)+'</span>'+
@@ -5322,23 +5322,24 @@ function aiSupplyPolicyLine(p, unapproved){
 function aiSupplyPolicyToggle(){
   const box=document.getElementById('aiSupplyPolicy'), btn=document.getElementById('aiSupplyPolicyBtn'); if(!box) return;
   if(box.style.display!=='none'){ box.style.display='none'; if(btn) btn.textContent='Edit policy'; return; }
-  const p=AI_SUPPLY_POLICY||{lines:[],mode:'advisory',auto_pin:true};
+  const p=AI_SUPPLY_POLICY||{lines:[],mode:'advisory',auto_pin:true,lookups:true};
   box.style.display=''; if(btn) btn.textContent='Close policy';
   box.innerHTML='<div class="hint" style="font-size:12px;margin-bottom:6px">One server per line: <code>npm:@scope/pkg@1.2.3|1.2.4</code>, <code>pypi:mcp-server-git==0.6.2</code>, '+
     '<code>oci:mcp/github@sha256:…</code>, <code>remote:mcp.example.com</code> or <code>server:my-tool</code>. Leave the version off to allow any version. '+
-    'An empty list turns the allowlist off.'+(p.source==='mesh'?' <b>Your managing server set this policy; it may push it again.</b>':'')+'</div>'+
+    'An empty list turns the allowlist off.'+(p.source==='mesh'?' <b>Your managing server set this policy for this site, and replaces any change made here.</b>':'')+'</div>'+
     '<label for="aiSupplyAllow" class="hint" style="font-size:12px">Allowed MCP servers</label>'+
     '<textarea id="aiSupplyAllow" rows="6" spellcheck="false" style="width:100%;font-family:var(--mono,monospace);font-size:12px">'+esc((p.lines||[]).join('\n'))+'</textarea>'+
     '<div style="display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;margin-top:6px;font-size:12px" class="hint">'+
     '<label for="aiSupplyMode">Servers not on the list <select id="aiSupplyMode"><option value="advisory"'+(p.mode!=='quarantine'?' selected':'')+'>are flagged</option>'+
     '<option value="quarantine"'+(p.mode==='quarantine'?' selected':'')+'>are quarantined when armed</option></select></label>'+
     '<label for="aiSupplyAutoPin" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="aiSupplyAutoPin"'+(p.auto_pin?' checked':'')+'> Auto-pin clean servers</label>'+
+    '<label for="aiSupplyLookups" style="display:inline-flex;gap:6px;align-items:center" title="Ask npm and PyPI about packages that came from them, for publish times and provenance."><input type="checkbox" id="aiSupplyLookups"'+(p.lookups!==false?' checked':'')+'> Look up public packages</label>'+
     '<button class="btn" onclick="aiSupplyPolicySave()">Save policy</button><span id="aiSupplyPolicyMsg"></span></div>';
 }
 function aiSupplyPolicySave(){
-  const ta=document.getElementById('aiSupplyAllow'), md=document.getElementById('aiSupplyMode'), ap=document.getElementById('aiSupplyAutoPin'),
+  const ta=document.getElementById('aiSupplyAllow'), md=document.getElementById('aiSupplyMode'), ap=document.getElementById('aiSupplyAutoPin'), lk=document.getElementById('aiSupplyLookups'),
         msg=document.getElementById('aiSupplyPolicyMsg'); if(!ta) return;
-  const body={policy:{allowlist:ta.value, mode:md?md.value:'advisory', auto_pin:!!(ap&&ap.checked)}};
+  const body={policy:{allowlist:ta.value, mode:md?md.value:'advisory', auto_pin:!!(ap&&ap.checked), lookups:!lk||lk.checked}};
   fetch('/api/mcp-supply-chain',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     .then(r=>r.json()).then(d=>{
       if(!d.ok){ if(msg) msg.textContent=d.error||'Not saved'; return; }

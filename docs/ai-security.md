@@ -113,7 +113,8 @@ as files; git itself is never run, because a repository's config can make git ru
   installed package is looked up only when a lock file or the package manager's cache shows that it came
   from npm or PyPI, and no registry setting that applies to it (project, folders above it, home, system,
   environment or install command) points anywhere else. Otherwise its name stays on the host. Lookups
-  pause while the host is isolated, and `--no-supply-chain-lookups` turns them off.
+  pause while the host is isolated. The MCP policy turns them off, for one host or for a managed site, and
+  `--no-supply-chain-lookups` keeps them off whatever the policy says.
 
 **Provenance and trust.** For a public npm or PyPI package, lookups also read whether the version
 was published with a signed provenance attestation (npm's Sigstore attestations, PyPI's PEP 740), who

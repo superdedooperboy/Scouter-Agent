@@ -393,6 +393,64 @@ class PolicyOutcomes(Base):
         self.assertEqual(self.s.policy_view()["by"], "dana (10.0.0.5)")
 
 
+class SiteAuthority(Base):
+    """The managing server is the authority for its site: the host runs the policy it sent, names it in every
+    report, and a change made on the host is visible as one."""
+    REV = "0a" * 12
+
+    def push(self, s, rev=REV, **policy):
+        return s.set_policy(dict({"allowlist": [], "mode": "advisory", "auto_pin": True, "lookups": True,
+                                  "cooldown_hours": 72}, **policy), source="mesh", by="dana", rev=rev)
+
+    def test_the_revision_survives_a_restart_and_only_a_server_sets_it(self):
+        s = self.sc()
+        self.assertIsNone(s.policy()["rev"])
+        self.assertTrue(self.push(s)["ok"])
+        self.assertEqual(self.sc().policy()["rev"], self.REV)
+        for bad in ("x", 7, None, self.REV + "0", "../" + self.REV):
+            self.push(s, rev=bad)
+            self.assertIsNone(s.policy()["rev"], bad)
+        s.set_policy({"mode": "advisory"}, source="local", rev=self.REV)
+        self.assertIsNone(s.policy()["rev"])
+
+    def test_a_change_made_here_clears_it(self):
+        s = self.sc()
+        self.push(s)
+        s.set_policy({"mode": "quarantine"})
+        self.assertIsNone(s.policy()["rev"])
+        self.push(s)
+        s.set_cooldown(24)
+        self.assertIsNone(s.policy()["rev"])
+        self.assertFalse(self.push(s, allowlist=["nonsense"])["ok"])       # a refused policy changes nothing
+        self.assertIsNone(s.policy()["rev"])
+
+    def test_the_policy_turns_lookups_off_and_on(self):
+        s = self.sc(lookups=True)
+        self.assertTrue(s._lookups_ok())                                   # on by default, nothing to opt into
+        self.push(s, lookups=False)
+        self.assertEqual((s._lookups_ok(), s.summary()["lookups"], s.policy_view()["lookups"]), (False, False, False))
+        s.set_policy({"mode": "advisory"}, source="mesh")                  # a policy that doesn't mention it keeps it
+        self.assertFalse(s._lookups_ok())
+        self.push(s)
+        self.assertTrue(s._lookups_ok())
+
+    def test_the_command_line_switch_still_wins(self):
+        s = self.sc(lookups=False)
+        self.push(s)
+        self.assertFalse(s._lookups_ok())
+        self.assertTrue(s.policy_view()["lookups_locked_off"])
+
+    def test_every_report_names_it(self):
+        with open(os.path.join(AGENT_DIR, "agent.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"mcp_policy_rev": (getattr(self.cache, "supply_chain", None).policy()["rev"] or ""', src)
+        self.assertIn('rev=payload.get("rev"))', src)
+        with open(os.path.join(AGENT_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("lookups:!lk||lk.checked", page)
+        self.assertIn('id="aiSupplyLookups"', page)
+
+
 class Responding(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

@@ -12325,6 +12325,8 @@ class MCPSupplyChain:
             return {"ok": False, "error": "hours must be between 1 and 2160"}
         with self.lock:
             self.state["cooldown_hours"] = h
+            if isinstance(self.state.get("policy"), dict):
+                self.state["policy"]["rev"] = None      # no longer exactly what the managing server sent
             self._save()
         return {"ok": True, "cooldown_hours": h}
 
@@ -12336,7 +12338,8 @@ class MCPSupplyChain:
             return True
 
     def _lookups_ok(self):
-        return bool(self.enabled and self.lookups and not self._isolated())
+        """Lookups run unless the policy, --no-supply-chain-lookups or host isolation stops them."""
+        return bool(self.enabled and self.lookups and self.policy()["lookups"] and not self._isolated())
 
     def targets(self):
         names = {k: set(v) for k, v in SC_KNOWN_MCP.items()}
@@ -13012,7 +13015,7 @@ class MCPSupplyChain:
         with self.lock:
             osv = self.osv if (self.osv is not None and getattr(self.osv, "enabled", False)) else None
             idx = (getattr(osv, "_idx", None) or {}) if osv is not None else {}
-            return dict(self.last, enabled=self.enabled, lookups=bool(self.lookups),
+            return dict(self.last, enabled=self.enabled, lookups=bool(self.lookups and self.policy()["lookups"]),
                         lookups_active=self._lookups_ok(), cooldown_hours=self.cooldown_hours(),
                         targets=sum(len(v) for v in self.targets().values()),
                         targets_refreshed=self.state["targets"].get("ts") or None,
@@ -13461,16 +13464,18 @@ class MCPSupplyChain:
     def policy(self):
         """The MCP policy this endpoint runs: allowlist (parsed entries and the lines they came from),
         mode (advisory flags unapproved servers; quarantine also removes them when the host is armed),
-        auto_pin, and who set it last."""
+        auto_pin, lookups (ask public registries about packages that came from them), and who set it last.
+        `rev` names the exact policy a managing server sent: the agent reports it, so the server can tell when
+        this host runs something other than its site's policy. A change made here clears it."""
         p = self.state.get("policy") if isinstance(self.state.get("policy"), dict) else {}
         return {"allowlist": list(p.get("allowlist") or []), "lines": list(p.get("lines") or []),
                 "mode": p.get("mode") if p.get("mode") in SC_ALLOW_MODES else "advisory",
-                "auto_pin": p.get("auto_pin") is not False, "source": p.get("source"), "by": p.get("by"),
-                "updated": p.get("updated")}
+                "auto_pin": p.get("auto_pin") is not False, "lookups": p.get("lookups") is not False,
+                "source": p.get("source"), "by": p.get("by"), "rev": p.get("rev"), "updated": p.get("updated")}
 
-    def set_policy(self, payload, source="local", by=None):
-        """Change any of allowlist / mode / auto_pin / cooldown_hours. A bad allowlist line rejects the whole
-        change, so a typo never silently approves or drops a server."""
+    def set_policy(self, payload, source="local", by=None, rev=None):
+        """Change any of allowlist / mode / auto_pin / lookups / cooldown_hours. A bad allowlist line rejects
+        the whole change, so a typo never silently approves or drops a server."""
         if not isinstance(payload, dict):
             return {"ok": False, "error": "nothing to change"}
         with self.lock:
@@ -13487,24 +13492,28 @@ class MCPSupplyChain:
             new["mode"] = payload["mode"]
         if "auto_pin" in payload:
             new["auto_pin"] = bool(payload.get("auto_pin"))
+        if "lookups" in payload:
+            new["lookups"] = bool(payload.get("lookups"))
         if "cooldown_hours" in payload:
             r = self.set_cooldown(payload.get("cooldown_hours"))
             if not r.get("ok"):
                 return r
         new["source"] = str(source or "local")[:40]
         new["by"] = re.sub(r"[^\w .@:+()-]", "", str(by or ""))[:80] or None
+        new["rev"] = rev if source == "mesh" and isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{24}", rev) else None
         new["updated"] = int(self.clock())
         with self.lock:
             self.state["policy"] = new
             self._save()
-        self._policy_audit("mcp-policy", {"mode": new["mode"], "auto_pin": new["auto_pin"],
+        self._policy_audit("mcp-policy", {"mode": new["mode"], "auto_pin": new["auto_pin"], "lookups": new["lookups"],
                                           "entries": len(new["allowlist"])}, "ok")
         return {"ok": True, "policy": self.policy_view()}
 
     def policy_view(self):
         p = self.policy()
         return {"lines": p["lines"], "entries": len(p["allowlist"]), "mode": p["mode"], "auto_pin": p["auto_pin"],
-                "source": p["source"], "by": p["by"], "updated": p["updated"],
+                "lookups": p["lookups"], "lookups_locked_off": not self.lookups,
+                "source": p["source"], "by": p["by"], "rev": p["rev"], "updated": p["updated"],
                 "cooldown_hours": self.cooldown_hours()}
 
     def _policy_audit(self, what, fields, result):
@@ -35323,7 +35332,8 @@ def make_handler(cache):
                     # Phase 4: allowlist / mode / auto-pin / cool-down, set here or pushed by a managing server
                     src = "mesh" if getattr(self, "_mesh_write", False) else "local"
                     res = sc.set_policy(payload["policy"], source=src,
-                                        by=(payload.get("by") if src == "mesh" else "local console"))
+                                        by=(payload.get("by") if src == "mesh" else "local console"),
+                                        rev=payload.get("rev"))
                     ais = getattr(cache, "ai_surface", None)
                     if res.get("ok") and ais is not None and hasattr(ais, "rescan"):
                         ais.rescan()                 # apply it now, not at the next scheduled pass
@@ -38161,6 +38171,10 @@ class MeshReporter:
             "vulns": (self.cache.vulns.fleet_summary()           # CTEM-Lite: compact vuln rollup for the fleet view
                       if getattr(self.cache, "vulns", None) and self.cache.vulns.enabled else None),
             "fidelity": self._fidelity_summary(),                # noisy-detection rollup for the fleet fidelity view
+            # Which managing-server MCP policy this host runs ("" = none): the server re-sends the site's policy
+            # when this is not it, so a host that was offline, enrolled late or changed sites catches up.
+            "mcp_policy_rev": (getattr(self.cache, "supply_chain", None).policy()["rev"] or ""
+                               if getattr(self.cache, "supply_chain", None) else None),
             "browser": self._browser_summary(),                  # browser-guard (extension) threat rollup
             "sensors": self._sensor_health(meta),                # sensor coverage, reported independently of connectivity
         }

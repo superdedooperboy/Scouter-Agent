@@ -1732,6 +1732,82 @@ def run(cmd, timeout=15, env=None):
         return 1, "", str(e)
 
 
+# >>> root exec path (shared: byte-identical in both agents, tests/test_root_exec_path.py enforces it)
+# A root agent starts helpers by name, so every directory on PATH decides what root runs. Homebrew's bin
+# directory belongs to the user who installed it: a `ps` or `codesign` placed there would have run as root.
+# At startup a root agent rebuilds PATH from the system directories plus the entries only root can change.
+# Tools that live elsewhere are found with find_tool() and run as whoever controls them, never as root.
+ROOT_SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+TOOL_PATH_ENV = "SCOUTER_TOOL_PATH"              # the PATH we were started with, kept across a re-exec
+MAC_TOOL_DIRS = ("/usr/local/bin", "/opt/homebrew/bin")
+MAC_CLT_DIR = "/Library/Developer/CommandLineTools"
+MAC_XCODE_LINK = "/var/db/xcode_select_link"
+MAC_XCODE_DIR = "/Applications/Xcode.app/Contents/Developer"
+_TOOL_DIRS = None                                # None until a root agent has rebuilt its PATH
+
+
+def harden_exec_env(env=None, euid=None, controller=None, platform=None):
+    """Make bare command names safe for a root agent. Returns notes worth showing at startup; does nothing
+    when the agent is not root. `controller` answers who controls a path (pqc_exec_controller)."""
+    global _TOOL_DIRS
+    env = os.environ if env is None else env
+    if (os.geteuid() if euid is None else euid) != 0:
+        return []
+    controller = controller or pqc_exec_controller
+    mac = (platform or sys.platform) == "darwin"
+    started_with = env.get(TOOL_PATH_ENV) or env.get("PATH") or ""
+    keep, dropped = list(ROOT_SYSTEM_PATH), []
+    entries = [d for d in started_with.split(os.pathsep) if d.startswith("/")]     # "" and "." mean the cwd
+    for d in entries:
+        real = os.path.realpath(d)                # the resolved directory: a link could be repointed later
+        if d in keep or real in keep or d in dropped or not os.path.isdir(real):
+            continue
+        if controller(d) is None:
+            keep.append(real)
+        else:
+            dropped.append(d)
+    env[TOOL_PATH_ENV] = os.pathsep.join(entries)
+    env["PATH"] = os.pathsep.join(keep)
+    _TOOL_DIRS = list(dict.fromkeys((list(MAC_TOOL_DIRS) if mac else []) + entries + keep))
+    notes = []
+    if dropped:
+        notes.append("not running tools as root from %s: another user can change what is there"
+                     % ", ".join(dropped))
+    if mac:
+        note = _root_developer_dir(env, controller)
+        if note:
+            notes.append(note)
+    return notes
+
+
+def _root_developer_dir(env, controller):
+    """macOS: /usr/bin/git and /usr/bin/python3 are stubs that run the selected developer tools. An Xcode
+    dragged into place belongs to the user who did it, so root uses Apple's root-owned tools instead."""
+    cur = env.get("DEVELOPER_DIR") or ""
+    if not cur:
+        cur = MAC_XCODE_LINK if os.path.exists(MAC_XCODE_LINK) else MAC_XCODE_DIR
+    if not os.path.isdir(cur) or controller(cur) is None:
+        return None
+    shown = os.path.realpath(cur)
+    env["DEVELOPER_DIR"] = MAC_CLT_DIR
+    if os.path.isdir(MAC_CLT_DIR):
+        return "using Apple's Command Line Tools for git: %s belongs to another user" % shown
+    return ("git is unavailable to the root agent: %s belongs to another user and Apple's Command Line "
+            "Tools are not installed (xcode-select --install)" % shown)
+
+
+def tool_path():
+    """The search path for tools outside the system directories. Never PATH for a root process."""
+    return os.environ.get("PATH", "") if _TOOL_DIRS is None else os.pathsep.join(_TOOL_DIRS)
+
+
+def find_tool(name):
+    """Where `name` is installed, Homebrew included. For detection, and for tools that are then run through
+    pqc_run_tool() or as the logged-in user: the file may be one another user controls."""
+    return shutil.which(name) if _TOOL_DIRS is None else shutil.which(name, path=tool_path())
+# <<< root exec path
+
+
 # Commands that require root AND go through macOS Authorization Services, which means invoking them
 # as a normal user puts a CREDENTIAL DIALOG in front of whoever is logged in — repeatedly, on the
 # collector's own schedule, with no explanation the user can connect to anything they did.
@@ -1778,7 +1854,7 @@ def _loopback_http(url):
 def _terminal_notifier():
     """Locate terminal-notifier even under sudo, whose secure_path drops Homebrew's bin dir — so
     `sudo python3 agent.py` still finds a `brew install`ed terminal-notifier (the click-to-open path)."""
-    p = shutil.which("terminal-notifier")
+    p = find_tool("terminal-notifier")
     if p:
         return p
     for c in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"):
@@ -1800,7 +1876,8 @@ def notify_macos(title, body, subtitle=None, url=None):
             args = _as_gui_user(args)
             if args is None:
                 return False                       # service, nobody logged in: no one to show it to
-            rc, _, _ = run(args, timeout=5)
+            # Wrapped, it already runs as the logged-in user; under plain sudo it runs as its owner.
+            rc, _, _ = (pqc_run_tool if args[0] == tn else run)(args, timeout=5)
             return rc == 0
     script = f"display notification {_as_literal(body)} with title {_as_literal(title)}"
     if subtitle:
@@ -4027,7 +4104,7 @@ def _brew_bin():
     for p in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
         if os.path.exists(p):
             return p
-    return shutil.which("brew")
+    return find_tool("brew")
 
 
 def _console_user():
@@ -4059,13 +4136,14 @@ def _run_as_user(cmd, timeout=60):
         user = _console_user()
         if not user:
             return 126, "", "skipped: no console user"
-        cmd = ["sudo", "-n", "-u", user, "-H"] + cmd
+        # npm is a script that looks node up on PATH, so the user's process gets the full tool path
+        cmd = ["sudo", "-n", "-u", user, "-H", "/usr/bin/env", "PATH=" + tool_path()] + cmd
     return run(cmd, timeout=timeout)
 
 
 def _pip_packages():
     """Globally-installed Python distributions, tagged with the OSV 'PyPI' ecosystem."""
-    py = shutil.which("python3") or shutil.which("python")
+    py = find_tool("python3") or find_tool("python")
     if not py:
         return []
     rc, out, _ = _run_as_user([py, "-m", "pip", "list", "--format=json",
@@ -4082,9 +4160,10 @@ def _pip_packages():
 
 def _npm_global_packages():
     """Globally-installed npm packages, tagged with the OSV 'npm' ecosystem."""
-    if not shutil.which("npm"):
+    npm = find_tool("npm")
+    if not npm:
         return []
-    rc, out, _ = _run_as_user(["npm", "ls", "-g", "--depth=0", "--json"], timeout=60)
+    rc, out, _ = _run_as_user([npm, "ls", "-g", "--depth=0", "--json"], timeout=60)
     if not out:
         return []
     try:
@@ -9540,9 +9619,10 @@ def probe_github_scopes(env_value=None):
     val = env_value if env_value is not None else os.environ.get(SCOUTER_SCOPE_PROBE_ENV, "")
     if (val or "").strip().lower() in ("", "0", "false", "no", "off"):
         return None
-    if not shutil.which("gh"):
+    gh = find_tool("gh")
+    if not gh:
         return None
-    _rc, out, err = run(["gh", "auth", "status"], timeout=8)
+    _rc, out, err = pqc_run_tool([gh, "auth", "status"], timeout=8)
     text = (out or "") + "\n" + (err or "")      # some gh versions print status to stderr
     m = re.search(r"(?im)^.*Token scopes:\s*(.+)$", text)
     if not m:
@@ -13899,7 +13979,7 @@ class AISurfaceCollector:
     def _gather_agents(self, procs):
         found = {}   # name -> record
         for name, product in AI_AGENT_CLIS.items():
-            path = shutil.which(name)
+            path = find_tool(name)
             if path:
                 found[name] = {"name": product, "cli": name, "path": path,
                                "running": False, "pids": [], "scope": "installed"}
@@ -13999,7 +14079,7 @@ class AISurfaceCollector:
             if pids:
                 evidence.append("running")
             for proc in meta["procs"]:
-                w = shutil.which(proc)
+                w = find_tool(proc)
                 if w:
                     evidence.append("installed")
                     path = path or w
@@ -20693,7 +20773,52 @@ def pqc_exec_controller(path):
     lets owners rename their own entries). Otherwise the uid that controls it: the first non-root owner on
     the way up, or nobody's when the path is root-owned but writable by others. -1 when it can't be read."""
     try:
-        cur = os.path.realpath(path)
+        real = os.path.realpath(path)
+        ctl = _pqc_path_controller(real)
+        if ctl is None and real != path:
+            ctl = _pqc_link_controller(path)
+        return ctl
+    except (OSError, ValueError):
+        return -1
+
+
+def _pqc_link_controller(path):
+    """Who can change where `path` leads: the uid controlling a symlink on the way, None when only root
+    does. The target being root's is not enough, since the link can be repointed between check and run."""
+    cur, links = "/", 0
+    todo = [c for c in os.path.join(os.getcwd(), path).split("/") if c and c != "."][::-1]
+    while todo:
+        name = todo.pop()
+        if name == "..":
+            ctl = _pqc_path_controller(cur)
+            if ctl is not None:
+                return ctl
+            cur = os.path.dirname(cur)
+            continue
+        here = os.path.join(cur, name)
+        st = os.lstat(here)
+        if not stat.S_ISLNK(st.st_mode):
+            cur = here
+            continue
+        links += 1
+        if links > 40:
+            return -1
+        ctl = _pqc_path_controller(cur)
+        if ctl is not None:
+            return ctl
+        if st.st_uid != 0:                       # in a sticky directory the link's owner can replace it
+            return st.st_uid
+        target = os.readlink(here)
+        if target.startswith("/"):
+            cur = "/"
+        todo.extend([c for c in target.split("/") if c and c != "."][::-1])
+    return None
+
+
+def _pqc_path_controller(real):
+    """pqc_exec_controller for a path with no symlinks in it."""
+    try:
+        cur = real
         seen = set()
         while cur not in seen:
             seen.add(cur)
@@ -29804,8 +29929,9 @@ class VelociraptorManager:
             if c and os.path.isfile(c) and os.access(c, os.X_OK):
                 return c
         for name in ("velociraptor", "velociraptor.bin"):
-            p = shutil.which(name)
-            if p:
+            p = find_tool(name)
+            # It needs root to be useful, so a copy another user controls is left alone, not run as them.
+            if p and (os.geteuid() != 0 or pqc_exec_controller(p) is None):
                 return p
         return None
 
@@ -37983,7 +38109,9 @@ SERVICE_LOG = SERVICE_LOG_DIR + "/agent.log"
 SERVICE_LAUNCHD_LOG = SERVICE_LOG_DIR + "/launchd.log"
 SERVICE_PPPC = "/Library/Application Support/Scouter/Scouter-FullDiskAccess.mobileconfig"
 SERVICE_THROTTLE = 30
-SERVICE_PATH_ENV = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# System directories first. The agent then drops any entry another user controls (harden_exec_env), which
+# also covers services installed by older versions, whose plist still lists Homebrew first.
+SERVICE_PATH_ENV = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
 SERVICE_FDA_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
 SERVICE_CODE_FILES = ("agent.py", "index.html", "attack-data.json")
 # Scouter's own signed launcher, which macOS charges the service's privacy-protected access to
@@ -40171,6 +40299,7 @@ def service_main(args, argv):
 
 
 def main():
+    exec_notes = harden_exec_env()                       # before anything is run by name
     # Line-buffer stdout/stderr. Python block-buffers when output is redirected, so under systemd,
     # nohup or a container — i.e. every way this actually runs in production — operator-visible
     # events (a host going silent, a containment action) sat invisible in an 8KB buffer until the
@@ -40521,6 +40650,10 @@ def main():
             os.environ.get("SCOUTER_LOG") or os.path.join(HERE, "agent.log"))
         if os.environ.get("SCOUTER_LAUNCHER"):
             _watch_launcher(os.getppid())
+    if args.vr_bin and os.geteuid() == 0 and pqc_exec_controller(os.path.expanduser(args.vr_bin)) is not None:
+        exec_notes.append("--vr-bin %s runs as root, and another user can change it" % args.vr_bin)
+    for note in exec_notes:
+        print("  ⚠ " + note)
     # Signed-release update path (finding #3): honor the unverified-update opt-in, then settle any staged
     # update left by a prior re-exec. If a freshly-applied version has been crash-looping, this rolls the
     # checkout back to the previous commit and we re-exec to load the restored (known-good) code.
@@ -40976,7 +41109,7 @@ def main():
     if not enrich.vt.enabled:
         print("   ⓘ VirusTotal off — paste an API key in the Threat Intel Feeds panel to enable it")
         print("     (stored in your Keychain; no relaunch needed). Local IOC feeds work without it.")
-    if not shutil.which("scouter"):       # one-time discoverability nudge for the PATH launcher
+    if not find_tool("scouter"):          # one-time discoverability nudge for the PATH launcher
         installer = os.path.join(HERE, "install.command")
         if os.path.exists(installer):
             print("   ⓘ Tip: run  ./install.command  to add a 'scouter' command to your PATH")

@@ -455,6 +455,23 @@ agents, versioned independently.
 
 ### Fixed
 
+- **A root agent no longer runs tools from directories other users control.** Both agents; the exposure
+  was in the macOS service, in every version since 1.0.0.
+  - The macOS service started with Homebrew's `bin` directory on its `PATH`, ahead of the system's, and
+    ran system tools such as `ps` and `codesign` by name. That directory belongs to the user who
+    installed Homebrew, so a program running as that user could put its own `ps` there and have the
+    service run it as root.
+  - At startup a root agent now rebuilds its `PATH`: the system directories first, then only entries that
+    root alone controls. This also covers services installed by older versions, with no reinstall needed.
+  - Homebrew tools are still found. `brew`, `npm` and `pip` inventories run as the logged-in user, as
+    before, and `gh` and `terminal-notifier` run as their owner instead of as root.
+  - Velociraptor needs root, so a copy on the `PATH` that another user controls is no longer used. Use
+    **Get Velociraptor** on the Hunt tab, or `--vr-bin`, which still works and now prints a warning.
+  - On a Mac where the selected Xcode belongs to a user, the root agent uses Apple's Command Line Tools
+    for `git`.
+  - The check on who controls a program now covers symbolic links on the way to it, not just the file
+    they lead to.
+
 - **The package and MCP supply-chain readers can't be stalled by a planted file.** Both agents. Found
   while preparing the audit brief; never released.
   - Every file the supply-chain checks read (MCP configs, package manifests, lockfiles, Yarn and conda

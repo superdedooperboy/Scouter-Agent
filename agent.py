@@ -11470,19 +11470,33 @@ class MCPSupplyChain:
         v = self.state.get("cooldown_hours")
         return int(v) if isinstance(v, int) and v > 0 else int(self.cli_cooldown)
 
-    def set_cooldown(self, hours):
+    @staticmethod
+    def _cooldown_value(hours):
+        """(hours, None) or (None, error)."""
         try:
             h = int(hours)
         except (TypeError, ValueError):
-            return {"ok": False, "error": "hours must be a whole number"}
-        if not 1 <= h <= 24 * 90:
-            return {"ok": False, "error": "hours must be between 1 and 2160"}
-        with self.lock:
+            return None, "hours must be a whole number"
+        return (h, None) if 1 <= h <= 24 * 90 else (None, "hours must be between 1 and 2160")
+
+    def set_cooldown(self, hours):
+        h, err = self._cooldown_value(hours)
+        if err:
+            return {"ok": False, "error": err}
+        with self.lock, _MCP_EDIT_LOCK:
             self.state["cooldown_hours"] = h
             if isinstance(self.state.get("policy"), dict):
                 self.state["policy"]["rev"] = None      # no longer exactly what the managing server sent
+            self.state["policy_gen"] = self.policy_gen() + 1
             self._save()
         return {"ok": True, "cooldown_hours": h}
+
+    def policy_gen(self):
+        """Counts the changes to this host's MCP policy, from any source. Whatever the policy decides carries the
+        number it was decided under, and the config edit compares it. Both changes to the policy and edits hold
+        _MCP_EDIT_LOCK, so once a change has returned, nothing decided before it can still reach a config."""
+        g = self.state.get("policy_gen")
+        return g if isinstance(g, int) else 0
 
     # -- outbound lookups --
     def _isolated(self):
@@ -11857,7 +11871,7 @@ class MCPSupplyChain:
             if lookups:
                 self.refresh_targets(now)
             targets = self.targets()
-            pol = self.policy()
+            pol, gen = self.policy(), self.policy_gen()
             sdefs = {id(rec): sdef for rec, sdef in entries}
             todo = []
             resolved = []
@@ -12013,7 +12027,7 @@ class MCPSupplyChain:
             self.items = findings
             self.last = dict(counts, ts=int(now))
             self._save()
-        self._policy_act(todo)            # outside the lock: the responder writes config files
+        self._policy_act(todo, gen)       # outside the lock: the responder writes config files
         return dict(findings)
 
     def _findings(self, rec, s, recent):
@@ -12041,7 +12055,8 @@ class MCPSupplyChain:
                     " This host runs the allowlist in quarantine mode, so the server is removed from its config "
                     "when the host is armed (reversible)." if q else
                     " The allowlist is advisory here, so the server keeps running. Approve it or quarantine it.")),
-                {"finding": "mcp-unapproved", "verdict": al["verdict"], "mode": al.get("mode")})
+                {"finding": "mcp-unapproved", "verdict": al["verdict"], "mode": al.get("mode"),
+                 "policy_gen": self.policy_gen()})
         if s.get("malicious"):
             ids = sorted({m["id"] for m in s["malicious"]})
             pk = sorted({"%s@%s%s" % (m["package"], m["version"], " (dependency)" if m["dependency"] else "")
@@ -12632,9 +12647,7 @@ class MCPSupplyChain:
         the whole change, so a typo never silently approves or drops a server."""
         if not isinstance(payload, dict):
             return {"ok": False, "error": "nothing to change"}
-        with self.lock:
-            cur = self.policy()
-        new = dict(cur)
+        new, hours = {}, None
         if "allowlist" in payload:
             entries, errors = sc_allow_parse(payload.get("allowlist"))
             if errors:
@@ -12649,15 +12662,18 @@ class MCPSupplyChain:
         if "lookups" in payload:
             new["lookups"] = bool(payload.get("lookups"))
         if "cooldown_hours" in payload:
-            r = self.set_cooldown(payload.get("cooldown_hours"))
-            if not r.get("ok"):
-                return r
+            hours, err = self._cooldown_value(payload.get("cooldown_hours"))
+            if err:
+                return {"ok": False, "error": err}
         new["source"] = str(source or "local")[:40]
         new["by"] = re.sub(r"[^\w .@:+()-]", "", str(by or ""))[:80] or None
         new["rev"] = rev if source == "mesh" and isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{24}", rev) else None
         new["updated"] = int(self.clock())
-        with self.lock:
-            self.state["policy"] = new
+        with self.lock, _MCP_EDIT_LOCK:                 # see policy_gen
+            new = dict(self.policy(), **new)
+            self.state["policy"], self.state["policy_gen"] = new, self.policy_gen() + 1
+            if hours is not None:
+                self.state["cooldown_hours"] = hours
             self._save()
         self._policy_audit("mcp-policy", {"mode": new["mode"], "auto_pin": new["auto_pin"], "lookups": new["lookups"],
                                           "entries": len(new["allowlist"])}, "ok")
@@ -12729,16 +12745,16 @@ class MCPSupplyChain:
             return [("pin_mcp", dict(target, version=s.get("version")), key, None, digest)]
         return []
 
-    def _policy_act(self, todo):
+    def _policy_act(self, todo, gen):
         """Run the policy's actions through the responder, gated as everything else is: auto-pin needs an
         armed host with live auto-response; quarantine under the quarantine mode needs an armed host. On a
         host that is not armed, each is logged once as what it would have done."""
         r = self.responder
         if r is None or not todo or getattr(r, "locked", False):
             return
-        armed = getattr(r, "mode", "scouting") != "scouting"
-        live = armed and getattr(r, "auto_mode", "off") == "live"
         for action, target, key, why, digest in todo:
+            armed = getattr(r, "mode", "scouting") != "scouting"
+            live = armed and getattr(r, "auto_mode", "off") == "live"
             go = live if action == "pin_mcp" else armed
             if not go:
                 sig = "%s|%s" % (action, key)
@@ -12749,9 +12765,11 @@ class MCPSupplyChain:
             reason = ("MCP policy: auto-pin after its first clean resolution" if action == "pin_mcp"
                       else "MCP allowlist (quarantine mode): " + str(why or "not approved"))
             try:
-                # "def" is the definition this was decided about: the edit is refused when the entry holds
-                # another one by then, which the next pass judges on its own.
-                res = r.act(action, dict(target, **{"def": digest}), confirm=True, auto=True, reason=reason)
+                # What this was decided about and under: the edit is refused when the entry holds another
+                # definition by then, or the policy or the auto-response setting has changed. The next pass
+                # decides anew.
+                res = r.act(action, dict(target, **{"def": digest, "policy_gen": gen, "auto_live": action == "pin_mcp"}),
+                            confirm=True, auto=True, reason=reason)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "error": str(e)[:120]}
             if res.get("changed"):
@@ -14299,6 +14317,23 @@ def _sc_pip_listing(path):
     return raw.decode("utf-8", "replace")
 
 
+def _sc_uv_wheel_version(entry, norm):
+    """The version a wheel in uv's cache is for, or None. uv names an entry <version>[-<build>]-<python>-<abi>-
+    <platform>, older releases with the distribution's name in front. No part has a dash in it, and a build tag
+    starts with a digit. A name that can be read two ways, or is cut short, says nothing."""
+    parts = re.sub(r"\.(?:http|rev|whl)$", "", entry).split("-")
+    front, tags = parts[:-3], parts[-3:]
+    if entry.endswith(".msgpack") or not front or not re.match(r"[a-z]{2,}\d", tags[0]):
+        return None                                     # metadata only, or not a wheel's name
+    named = len(front) > 1 and sc_norm_py(front[0]) == norm
+    if named and re.match(r"v?\d", front[0]):
+        return None                                     # a distribution named like a version
+    front = front[1:] if named else front
+    if len(front) > 2 or (len(front) == 2 and not re.match(r"\d", front[1])):
+        return None
+    return front[0]
+
+
 def sc_py_public(home, name, version, project=None, site=None):
     """Proof on disk that this version of a Python distribution came from PyPI. A cached package listing shows
     only that the name exists there, so it counts when it leads to this version's own cached file."""
@@ -14314,9 +14349,7 @@ def sc_py_public(home, name, version, project=None, site=None):
             got = _sc_lock_index(os.path.join(d, f)).get((norm, version))
             if got is not None:
                 return got
-    # uv files what it downloaded from PyPI under "pypi" (other indexes by hash), one entry for each wheel or
-    # sdist: [<name>-]<version>-<tags>. Its .msgpack entries are metadata, read without installing anything.
-    wheel = re.compile(r"(?:[a-z0-9_.-]+-)?%s-[^-]+-[^-]+-[^/]+$" % re.escape(version.replace("+", "_")), re.I)
+    # uv files what it downloaded from PyPI under "pypi" (other indexes by hash), one entry for each wheel or sdist
     for base in (os.path.join(home, ".cache", "uv"), os.path.join(home, "Library", "Caches", "uv")):
         for d in _sc_subdirs(base, limit=64):
             kind, at = os.path.basename(d).split("-v", 1)[0], os.path.join(d, "pypi", norm)
@@ -14324,7 +14357,7 @@ def sc_py_public(home, name, version, project=None, site=None):
                 names = os.listdir(at)[:2000] if kind in ("wheels", "sdists") else []
             except OSError:
                 continue
-            if any(n == version if kind == "sdists" else not n.endswith(".msgpack") and wheel.match(n) for n in names):
+            if any((n if kind == "sdists" else _sc_uv_wheel_version(n, norm)) == version for n in names):
                 return True
     # pip indexes its cache by the sha-224 of the address, and the listing has each file's address.
     file_url = re.compile(r"https://files\.pythonhosted\.org/[^\"'#\s<>\\]*/%s-%s(?:-[^\"'#\s<>\\/]+\.whl|\.tar\.gz|\.zip)" % (
@@ -27554,6 +27587,8 @@ def _mcp_node_target(d, prefix=""):
         out["block_key"], out["project"] = d[prefix + "block_key"], d.get(prefix + "project")
     if d.get(prefix + "def"):
         out["def"] = d[prefix + "def"]      # the definition the finding is about: an edit checks it is still there
+    if not prefix and d.get("finding") == "mcp-unapproved" and d.get("policy_gen") is not None:
+        out["policy_gen"] = d["policy_gen"]     # only the allowlist objects to it, so only while that stands
     return out
 
 
@@ -35856,7 +35891,7 @@ class Responder:
         if mode not in self.allowed_modes():
             return {"ok": False, "error": "response is locked (--no-response) — "
                     "relaunch without that flag to enable Defensive / Counter-Offensive"}
-        with self.lock:
+        with _MCP_EDIT_LOCK, self.lock:                 # an MCP config edit is either done or sees the new mode
             prev, self.mode = self.mode, mode
             # live auto requires an armed mode — disarming to Scouting downgrades both stages to dry-run
             downgraded = mode == "scouting" and (self.auto_mode == "live" or self.ai_auto == "live")
@@ -35879,7 +35914,7 @@ class Responder:
             return {"ok": False, "error": "response is locked (--no-response)"}
         if mode == "live" and self.mode == "scouting":
             return {"ok": False, "error": "arm Defensive or Counter-Offensive before enabling live auto-response"}
-        with self.lock:
+        with _MCP_EDIT_LOCK, self.lock:
             self.auto_mode = mode
         self._audit("auto-mode-change", {"to": mode}, "ok")
         self._save_settings()
@@ -36243,6 +36278,8 @@ class Responder:
                     f"mode (current: {self.mode})"}
         if spec["destructive"] and not confirm:
             return {"ok": False, "needs_confirm": True, "error": "confirmation required"}
+        if spec["kind"] == "ai-mcp":                    # still armed when the config is written, not only now
+            target = dict(target or {}, while_mode=spec["mode"])
         res = self._dispatch(action_id, spec, target or {})
         if res.get("ok") and node_id:
             self._record_action(node_id, action_id, res.get("result") or action_id, auto, reason)
@@ -36878,6 +36915,7 @@ class Responder:
         return None
 
     mcp_rescan = None               # set by main: has the collector read the configs again now
+    mcp_policy_gen = None           # set by main: the number of the MCP policy in force now
     _mcp_rescanned = 0.0
 
     def _act_mcp(self, action_id, spec, target):
@@ -36921,10 +36959,18 @@ class Responder:
                 out["choices"] = [dict(c) for c in e.choices][:50]
             return out
 
-    @staticmethod
-    def _mcp_expect(target, sdef, server):
-        """Refuse an edit decided about another definition. Called with the entry as just read, so a server
-        replaced after the check (or between two attempts at the write) is never edited on its behalf."""
+    def _mcp_expect(self, target, sdef, server):
+        """Refuse an edit whose reasons no longer hold: decided about another definition, under an MCP policy
+        that was replaced since, or in a response mode the host has left. Called with the entry as just read and
+        the edit lock held, on every attempt, so a change that landed meanwhile always wins."""
+        if target.get("while_mode") and self._rank(self.mode) < self._rank(target["while_mode"]):
+            raise MCPEntryChanged("the response mode was changed; MCP server '%s' was left as it is" % server)
+        if target.get("auto_live") and self.auto_mode != "live":
+            raise MCPEntryChanged("auto-response was turned off; MCP server '%s' was left as it is" % server)
+        if target.get("policy_gen") is not None and (
+                self.mcp_policy_gen is None or target["policy_gen"] != self.mcp_policy_gen()):
+            raise MCPEntryChanged("the MCP policy was changed after this was decided; MCP server '%s' was left as it "
+                                  "is and will be checked again" % server)
         if target.get("def") and target["def"] != sc_def_digest(sdef):
             raise MCPEntryChanged("MCP server '%s' was changed after it was checked; it was left as it is and will "
                                   "be checked again" % server)
@@ -36971,7 +37017,8 @@ class Responder:
             servers[server] = was["removed"]
             return was
         mcp_config_edit(path, change, sources)
-        self._ledger_drop({t for t, _ in saved} | set(self._mcp_equals("quarantine_mcp", was)))
+        # Other definitions quarantined under this name keep their records: each is the only copy left.
+        self._ledger_drop({saved[0][0]} | set(self._mcp_equals("quarantine_mcp", was)))
         self._audit("restore_mcp", self._mcp_public(was), "ok")
         return {"ok": True, "result": f"Restored MCP server {server}", "status": self.status()}
 
@@ -42186,6 +42233,7 @@ def main():
     supply.ioc = ioc                                    # package + hash indicators from threat feeds
     supply.responder = responder                        # Phase 4: auto-pin and allowlist quarantine
     responder.mcp_rescan = cache.ai_surface.rescan
+    responder.mcp_policy_gen = supply.policy_gen
     cache.vulns.mcp_packages = supply.vuln_packages     # MCP servers' packages join the vuln scan, tagged
     cache.supply_chain = supply
     cache.vulns.start()

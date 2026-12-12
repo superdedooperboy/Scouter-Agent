@@ -412,6 +412,26 @@ class Origin(Base):
         write(os.path.join(uv, "sdists-v9", "pypi", "h", "1.0.0", "revision.http"), "x")
         self.assertEqual(self.py("h"), "public")
 
+    def test_a_uv_entry_is_read_as_one_version_or_none(self):
+        """Third review, finding D: a wheel's build tag is not its version."""
+        for entry, want in (("2.0-1-py3-none-any.http", "2.0"), ("2.0-1-py3-none-any", "2.0"), ("2.0-py3-none-any.rev", "2.0"),
+                            ("lib-2.0-py3-none-any.whl", "2.0"), ("Lib-2.0-1a-cp312-cp312-macosx_11_0_arm64", "2.0"),
+                            ("2.0-py2.py3-none-any", "2.0"), ("2.0-1-py3-none-any.msgpack", None), ("2.0", None),
+                            ("2.0-py3-none", None), ("a-2.0-1-py3-none-any", None), ("lib-x-2.0-1-py3-none-any", None),
+                            ("2.0-x-py3-none-any", None), ("", None), ("2.0-1-none-any-1", None)):
+            self.assertEqual(agent._sc_uv_wheel_version(entry, "lib"), want, entry)
+        self.assertNotEqual(agent._sc_uv_wheel_version("other-1-py3-none-any", "lib"), "1")
+        self.assertIsNone(agent._sc_uv_wheel_version("2.0-1-py3-none-any", "2-0"))      # a package called "2.0"?
+        write(os.path.join(self.home, ".cache", "uv", "wheels-v5", "pypi", "lib", "2.0-1-py3-none-any.http"), "x")
+        self.assertEqual([agent.sc_origin("pypi", "lib", v, self.home) for v in ("1", "2.0", "2", "0")],
+                         ["unknown", "public", "unknown", "unknown"])
+        sc, calls = self.sc(lookups=True), []
+        self.survey(sc)
+        py_dist(os.path.join(self.home, ".local", "pipx", "venvs", "lib", "lib", "python3.12", "site-packages"), "lib", "1")
+        sc.fetch = lambda url, timeout=15: calls.append(url) or b"{}"
+        self.survey(sc)
+        self.assertEqual([u for u in calls if "lib" in u], [])
+
     def test_an_unproven_version_is_never_asked_about(self):
         sc = self.sc(lookups=True)
         self.survey(sc)

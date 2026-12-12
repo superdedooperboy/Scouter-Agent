@@ -236,7 +236,8 @@ class PolicyActions(Base):
         self.run_once(sc)
         self.assertEqual(r.acts, [("pin_mcp", {"path": "/cfg/.mcp.json", "server": "fetch", "client": "Claude Code",
                                                "block_key": "mcpServers", "project": None,
-                                               "version": "1.2.3", "def": mock.ANY}, True)])
+                                               "version": "1.2.3", "def": mock.ANY, "policy_gen": 0,
+                                               "auto_live": True}, True)])
         r.held.clear()
         self.run_once(sc)
         self.assertEqual(len(r.acts), 1)                       # an operator's unpin is not overruled

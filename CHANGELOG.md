@@ -371,7 +371,7 @@ agents, versioned independently.
   - On a managed host the managing server is the authority, site by site, and the host opts into nothing.
     Each report names the policy the host runs, and the server sends its site's policy again when that
     differs: after the host was offline, enrolled late, changed sites or had its policy edited locally
-    (Mesh 0.7.94 or later).
+    (Mesh 0.7.95 or later).
   - The Linux console's response panel now offers the MCP actions (quarantine, restore, pin and
     unpin) on MCP findings, as the macOS console does.
 - **MCP supply-chain trust, part 5: the same checks beyond MCPs.** Both agents, on the endpoint,
@@ -483,10 +483,12 @@ agents, versioned independently.
 - **An action applies only to the MCP server it was decided about.** Both agents. A server replaced between the
   check and the edit could be quarantined or pinned in place of the one that was checked. Findings and policy
   actions now carry a digest of the definition, every attempt at the edit compares it, and a server that
-  changed is left alone and checked again at once.
+  changed is left alone and checked again at once. The same goes for the MCP policy and the response mode:
+  once a policy change or a disarm has returned, nothing decided before it can still change a config.
 - **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client
   wrote a removed server back, each repeat of the quarantine left its own undo record. After an undo, an older
-  record could make the policy remove the restored server again.
+  record could make the policy remove the restored server again. Records of other definitions quarantined under
+  the same name are kept, also when the restore comes from a managing server.
 - **A removed MCP server's definition stays on the host.** Both agents, since 1.14.0. The response status
   that a managing server can read included the undo record of a quarantined MCP server, with its
   environment variables and so any tokens in them. The record now stays in the agent's own file, which only

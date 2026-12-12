@@ -18,6 +18,8 @@ import os
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -370,6 +372,7 @@ class PolicyOnDisk(Base):
                                       clock=lambda: self.now[0])
         self.s.responder, self.rescans = self.r, []
         self.r.mcp_rescan = lambda: self.rescans.append(1)
+        self.r.mcp_policy_gen = self.s.policy_gen
         self.r.auto_mode = "live"
         self.s.set_policy({"allowlist": ["npm:good"], "mode": "quarantine"})
 
@@ -380,10 +383,10 @@ class PolicyOnDisk(Base):
         agent.AISurfaceCollector(supply=self.s)._gather_mcp(raw)
         act = self.s._policy_act
 
-        def late(todo):
+        def late(*a):
             if before_acting:
                 before_acting()
-            act(todo)
+            act(*a)
         with mock.patch.object(self.s, "_policy_act", late):
             return self.s.process(raw, self.dir)
 
@@ -400,6 +403,105 @@ class PolicyOnDisk(Base):
         self.save({"mcpServers": {"fetch": fetch("worse")}})   # no leftover pause from the refused edit
         self.scan()
         self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    def test_a_policy_change_cancels_what_was_already_planned(self):
+        """Third review, finding A: the definition is the same, the policy that objected to it is gone."""
+        bad = {"mcpServers": {"fetch": fetch("bad")}}
+        strict = {"allowlist": ["npm:good"], "mode": "quarantine", "auto_pin": True}
+        for source in ("local", "mesh"):
+            for change in ({"mode": "advisory"}, {"allowlist": ["npm:good", "npm:bad"]},
+                           {"allowlist": ["npm:bad"], "mode": "advisory"}, {"allowlist": []}):
+                self.s.set_policy(strict)
+                self.save(bad)
+                before = self.raw()
+                self.scan(before_acting=lambda: self.assertTrue(self.s.set_policy(change, source=source)["ok"]))
+                self.assertEqual((self.raw(), self.r.ledger), (before, {}), change)
+                self.scan(after=agent.SC_POLICY_RETRY_MAX)
+                self.assertEqual((self.raw(), self.r.ledger), (before, {}), change)
+        self.s.set_policy(strict)
+        self.scan(before_acting=lambda: self.s.set_policy({"lookups": False}))      # still strict: decided anew
+        self.assertEqual(self.raw(), before)
+        self.scan()                                            # and at once, with no pause from the dropped one
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
+    def planned_pin(self, before_acting):
+        with mock.patch.object(self.s, "_policy_todo", lambda key, rec, sdef, *a: [
+                ("pin_mcp", {"path": rec["source"], "server": rec["name"], "block_key": "mcpServers", "version": "1.2.3"},
+                 key, None, agent.sc_def_digest(sdef))]):
+            self.scan(before_acting=before_acting)
+
+    def test_turning_auto_pin_off_cancels_a_planned_pin(self):
+        off = {"policy": lambda: self.s.set_policy({"auto_pin": False}), "auto": lambda: self.r.set_auto_mode("dry-run"),
+               "disarm": lambda: self.r.set_mode("scouting"), "cool-down": lambda: self.s.set_cooldown(200)}
+        for how, change in off.items():
+            self.r.mode, self.r.auto_mode = "defensive", "live"
+            self.save({"mcpServers": {"fetch": fetch("good")}})
+            before = self.raw()
+            self.planned_pin(change)
+            self.assertEqual((self.raw(), self.r.ledger), (before, {}), how)
+        self.r.mode, self.r.auto_mode = "defensive", "live"
+        self.planned_pin(None)
+        self.assertEqual(self.servers()["fetch"]["args"][-1], "good@1.2.3")
+
+    def test_changes_between_two_attempts_at_the_write(self):
+        """The gate in act() has been passed: the edit itself has to look again."""
+        for change in (lambda: self.s.set_policy({"mode": "advisory"}), lambda: self.r.set_mode("scouting")):
+            self.s.set_policy({"allowlist": ["npm:good"], "mode": "quarantine"})
+            self.r.mode = "defensive"
+            self.save({"mcpServers": {"fetch": fetch("bad")}})
+            real, n = agent._MCPConfigFile.replace, []
+
+            def racing(f, *a):
+                if not n:
+                    n.append(1)
+                    self.save({"mcpServers": {"fetch": fetch("bad")}, "touched": 1})
+                    change()
+                return real(f, *a)
+            with mock.patch.object(agent._MCPConfigFile, "replace", racing):
+                self.scan()
+            self.assertEqual((n, self.servers(), self.r.ledger, self.stray()), ([1], {"fetch": fetch("bad")}, {}, []))
+
+    def test_a_change_waits_for_an_edit_that_is_being_written(self):
+        """From another thread: when the change returns, the edit is either in the config or will never be."""
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        real, seen, threads = agent._MCPConfigFile.replace, [], []
+
+        def change():
+            self.s.set_policy({"mode": "advisory"})
+            seen.append(self.servers())
+
+        def slow(f, *a):
+            threads.append(threading.Thread(target=change))
+            threads[0].start()
+            time.sleep(0.3)
+            self.assertEqual(seen, [])
+            return real(f, *a)
+        with mock.patch.object(agent._MCPConfigFile, "replace", slow):
+            self.scan()
+        threads[0].join(10)
+        self.assertEqual((seen, len(self.r.ledger)), ([{}], 1))
+        self.assertEqual(self.s.policy()["mode"], "advisory")
+
+    def test_a_finding_raised_by_the_allowlist_goes_with_its_policy(self):
+        self.r.mode = "scouting"
+        self.save({"mcpServers": {"fetch": fetch("bad")}})
+        before = self.raw()
+        node = next(n for n in self.scan().values() if n["detail"]["finding"] == "mcp-unapproved")
+        self.r.mode = "defensive"
+        self.s.set_policy({"allowlist": ["npm:bad"]})
+        for target in (agent.recommend_response(node)["target"],
+                       agent.derive_action_target("quarantine_mcp", node, self.r.registry)):
+            self.assertTrue(self.r.act("quarantine_mcp", target, confirm=True, auto=True).get("changed"))
+        self.assertEqual((self.raw(), self.r.ledger), (before, {}))
+
+    def test_the_count_survives_a_restart_and_a_refused_change_leaves_it(self):
+        g = self.s.policy_gen()
+        self.assertFalse(self.s.set_policy({"allowlist": ["npm:"]})["ok"])
+        self.assertFalse(self.s.set_policy({"cooldown_hours": 0, "mode": "advisory"})["ok"])
+        self.assertEqual((self.s.policy_gen(), self.s.policy()["mode"]), (g, "quarantine"))
+        self.s.set_policy({"cooldown_hours": 24})
+        self.assertEqual((self.s.policy_gen(), self.s.cooldown_hours()), (g + 1, 24))
+        self.assertEqual(agent.MCPSupplyChain(state_file=self.s.state_file).policy_gen(), g + 1)
 
     def test_every_part_that_starts_the_server_counts(self):
         for change in ({"args": ["-y", "bad2"]}, {"command": "bunx"}, {"cwd": "/srv"}, {"url": "https://x.example"},
@@ -474,6 +576,22 @@ class PolicyOnDisk(Base):
         self.assertEqual((self.servers()["fetch"], list(self.r.ledger)), (fetch("two"), [t[0]]))
         self.scan(after=agent.SC_POLICY_RETRY_MAX + 1)         # the older record is about another definition
         self.assertEqual(self.servers()["fetch"], fetch("two"))
+
+    def test_a_restore_by_name_keeps_it_too(self):
+        """Third review, finding C: what a managing server's Allow does, with no token."""
+        one, two = fetch("one"), fetch("two")
+        for d in (one, two, two):                              # the second definition was put back and removed twice
+            self.save({"mcpServers": {"fetch": d}})
+            self.assertTrue(self.act("quarantine_mcp")["ok"])
+        ref = agent.mcp_entry_ref(self.cfg, "mcpServers", None, "fetch")
+        self.assertTrue(self.run_action("restore_mcp", {"ref": ref})["ok"])
+        self.assertEqual(self.servers(), {"fetch": two})
+        self.assertEqual([e["target"]["removed"] for e in self.r.ledger.values()], [one])
+        self.assertIn("again", self.run_action("restore_mcp", {"ref": ref})["error"])     # never over the live one
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({"fetch": two}, 1))
+        self.save({"mcpServers": {}})
+        self.assertTrue(self.act("restore_mcp")["ok"])
+        self.assertEqual((self.servers(), self.r.ledger), ({"fetch": one}, {}))
 
     def test_one_undo_answers_a_repeated_pin(self):
         self.save({"mcpServers": {"fetch": fetch("a")}})

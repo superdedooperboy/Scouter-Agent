@@ -229,6 +229,79 @@ class Saving(Base):
         self.assertEqual((self.r.auto_mode, self.notes), ("off", []))
 
 
+class Breaker(Base):
+    """Fifth review: both automatic stages share one limit."""
+
+    def go_live(self, used):
+        self.r.set_auto_mode("live")
+        self.r.set_ai_auto("live")
+        self.r._auto_acts.extend([time.time()] * used)
+
+    def meet(self):
+        """Hold each stage right after it has read the count, until the other has too, or can't."""
+        real, door = self.r._breaker_tripped, threading.Barrier(2)
+
+        def tripped():
+            got = real()
+            try:
+                door.wait(0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return got
+        return mock.patch.object(self.r, "_breaker_tripped", tripped)
+
+    def both(self, *jobs):
+        errors = []
+
+        def run(job):
+            try:
+                job()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=run, args=(j,)) for j in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        self.assertEqual(errors, [])
+
+    def decide(self, decision):
+        self.r.ai.decide_response = lambda payload: {"ok": True, "decision": decision, "assessment": "",
+                                                     "confidence": "high"}
+
+    def test_both_stages_at_the_last_slot(self):
+        self.go_live(self.r.BREAKER_MAX - 1)
+        self.decide("act")
+        rule, ai = self.alert("rule"), self.alert("ai")
+        with self.meet():
+            self.both(lambda: self.r.auto_evaluate([dict(rule, severity="info")]), lambda: self.r._process_ai_job(ai))
+        self.assertEqual(sorted([self.there(rule), self.there(ai)]), [False, True])
+        self.assertEqual((len(self.r._auto_acts), len(self.r.ledger)), (self.r.BREAKER_MAX, 1))
+        self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
+        self.assertEqual(len(self.audited("auto-breaker-trip")), 1)
+
+    def test_an_ai_undo_takes_a_slot_too(self):
+        contained, rule = self.alert("contained"), self.alert("rule")
+        self.assertTrue(self.r.act("quarantine", contained["rec"]["target"], confirm=True)["ok"])
+        token = next(iter(self.r.ledger))
+        self.go_live(self.r.BREAKER_MAX - 1)
+        self.decide("undo")
+        with self.meet(), mock.patch.object(self.r, "_active_token_for_node", lambda n: token):
+            self.both(lambda: self.r.auto_evaluate([dict(rule, severity="info")]),
+                      lambda: self.r._process_ai_job(contained))
+        self.assertEqual(self.there(contained), self.there(rule))      # one of them: released, or the other taken
+        self.assertEqual(len(self.r._auto_acts), self.r.BREAKER_MAX)
+        self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
+
+    def test_a_failed_action_gives_its_slot_back(self):
+        self.go_live(self.r.BREAKER_MAX - 1)
+        gone, node = self.alert("gone"), self.alert("a")
+        os.remove(gone["detail"]["path"])
+        self.r.auto_evaluate([gone, node])
+        self.assertEqual((self.there(node), len(self.r._auto_acts)), (False, self.r.BREAKER_MAX))
+        self.assertEqual(self.r.auto_mode, "live")              # full, not exceeded: the next one pauses it
+
+
 class AIReviews(Base):
     """Finding 4, through the real queue and worker."""
 

@@ -12756,7 +12756,10 @@ class MCPSupplyChain:
             if lookups:
                 self.refresh_targets(now)
             targets = self.targets()
-            pol, gen = self.policy(), self.policy_gen()
+            # What every plan of this pass is decided under, read before the first one: the policy, live automatic
+            # response for a pin, an armed host for a quarantine.
+            pol, gen, r = self.policy(), self.policy_gen(), self.responder
+            stages = {"pin_mcp": r.auto_stage("auto_mode"), "quarantine_mcp": r.auto_stage("mode")} if r else None
             sdefs = {id(rec): sdef for rec, sdef in entries}
             todo = []
             resolved = []
@@ -12912,7 +12915,7 @@ class MCPSupplyChain:
             self.items = findings
             self.last = dict(counts, ts=int(now))
             self._save()
-        self._policy_act(todo, gen)       # outside the lock: the responder writes config files
+        self._policy_act(todo, gen, stages)       # outside the lock: the responder writes config files
         return dict(findings)
 
     def _findings(self, rec, s, recent):
@@ -13629,19 +13632,17 @@ class MCPSupplyChain:
             return [("pin_mcp", dict(target, version=s.get("version")), key, None, digest)]
         return []
 
-    def _policy_act(self, todo, gen):
+    def _policy_act(self, todo, gen, stages):
         """Run the policy's actions through the responder, gated as everything else is: auto-pin needs an
         armed host with live auto-response; quarantine under the quarantine mode needs an armed host. On a
-        host that is not armed, each is logged once as what it would have done."""
+        host that is not armed, each is logged once as what it would have done. These carry out a standing
+        policy on servers it names, so they don't count toward the circuit breaker for alert responses."""
         r = self.responder
-        if r is None or not todo or getattr(r, "locked", False):
+        if r is None or stages is None or not todo or getattr(r, "locked", False):
             return
         for action, target, key, why, digest in todo:
-            stage = r.auto_stage("auto_mode")
-            armed = getattr(r, "mode", "scouting") != "scouting"
-            live = armed and stage[1] == "live"
-            go = live if action == "pin_mcp" else armed
-            if not go:
+            stage = stages[action]
+            if stages["quarantine_mcp"][1] == "scouting" or (action == "pin_mcp" and stage[1] != "live"):
                 sig = "%s|%s" % (action, key)
                 if sig not in self._would:
                     self._would.add(sig)
@@ -13654,7 +13655,7 @@ class MCPSupplyChain:
                 # definition by then, or the policy or the auto-response setting has changed. The next pass
                 # decides anew.
                 res = r.act(action, dict(target, **{"def": digest, "policy_gen": gen}), confirm=True, auto=True,
-                            reason=reason, stage=stage if action == "pin_mcp" else None)
+                            reason=reason, stage=stage)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "error": str(e)[:120]}
             if res.get("changed"):
@@ -32600,7 +32601,7 @@ class Responder:
         self.ai_auto = "off"
         self.auto_log = collections.deque(maxlen=300)   # recent would-be / executed actions
         self._auto_gate = threading.RLock()              # taken first, before _MCP_EDIT_LOCK and self.lock
-        self._stage_gen = {"auto_mode": 0, "ai_auto": 0}    # see auto_stage
+        self._stage_gen = {"mode": 0, "auto_mode": 0, "ai_auto": 0}    # see auto_stage
         self._settings_lock = threading.Lock()           # one settings write at a time, taken before self.lock
         self._stored_policy = "scouting"                 # the restart policy on disk (a CLI override is not saved)
         self._unsaved, self._retrying = None, False      # why the posture in force is not on disk yet
@@ -32915,14 +32916,17 @@ class Responder:
 
     # ---- Phase B/C: auto-response ("dry-run" logs; "live" acts, reversible-only) ----
     def auto_stage(self, name):
-        """What an automatic choice is tied to: the stage ("auto_mode" or "ai_auto"), its setting, and how often that
-        setting or the response mode has changed. Take it before choosing, and hand it to act()."""
+        """What an automatic choice is tied to: the stage ("auto_mode" or "ai_auto", or "mode" for what only needs an
+        armed host), its setting, and how often that setting or the response mode has changed. Take it before
+        choosing, and hand it to act()."""
         with self.lock:
             return name, getattr(self, name), self._stage_gen[name]
 
     def _stage_holds(self, st):
-        """The stage is live, and has been ever since the choice was made. Ask holding _auto_gate or _MCP_EDIT_LOCK."""
-        return getattr(self, st[0]) == "live" and self._stage_gen[st[0]] == st[2]
+        """The stage is live (for "mode": the host is armed), and has been ever since the choice was made. Ask
+        holding _auto_gate or _MCP_EDIT_LOCK."""
+        on = self.mode != "scouting" if st[0] == "mode" else getattr(self, st[0]) == "live"
+        return on and self._stage_gen[st[0]] == st[2]
 
     def _set_stage(self, name, value):
         """Called with the three locks held."""
@@ -32994,13 +32998,13 @@ class Responder:
                 if sig in self._auto_seen:
                     continue
                 self._auto_seen.add(sig)            # handle each artifact once
-            if stage[1] == "live" and not (self._breaker_tripped() and self._trip_breaker()):
-                reason = f"auto-response (confidence {rec.get('confidence')}): {rec.get('rationale','')}"
-                res = self.act(rec["action"], rec["target"], confirm=True,
-                               node_id=nid, auto=True, reason=reason, stage=stage)
+            reason = f"auto-response (confidence {rec.get('confidence')}): {rec.get('rationale','')}"
+            res = self._auto_act(stage, lambda: self.act(
+                rec["action"], rec["target"], confirm=True, node_id=nid, auto=True, reason=reason, stage=stage,
+            )) if stage[1] == "live" else None
+            if res is not None:
                 ok = bool(res.get("ok"))
                 if ok:
-                    self._note_breaker()
                     self._notify_auto(n, rec, res)
                 elif res.get("changed"):
                     with self.lock:
@@ -33050,6 +33054,22 @@ class Responder:
         return len(stale)
 
     # ---- circuit breaker (live auto) ----
+    def _auto_act(self, stage, run):
+        """Carry out one choice of an automatic stage. Checking the breaker, acting and counting are one step under
+        the gate both stages use, so together they can't exceed the limit. A failed action takes no slot. Returns the
+        result, or None when the breaker had no slot left and has paused both stages."""
+        with self._auto_gate:
+            if not self._stage_holds(stage):
+                return dict(self.AUTO_OFF)
+            full = self._breaker_tripped()
+            if not full:
+                res = run()
+                if res.get("ok"):
+                    self._note_breaker()
+                return res
+        # outside the gate: this saves and notifies. If the other stage got here first, its pause counts for both.
+        return None if self._trip_breaker() else dict(self.AUTO_OFF)
+
     def _breaker_tripped(self):
         now = time.time()
         with self.lock:
@@ -33227,25 +33247,19 @@ class Responder:
 
         executed, result = None, None
         if (do_action_id or undo_token) and stage[1] == "live":
-            if self._stage_holds(stage) and self._breaker_tripped() and self._trip_breaker():
+            reason = f"AI in-the-loop ({conf} confidence): {assessment}"
+            r = self._auto_act(stage, (lambda: self.act(do_action_id, do_target, confirm=True, node_id=nid,
+                                                        auto=True, reason=reason, stage=stage))
+                               if do_action_id else (lambda: self.undo(undo_token)))
+            if r is None:
                 executed = False                         # storm guard → fall back to logging only
             else:
-                reason = f"AI in-the-loop ({conf} confidence): {assessment}"
-                if do_action_id:
-                    r = self.act(do_action_id, do_target, confirm=True, node_id=nid,
-                                 auto=True, reason=reason, stage=stage)
-                else:
-                    with self._auto_gate:
-                        r = self.undo(undo_token) if self._stage_holds(stage) else dict(self.AUTO_OFF)
-                    if r.get("ok") and self.lifecycle:
-                        self.lifecycle.on_action(nid, "undo", r.get("result") or "released",
-                                                 auto=True, reason=reason)
+                if undo_token and r.get("ok") and self.lifecycle:
+                    self.lifecycle.on_action(nid, "undo", r.get("result") or "released", auto=True, reason=reason)
                 executed = bool(r.get("ok"))
                 result = r.get("result") or r.get("error")
                 if r.get("changed"):
                     self._ai_release(nid)                # not carried out: look again if it is switched back on
-                if executed:
-                    self._note_breaker()
         elif do_action_id or undo_token:                 # dry-run: would act, but doesn't
             executed = False
             if self.ai_auto == "live":                   # went live meanwhile: a choice for live is made anew
@@ -33913,7 +33927,7 @@ class Responder:
         if target.get("while_mode") and self._rank(self.mode) < self._rank(target["while_mode"]):
             raise MCPEntryChanged("the response mode was changed; MCP server '%s' was left as it is" % server)
         if target.get("while_live") and not self._stage_holds(target["while_live"]):
-            raise MCPEntryChanged("the automatic response setting was changed; MCP server '%s' was left as it is" % server)
+            raise MCPEntryChanged("the response mode or the automatic response setting was changed; MCP server '%s' was left as it is" % server)
         if target.get("policy_gen") is not None and (
                 self.mcp_policy_gen is None or target["policy_gen"] != self.mcp_policy_gen()):
             raise MCPEntryChanged("the MCP policy was changed after this was decided; MCP server '%s' was left as it "

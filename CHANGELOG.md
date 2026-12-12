@@ -498,7 +498,10 @@ agents, versioned independently.
   restart policy that was refused could still end up on disk.
 - **An automatic choice ends with the setting it was made under.** Both agents. Switching off and on again, or
   stepping down from Counter-Offensive to Defensive, now cancels what had been chosen before. An AI review cut short
-  by such a switch is done again instead of being skipped.
+  by such a switch is done again instead of being skipped. The same holds for MCP pins and quarantines that a policy
+  pass had already planned.
+- **The circuit breaker's limit holds for both automatic stages together.** Both agents. When an alert response and
+  the AI stage acted at the same moment, each could take the last slot, so one action more than the limit went through.
 - **`--launch-policy` applies to one launch, as documented.** Both agents; released since it was added. Saving any
   response setting wrote it to disk, so a single start with `--launch-policy restore` made later starts resume armed.
 - **One undo settles a repeated MCP quarantine or pin.** Both agents; new in 1.18, never released. When a client

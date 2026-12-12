@@ -448,6 +448,43 @@ class PolicyOnDisk(Base):
         self.planned_pin(None)
         self.assertEqual(self.servers()["fetch"]["args"][-1], "good@1.2.3")
 
+    def npx_install(self, name, version):
+        d = os.path.join(self.dir, ".npm", "_npx", "abc123")
+        pkg = {"name": name, "version": version}
+        for path, data in (("node_modules/%s/package.json" % name, pkg), ("package.json", {"dependencies": {name: version}}),
+                           ("package-lock.json", {"lockfileVersion": 3, "packages": {
+                               "": {"dependencies": {name: version}},
+                               "node_modules/" + name: dict(pkg, integrity="sha512-AAA", resolved=(
+                                   "https://registry.npmjs.org/%s/-/x-%s.tgz" % (name, version)))}})):
+            os.makedirs(os.path.dirname(os.path.join(d, path)), exist_ok=True)
+            self.save(data, os.path.join(d, path))
+
+    def test_a_planned_action_does_not_survive_switching_off_and_on_again(self):
+        """Fifth review: the real planner picks it, the setting leaves and comes back, then it would be written."""
+        def cycle(leave, back):
+            self.assertTrue(leave()["ok"])
+            self.assertTrue(back()["ok"])
+        auto = lambda: cycle(lambda: self.r.set_auto_mode("off"), lambda: self.r.set_auto_mode("live"))     # noqa: E731
+        arm = lambda: cycle(lambda: self.r.set_mode("scouting"), lambda: self.r.set_mode("defensive"))      # noqa: E731
+        self.npx_install("good", "1.2.3")
+        good, bad = {"mcpServers": {"fetch": fetch("good")}}, {"mcpServers": {"fetch": fetch("bad")}}
+        self.save(good)
+        before = self.raw()
+        self.scan(before_acting=auto)
+        self.assertEqual((self.raw(), self.r.ledger, self.r.auto_mode), (before, {}, "live"))
+        self.scan(before_acting=arm)                           # disarming drops live to dry-run, so no pin either
+        self.r.set_auto_mode("live")
+        self.assertEqual((self.raw(), self.r.ledger), (before, {}))
+        self.scan()                                            # a new pass under the setting in force now
+        self.assertEqual((self.servers()["fetch"]["args"][-1], len(self.r.ledger)), ("good@1.2.3", 1))
+        self.r.ledger.clear()
+        self.save(bad)
+        before = self.raw()
+        self.scan(before_acting=arm)                           # the site's quarantine is tied to arming alone
+        self.assertEqual((self.raw(), self.r.ledger, self.r.mode), (before, {}, "defensive"))
+        self.scan(before_acting=auto)
+        self.assertEqual((self.servers(), len(self.r.ledger)), ({}, 1))
+
     def test_changes_between_two_attempts_at_the_write(self):
         """The gate in act() has been passed: the edit itself has to look again."""
         for change in (lambda: self.s.set_policy({"mode": "advisory"}), lambda: self.r.set_mode("scouting")):
@@ -624,9 +661,9 @@ class PolicyOnDisk(Base):
             self.r._process_ai_job(node)                       # the positive control
             self.assertFalse(os.path.exists(victim))
             self.assertEqual(len(self.r.ledger), 1)
-            token, trip = next(iter(self.r.ledger)), self.r._breaker_tripped
+            token = next(iter(self.r.ledger))
             with mock.patch.object(self.r, "_active_token_for_node", lambda n: token), \
-                    mock.patch.object(self.r, "_breaker_tripped", lambda: self.r.set_ai_auto("off") and trip()):
+                    mock.patch.object(self.r, "_auto_act", late(self.r._auto_act)):
                 self.r.ai.decide_response = decide("undo", False)
                 self.r._process_ai_job(node)
             self.assertFalse(os.path.exists(victim))           # nor does a release the AI chose

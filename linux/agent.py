@@ -87,6 +87,19 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def checkout_of(folder):
+    """The git checkout an agent's code folder belongs to: the folder itself, or the one above it for the linux/
+    folder of the repository both agents share. Links are followed, as in an installed service (SERVICE_SRC).
+    None when it is in neither."""
+    code = os.path.realpath(folder)
+    up = os.path.dirname(code)
+    return code if os.path.isdir(os.path.join(code, ".git")) else \
+        up if os.path.basename(code) == "linux" and os.path.isdir(os.path.join(up, ".git")) else None
+
+
+CHECKOUT_DIR = checkout_of(os.path.dirname(os.path.realpath(__file__))) or HERE     # what a signed update acts on
 HTML = os.path.join(HERE, "index.html")
 
 # ---------------------------------------------------------------------------
@@ -35071,7 +35084,7 @@ def make_handler(cache):
                 self._send_json({"ok": True, "version": __version__, "euid": os.geteuid(),
                                  "privilege": "full" if os.geteuid() == 0 else "user",
                                  "sig_enabled": not cache.no_sig,
-                                 "update_state": staged_update_state(HERE)})   # rollback health (#3)
+                                 "update_state": staged_update_state(CHECKOUT_DIR)})   # rollback health (#3)
             elif path == "/api/ext/pair-info":
                 self._ext_pair_info()                    # loopback HTML (Host already checked above)
             elif path == "/api/ext/config":
@@ -38695,7 +38708,7 @@ class MeshReporter:
             "agent": "linux-scouter",
             "platform": "Linux",
             "version": __version__,
-            "update_state": staged_update_state(HERE),   # pending/failed staged update (finding #3)
+            "update_state": staged_update_state(CHECKOUT_DIR),   # pending/failed staged update (finding #3)
             "protocol": AGENT_PROTOCOL,
             "privilege": meta.get("privilege"),
             "mode": (resp.mode if resp else None),
@@ -38983,7 +38996,7 @@ class MeshReporter:
         another is fetching or still on health probation — it would replace the first update's record
         mid-probation. Refuses (no git touched) when another update is in flight in this process, when a
         prior update is still on probation, or when a prior rollback failed and needs attention."""
-        d = checkout or os.path.dirname(os.path.abspath(__file__))
+        d = checkout or CHECKOUT_DIR
         if not self._update_lock.acquire(blocking=False):
             return {"ok": False, "error": "another update is already running on this host — retry when it "
                                           "finishes"}
@@ -39703,10 +39716,11 @@ class MeshReporter:
 # ---------------------------------------------------------------------------
 SERVICE_NAME = "scouter-agent"
 SERVICE_UNIT_NAME = SERVICE_NAME + ".service"
-SERVICE_DIR = "/opt/scouter/agent"
+SERVICE_DIR = "/opt/scouter/agent"           # its data, and links to the code it runs
+SERVICE_SRC = "/opt/scouter/src"             # its checkout, so a signed update can be fetched, checked and rolled back
 SERVICE_UNIT = "/etc/systemd/system/" + SERVICE_UNIT_NAME
 SERVICE_THROTTLE = 30
-SERVICE_CODE_FILES = ("agent.py", "index.html", "attack-data.json")
+SERVICE_CODE_FILES = ("agent.py", "index.html", "attack-data.json", "worldmap.json", "release-signers")
 SERVICE_STATE_FILES = (
     "decoys.json",
     "access-baseline.json", "account-baseline.json", "ai-analyses.json", "ai-audit.log",
@@ -39725,6 +39739,22 @@ SERVICE_STATE_FILES = (
 )
 SERVICE_STATE_DIRS = ("quarantine", "vr-data", "vendor")
 SERVICE_SECRET_IDS = ("vt", "urlscan", "geoip", "ntfy", "mesh-token", "mesh-device-key", "export-webhook", "ai")
+
+
+
+def link_code_files(folder=HERE, code=None):
+    """In an installed service, link the code files this version has and the one it was installed as didn't."""
+    code = code or os.path.dirname(os.path.realpath(os.path.join(folder, "agent.py")))
+    if code == os.path.realpath(folder):
+        return
+    for name in SERVICE_CODE_FILES:
+        if os.path.isfile(os.path.join(code, name)) and not os.path.lexists(os.path.join(folder, name)):
+            try:
+                os.symlink(os.path.relpath(os.path.join(code, name), os.path.realpath(folder)),
+                           os.path.join(folder, name))
+            except OSError:
+                pass
+
 
 # ---- signed-release update path (code-review finding #3) --------------------------------------------
 # A fleet-pushed "update" used to be a bare `git pull --ff-only` + re-exec: whatever the configured
@@ -41245,13 +41275,48 @@ class ServiceInstaller:
         return True
 
     def install_code(self, src):
-        dest = self.path(SERVICE_DIR)
+        """Put the code in place. From a git checkout the service gets its own clone, and can be updated from the
+        Mesh. In the repository both agents share this agent is the linux/ folder, so the clone is kept beside the
+        service's data and the code files in the data folder are links into it."""
+        dest, store = self.path(SERVICE_DIR), self.path(SERVICE_SRC)
         os.makedirs(dest, exist_ok=True)
+        src = os.path.dirname(os.path.realpath(os.path.join(src, "agent.py")))   # the installed copy is links
+        top = checkout_of(src)
+        if os.path.realpath(dest) in (src, top):
+            return "already current"
+        if top is None:
+            names = [n for n in SERVICE_CODE_FILES if os.path.isfile(os.path.join(src, n))]
+            for name in names:
+                self._put(os.path.join(dest, name), lambda tmp, n=name: shutil.copy2(os.path.join(src, n), tmp))
+            self.warnings.append("this copy is not a git checkout, so the service can't be updated from the Mesh; "
+                                 "install from a clone of the repository for that")
+            return "copied %d code files from %s" % (len(names), src)
+        if top == src:
+            return self._sync_checkout(src, dest)
+        note = "already current" if top == os.path.realpath(store) else self._sync_checkout(top, store)
+        code = os.path.join(store, os.path.basename(src))
+        for name in SERVICE_CODE_FILES:
+            if os.path.isfile(os.path.join(code, name)):
+                self._put(os.path.join(dest, name), lambda tmp, n=name: os.symlink(
+                    os.path.relpath(os.path.join(code, n), dest), tmp))
+        shutil.rmtree(os.path.join(dest, ".git"), ignore_errors=True)   # from when this agent had its own repository
+        return note
+
+    @staticmethod
+    def _put(path, make):
+        """Replace `path` in one step with what make(temporary path) creates; a link there is replaced, not followed."""
+        tmp = "%s.new-%s" % (path, uuid.uuid4().hex[:8])
+        try:
+            make(tmp)
+            os.replace(tmp, path)
+        finally:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+
+    def _sync_checkout(self, src, dest):
+        """Clone the checkout `src` to `dest`, or fast-forward the clone that is there to it."""
         git = ["git", "-c", "safe.directory=*"]
-        if not os.path.isdir(os.path.join(src, ".git")):
-            for name in SERVICE_CODE_FILES:
-                shutil.copy2(os.path.join(src, name), os.path.join(dest, name))
-            return "copied %d code files from %s" % (len(SERVICE_CODE_FILES), src)
+        os.makedirs(dest, exist_ok=True)
         _, dirty, _ = run(git + ["-C", src, "status", "--porcelain", "--untracked-files=no"], timeout=30)
         if (dirty or "").strip():
             self.warnings.append("the source checkout has uncommitted changes; only committed code "
@@ -41550,6 +41615,7 @@ def service_uninstall(args):
             shutil.rmtree(p) if (os.path.isdir(p) and not os.path.islink(p)) else os.remove(p)
         if not keep_quarantine:
             os.rmdir(home)
+    shutil.rmtree(inst.path(SERVICE_SRC), ignore_errors=True)
     try:
         os.rmdir(inst.path(os.path.dirname(SERVICE_DIR)))
     except OSError:
@@ -41963,7 +42029,8 @@ def main():
     global ALLOW_UNVERIFIED_UPDATE
     if getattr(args, "allow_unverified_update", False):
         ALLOW_UNVERIFIED_UPDATE = True
-    _checkout_dir = os.path.dirname(os.path.abspath(__file__))
+    link_code_files()
+    _checkout_dir = CHECKOUT_DIR
     _staged = staged_update_confirm_or_rollback(_checkout_dir)
     if _staged and _staged.get("action") == "rolled_back":
         # Only reached once git CONFIRMED the restore (reset succeeded and HEAD == prev_sha).

@@ -463,6 +463,12 @@ agents, versioned independently.
 
 ### Fixed
 
+- **An installed Linux service can be updated by a managing server again.** Linux; broken since 1.17.1, when the
+  two agents moved into one repository. The service was installed as three copied files, and every update was
+  refused with "not a git checkout". It now has its own clone in `/opt/scouter/src`, which signed updates are
+  checked against, applied to and rolled back in. Its data stays in `/opt/scouter/agent`.
+  **A Linux service installed with 1.17.1 to 1.17.3 has to be reinstalled once by hand:** pull, then run
+  `sudo python3 agent.py --install-service`. Its data and settings are kept.
 - **Undoing a file quarantine puts the file's own permissions back.** Both agents. The file came back readable by
   every user, whatever it was before. A file quarantined by an earlier version comes back readable and writable by
   its owner only, because its permissions weren't recorded. Quarantining a link is refused, naming the file it

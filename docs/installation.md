@@ -141,8 +141,11 @@ sudo python3 agent.py --install-service    # add --port to bake it into the unit
 
 The installer works like the macOS one:
 
-- **Runs a root-owned copy** at `/opt/scouter/agent`, never your checkout. Only committed code is
-  installed; reinstalling upgrades the service and never rolls back a newer one.
+- **Runs a root-owned copy**, never your checkout: its data is in `/opt/scouter/agent` and its code in
+  `/opt/scouter/src`, a clone that signed updates are applied to. Only committed code is installed; reinstalling
+  upgrades the service and never rolls back a newer one.
+- **Can be updated by a managing server** when you install it from a clone of this repository. A service
+  installed with 1.17.3 or earlier has to be reinstalled once to get there: pull, then run the command above.
 - **Carries over your state and secrets** (baselines, rules, history, quarantine and API keys from
   your desktop keyring) so nothing re-alerts as new. The service reads secrets from a root-only file,
   because a user's Secret Service keyring only exists inside their login session. A token given to the

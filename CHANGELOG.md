@@ -668,6 +668,8 @@ agents, versioned independently.
   alert row or detail panel that ran when the operator hovered over or clicked it, with the console's
   session. The escaper now escapes both quote characters, and every value passed inside a handler goes
   through a JSON-encoded `jsq()`. A test fails if a quoted value is interpolated into a handler again.
+- **Critical AI findings are red.** Both agents. The AI Surface tab showed a finding rated critical in the gray of an
+  informational one.
 - **Phone-width layout.** Below 900 px the main pane stayed pinned to a second grid column, squeezing
   the alerts list into a narrow strip beside the header (since 1.11.2). It now spans the full width.
 - **Alert evidence no longer disappears when the node exits.** Both agents. Every alert type now keeps

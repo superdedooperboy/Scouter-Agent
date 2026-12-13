@@ -5191,7 +5191,7 @@ function kevSetToken(){ var t=prompt('VulnCheck community API token (free at vul
   fetch('/api/kev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t.trim()})}).then(r=>r.json()).then(d=>{ if(d&&d.ok===false){ alert(d.error||'failed'); return; } loadKev(function(){ if(VHOST) vulnDrawHost(); renderShodanExposure(); }); }).catch(()=>{}); }
 // ---- AI Surface inventory -------------------------------------------------
 var AISURF=null;
-function aiSevColor(s){ return s==='high'?'var(--sev-high)':(s==='medium'?'var(--sev-medium)':(s==='low'?'var(--sev-low)':'var(--sev-info)')); }
+function aiSevColor(s){ return s==='critical'?'var(--sev-critical)':s==='high'?'var(--sev-high)':(s==='medium'?'var(--sev-medium)':(s==='low'?'var(--sev-low)':'var(--sev-info)')); }
 // A count tile. When `target` (a section id) is given it becomes a jump link: clicking scrolls that
 // sub-section into view, so you can reach e.g. MCP servers without scrolling past everything above it.
 function aiTile(n,label,target){

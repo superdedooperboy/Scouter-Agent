@@ -69,5 +69,14 @@ class ConsoleEscaping(unittest.TestCase):
         self.assertGreater(sum("jsq(" in v for _, v in handler_values(self.html)), 50)
 
 
+
+class SeverityColors(unittest.TestCase):
+    def test_a_critical_ai_finding_has_the_critical_color(self):
+        """It used to fall through to the gray of an info finding."""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            line = next(x for x in f if x.startswith("function aiSevColor("))
+        for sev in ("critical", "high", "medium", "low"):
+            self.assertIn("s==='%s'?'var(--sev-%s)'" % (sev, sev), line)
+
 if __name__ == "__main__":
     unittest.main()

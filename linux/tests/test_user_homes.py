@@ -142,6 +142,56 @@ class Hidden(Homes):
         os.symlink("/etc/hosts", self.ann + "/hosts")
         self.assertFalse(self.hidden(self.ann + "/hosts"))
 
+    @unittest.skipIf(ME == 0, "root can read everything")
+    def test_the_answer_is_what_the_owner_really_can_do(self):
+        folder = self.bob + "/d"
+        f = write(folder + "/f", "{}")
+        st = os.stat(f)
+        acls = [None] + (["everyone deny %s", "%s deny %%s" % agent.pwd.getpwuid(ME).pw_name, "nobody deny %s",
+                          "%s allow %%s" % agent.pwd.getpwuid(ME).pw_name] if sys.platform == "darwin" else [])
+        seen = set()
+        for what, right, modes in ((f, "read", (0o600, 0o400, 0o200, 0o111, 0o000, 0o044)),
+                                   (folder, "search", (0o700, 0o100, 0o600, 0o011, 0o000))):
+            for mode in modes:
+                for acl in acls:
+                    os.chmod(what, mode)
+                    if acl:
+                        subprocess.run(["/bin/chmod", "+a", acl % right, what], check=True)
+                    try:
+                        with open(f):
+                            can = True
+                    except PermissionError:
+                        can = False
+                    hides = agent.home_hides(f, st)
+                    if acl:
+                        subprocess.run(["/bin/chmod", "-N", what], check=True)
+                    self.assertEqual(hides, not can, (what, oct(mode), acl))
+                    seen.add(can)
+                os.chmod(what, 0o700)
+        self.assertEqual(seen, {True, False})
+
+    def test_an_unreadable_program_or_login_item_cant_hide(self):
+        prog = write(self.bob + "/tool", "#!/bin/sh\n", 0o111)
+        conf = write(self.bob + "/.claude.json", "{}", 0o000)
+        self.assertIsNone(agent._read_json_lenient(conf))
+        self.assertTrue(agent.home_hides(prog, os.stat(prog)))
+        self.assertFalse(agent.home_hides(prog, os.stat(prog), runs=True))
+        os.chmod(prog, 0o755)
+        asked, real = [], agent.home_hides
+        with mock.patch.object(agent, "home_hides", lambda p, st, runs=False: asked.append(runs) or real(p, st, runs)):
+            self.assertTrue(agent.sc_file_sha256(prog))
+            agent._sc_read(prog)
+            if hasattr(agent, "plistlib"):
+                write(self.bob + "/Library/LaunchAgents/a.plist")
+                with mock.patch.object(agent, "run", lambda *_a, **_k: (1, "", "")), \
+                        mock.patch.object(agent, "home_dirs", lambda: [self.bob]), \
+                        mock.patch.object(agent.glob, "glob", lambda p: [p.replace("*", "a")] if self.bob in p else []):
+                    agent.collect_persistence()
+            else:
+                agent._parse_systemd_unit(prog)
+                agent._read_text_file(prog)
+        self.assertEqual(asked, [True, False, True] + ([] if hasattr(agent, "plistlib") else [True]))
+
     def test_a_users_own_files_are_never_hidden(self):
         self.assertFalse(self.hidden(write(self.bob + "/private", mode=0o600)))
 

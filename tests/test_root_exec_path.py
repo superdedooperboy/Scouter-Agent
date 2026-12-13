@@ -114,8 +114,10 @@ class Path(Base):
         def out(mode):
             env = dict(os.environ, PATH=self.brew + ":" + SYSTEM)
             env.pop(agent.TOOL_PATH_ENV, None)
-            return subprocess.run([sys.executable, "-c", code, mode], env=env, capture_output=True, text=True,
-                                  timeout=60).stdout.strip().splitlines()[-1]
+            r = subprocess.run([sys.executable, "-c", code, mode], env=env, capture_output=True, text=True, timeout=60)
+            lines = r.stdout.strip().splitlines()
+            self.assertTrue(lines, "ps printed nothing (exit %d): %s" % (r.returncode, r.stderr))
+            return lines[-1]
         self.assertEqual(out("as-started"), "PLANTED")
         self.assertEqual(out("fixed"), "1")
 

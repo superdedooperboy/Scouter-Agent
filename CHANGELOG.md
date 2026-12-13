@@ -493,7 +493,12 @@ agents, versioned independently.
 - **Undoing a file quarantine never overwrites a newer file.** Both agents. When another file had taken the
   quarantined one's place, the undo replaced it. It's now refused, and works once that file has been moved away. An undo
   that fails leaves the stored copy locked and can be repeated. Deleting the newer file no longer discards the undo
-  record of the quarantined one.
+  record of the quarantined one. The same holds for a quarantine that fails after the file was moved: what a program has
+  written in its place meanwhile is kept, and the original can be brought back with undo.
+- **A file quarantine or its undo can be cut off at any point.** Both agents. The undo record is now saved before the
+  file is moved, and an undo notes what it put back before the stored copy goes. When the agent stopped in between, a
+  file could be left in quarantine without a record, or a restored one could stay listed as quarantined for good. The
+  quarantine folder is now open to the agent's own user only.
 - **The service can be updated when it was installed from a git worktree.** Both agents. The same goes for a clone
   whose git data is kept in another folder. The installer took these for plain copies. Install again to fix such a
   service.

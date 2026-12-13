@@ -2144,7 +2144,7 @@ def _parse_systemd_unit(path):
     info = {"Description": "", "ExecStart": "", "WantedBy": "",
             "OnCalendar": "", "OnBootSec": "", "OnUnitActiveSec": ""}
     try:
-        fh = _sc_open_regular(path)
+        fh = _sc_open_regular(path, runs=True)
         if fh is None:
             return None
         with fh:
@@ -6742,7 +6742,7 @@ class DownloadsWatcher:
                 continue
             done.add(d)
             try:
-                names = [] if home_hides(src, os.stat(d)) else os.listdir(d)
+                names = [] if home_hides(src, os.stat(d), runs=True) else os.listdir(d)
             except FileNotFoundError:
                 self.known.add(d)
                 continue
@@ -6762,7 +6762,7 @@ class DownloadsWatcher:
                     st = os.stat(p)
                 except OSError:
                     continue
-                if not stat.S_ISREG(st.st_mode) or home_hides(os.path.join(src, name), st):
+                if not stat.S_ISREG(st.st_mode) or home_hides(os.path.join(src, name), st, runs=True):
                     continue
                 present.add(p)
                 self._observe(p, st)
@@ -8108,7 +8108,7 @@ class AuthCollector:
 # ---------------------------------------------------------------------------
 
 def _read_text_file(path):
-    fh = _sc_open_regular(path)
+    fh = _sc_open_regular(path, runs=True)
     if fh is None:
         return ""
     try:
@@ -10262,9 +10262,12 @@ def _user_groups(uid):
 
 def _acl_text(path):
     """A macOS access control list as text, "" when there is none."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.acl_get_file.restype = libc.acl_to_text.restype = ctypes.c_void_p
-    libc.acl_to_text.argtypes, libc.acl_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p], [ctypes.c_void_p]
+    libc = _USER_HOMES.get("libc")
+    if libc is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.acl_get_file.restype = libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes, libc.acl_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p], [ctypes.c_void_p]
+        _USER_HOMES["libc"] = libc
     acl = libc.acl_get_file(os.fsencode(path), 0x100)
     if not acl:
         err = ctypes.get_errno()
@@ -10272,20 +10275,28 @@ def _acl_text(path):
             return ""
         raise OSError(err, "can't read the access control list")
     text = libc.acl_to_text(acl, None)
-    out = ctypes.string_at(text).decode("utf-8", "replace") if text else ":deny:read,execute"
+    out = ctypes.string_at(text).decode("utf-8", "replace") if text else ""
     libc.acl_free(text)
     libc.acl_free(acl)
     return out
 
 
-def _acl_may(uid, st, bit, path):
-    """What the access control list of `path` says about a user who doesn't own it: True, False, or None when the
-    mode decides. On macOS any entry that denies the access counts, for whoever it is meant."""
-    if sys.platform == "darwin":
-        words = {"read", "list"} if bit == 4 else {"execute", "search"}
-        rows = [x.split(":") for x in _acl_text(path).splitlines()]
-        return False if any("deny" in x[-2].split(",") and words & set(x[-1].split(",")) for x in rows if len(x) > 2) \
-            else None
+def _mac_acl_may(uid, bit, path):
+    """What a macOS access control list says: the first entry that is about this user and this access decides."""
+    words, everyone = ({"read", "list"} if bit == 4 else {"execute", "search"}), 12
+    for row in _acl_text(path).splitlines():
+        f = row.split(":")                      # user or group, uuid, name, id, flags, permissions
+        if len(f) != 6 or not words & set(f[5].split(",")) or not re.fullmatch(r"-?\d+", f[3]):
+            continue
+        flags, who = f[4].split(","), int(f[3]) & 0xffffffff
+        if "only_inherit" not in flags and (who == uid if f[0] == "user" else
+                                            who == everyone or who in _user_groups(uid)):
+            return "allow" in flags
+    return None
+
+
+def _posix_acl_may(uid, st, bit, path):
+    """What a Linux access control list says about a user who doesn't own the file."""
     try:
         raw = os.getxattr(path, "system.posix_acl_access")
     except OSError as e:
@@ -10303,29 +10314,37 @@ def _acl_may(uid, st, bit, path):
 
 
 def _user_may(uid, st, bit, path=None):
-    """Whether the user's permissions on `st` include `bit` (4 read, 1 enter a folder)."""
-    if st.st_uid == uid:
-        return True                     # their own: they can give themselves the permission
-    acl = _acl_may(uid, st, bit, path) if path else None
+    """Whether the user's permissions on `st` include `bit` (4 read, 1 enter a folder). The owner's bits are the
+    only ones that count for the owner, also when others are allowed more."""
+    mac, owner = sys.platform == "darwin", st.st_uid == uid
+    acl = None
+    if path and (mac or not owner):
+        acl = _mac_acl_may(uid, bit, path) if mac else _posix_acl_may(uid, st, bit, path)
     if acl is not None:
         return acl
-    return bool(st.st_mode & (bit << 3 if st.st_gid in _user_groups(uid) else bit))
+    return bool(st.st_mode & bit << (6 if owner else 3 if st.st_gid in _user_groups(uid) else 0))
 
 
-def home_hides(path, st):
+def home_hides(path, st, runs=False):
     """True for a file (its `st`) reached through another user's home folder that this user could not read
     themselves: not theirs to read, or behind a folder they can't enter, also when the file is their own. Every
-    folder on the way counts, the ones that links lead through too."""
+    folder on the way counts, the ones that links lead through too.
+    `runs`: the file matters because it runs or starts something, which it can without being readable (a program with
+    mode 0111, a login item that launchd reads as root). There the user's own permissions on what they own don't
+    count, or a program could hide by taking them away. They could put them back, so nothing of anyone else shows."""
     uid = home_of(path)[1]
     if uid is None:
         return False
+
+    def may(st, bit, at):
+        return (runs and st.st_uid == uid) or _user_may(uid, st, bit, at)
     cur, todo, links = "/", str(path).split("/")[::-1], 0
     try:
         while todo:
             name = todo.pop()
             if name in ("", "."):
                 continue
-            if not _user_may(uid, os.stat(cur), 1, cur):
+            if not may(os.stat(cur), 1, cur):
                 return True
             if name == "..":
                 cur = os.path.dirname(cur)
@@ -10341,7 +10360,7 @@ def home_hides(path, st):
             cur = "/" if target.startswith("/") else cur
             todo += target.split("/")[::-1]
         now = os.stat(cur)
-        return (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not _user_may(uid, now, 4, cur)
+        return (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not may(now, 4, cur)
     except (OSError, ValueError):
         return True                     # gone, or swapped while it was looked at
 # <<< user homes
@@ -11591,11 +11610,12 @@ def sc_launch(sdef):
 
 
 # --- reading what is on disk -----------------------------------------------------------------------------
-def _sc_open_regular(path):
+def _sc_open_regular(path, runs=False):
     """A binary file object for `path` only when it is a regular file, else None. The open never blocks and
     the type is checked on the opened descriptor: a FIFO or device planted where a manifest, config, lockfile
     or git file is expected (in a project, a cloned repository, or a folder another user owns) is skipped
-    instead of stalling the collector or being read without end. So is one its user could not read."""
+    instead of stalling the collector or being read without end. So is one its user could not read (`runs`: see
+    home_hides)."""
     for _ in range(2):                  # once more: an editor may have just put a new file in its place
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
@@ -11603,7 +11623,7 @@ def _sc_open_regular(path):
             return None
         try:
             st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode) and not home_hides(path, st):
+            if stat.S_ISREG(st.st_mode) and not home_hides(path, st, runs):
                 return os.fdopen(fd, "rb")
         except OSError:
             pass
@@ -11684,7 +11704,7 @@ def sc_file_sha256(path):
     if key in _SC_HASH_CACHE:
         return _SC_HASH_CACHE[key]
     h = hashlib.sha256()
-    f = _sc_open_regular(path)          # re-checked on the descriptor: the path may have been swapped
+    f = _sc_open_regular(path, runs=True)          # re-checked on the descriptor: the path may have been swapped
     if f is None:
         return None
     try:
@@ -32912,6 +32932,7 @@ class Responder:
         self.receipts = self._load_receipts()
         self._cmd_ctx = threading.local()        # the mesh command currently executing on this thread
         self._mcp_settle_ledger()                # MCP edits a previous run did not finish
+        self._file_settle_ledger()               # file quarantines likewise
         # Phase B — dry-run auto-response: "off" | "dry-run" (live deferred until measured).
         # Evaluates each snapshot's recommendations and LOGS what it WOULD do, never acting.
         self.auto_mode = "off"                           # "off" | "dry-run" | "live"
@@ -34029,14 +34050,22 @@ class Responder:
         return os.readlink("/proc/self/fd/%d" % fd)
 
     def _put_back(self, qpath, orig, mode, where=None):
-        """Move a quarantined file back, never over a file that is there now. The stored copy gets its mode back last
-        and loses it again when a step fails, so the undo can be repeated. `where`: the folder's real path when the
-        file was taken; a user could since have put a link there, to have root place the file somewhere else."""
+        """Move a file from quarantine to where it was, never over one that is there now. When a step fails the
+        stored copy is locked again and the move can be repeated. `where`: the folder's real path when the file was
+        taken; a user could since have put a link there, to have root place the file somewhere else."""
         folder = os.open(os.path.dirname(orig) or ".", os.O_RDONLY | os.O_DIRECTORY)
         try:
             if where and self._folder_path(folder) != where:
                 raise OSError("the file's folder now leads somewhere else: " + self._folder_path(folder))
             name, st = os.path.basename(orig), os.lstat(qpath)
+            if stat.S_ISDIR(st.st_mode):                        # only ever what took the file's place (_act_file)
+                os.rename(qpath, name, dst_dir_fd=folder)       # refuses a file or a folder with something in it
+                return
+            if stat.S_ISLNK(st.st_mode):
+                os.symlink(os.readlink(qpath), name, dir_fd=folder)
+                os.chown(name, st.st_uid, st.st_gid, dir_fd=folder, follow_symlinks=False)
+                os.remove(qpath)
+                return
 
             def is_ours():
                 return os.path.samestat(st, os.stat(name, dir_fd=folder, follow_symlinks=False))
@@ -34046,20 +34075,101 @@ class Responder:
                 if not is_ours():                               # else: an earlier undo stopped halfway
                     raise
             try:
-                os.chmod(qpath, mode)
+                if stat.S_IMODE(st.st_mode) != mode:
+                    os.chmod(qpath, mode)
+                if not self._ledger_restoring(qpath, {"ino": st.st_ino, "mode": mode, "sha256": self._sha256(qpath)}):
+                    raise OSError("could not save the undo's progress (check disk space and permissions on the "
+                                  "agent folder)")
                 os.remove(qpath)
             except OSError:
-                os.chmod(qpath, 0o000)
-                if is_ours():
-                    os.unlink(name, dir_fd=folder)
+                try:
+                    os.chmod(qpath, 0o000)
+                finally:
+                    if is_ours():
+                        os.unlink(name, dir_fd=folder)
                 raise
         finally:
             os.close(folder)
 
+    def _ledger_restoring(self, qpath, what):
+        """On disk before the stored copy goes: what an undo has put back. True when saved, or when no record names
+        this copy."""
+        with self.lock:
+            mine = [e["target"] for e in self.ledger.values() if (e.get("target") or {}).get("qpath") == qpath]
+            for t in mine:
+                t["restoring"] = what
+            return bool(self._save_ledger()) if mine else True
+
+    def _restore_finish(self, orig, qpath, what):
+        """The stored copy is gone and the record says an undo had put the file back: it stopped before the record was
+        removed. Nothing is contained any more, so the record goes. Success only if that file is still there."""
+        try:
+            st = os.lstat(orig)
+            same = stat.S_ISREG(st.st_mode) and st.st_ino == what.get("ino") and \
+                stat.S_IMODE(st.st_mode) == what.get("mode") and self._sha256(orig) == what.get("sha256")
+        except OSError:
+            same = False
+        self._ledger_remove_match("file", orig, qpath)
+        self._audit("restore", {"path": orig}, "ok" if same else "conflict:changed-since")
+        if same:
+            return {"ok": True, "result": f"Restored {os.path.basename(orig)}", "status": self.status()}
+        return {"ok": False, "error": f"an earlier undo had already put the file back, but what is at {orig} has changed "
+                                      "since. It was left alone. Nothing is in quarantine any more, so the record was "
+                                      "closed"}
+
+    def _file_settle_ledger(self):
+        """At start: quarantines a previous run did not finish. The record is on disk before the file is moved, so
+        either the file is in quarantine, and gets locked, or it was never moved."""
+        left = [(t, e) for t, e in self.ledger.items()
+                if isinstance(e, dict) and e.get("kind") == "file" and e.get("pending")]
+        for token, e in left:
+            qpath = (e.get("target") or {}).get("qpath")
+            if not (qpath and os.path.lexists(qpath)):
+                self.ledger.pop(token, None)
+                continue
+            e.pop("pending", None)
+            try:
+                if stat.S_ISREG(os.lstat(qpath).st_mode):
+                    os.chmod(qpath, 0o000)
+            except OSError:
+                pass
+        if left:
+            self._save_ledger()
+
+    def _quarantine_failed(self, token, problem, saved):
+        """The file was moved but could not be locked, or isn't what was asked for: put it back. When something else is
+        in its place by now both are kept, and the record stays so that the undo can bring the first one back."""
+        path, qpath = saved["orig"], saved["qpath"]
+        try:
+            self._put_back(qpath, path, saved["mode"], saved["dir"])
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                self.ledger[token].pop("pending", None)
+                self._save_ledger()
+            try:
+                if stat.S_ISREG(os.lstat(qpath).st_mode):
+                    os.chmod(qpath, 0o000)
+            except OSError:
+                pass
+            try:
+                now = "its permissions are %04o" % stat.S_IMODE(os.lstat(qpath).st_mode)
+            except OSError as e2:
+                now = str(e2)
+            why = f"another file is at {path} now" if isinstance(e, FileExistsError) else str(e)
+            self._audit("quarantine", {"path": path, "qpath": qpath}, "error:kept:" + problem[:120])
+            return {"ok": False, "undo_token": token,
+                    "error": f"{problem}. It could not be put back either: {why}. Nothing was overwritten. The original "
+                             f"is kept in quarantine ({now}); undo brings it back once {path} is free"}
+        self._ledger_abort(token)
+        self._audit("quarantine", {"path": path}, "error:" + problem[:120])
+        return {"ok": False, "error": problem}
+
     def _act_file(self, action_id, spec, target):
         if action_id == "restore":                # undo: move it back from quarantine
             orig, qpath = target.get("orig"), target.get("qpath")
-            if not (orig and qpath and os.path.exists(qpath)):
+            if not (orig and qpath and os.path.lexists(qpath)):
+                if orig and qpath and isinstance(target.get("restoring"), dict):
+                    return self._restore_finish(orig, qpath, target["restoring"])
                 return {"ok": False, "error": "quarantined copy not found"}
             try:
                 # records written before 1.18 don't say what the file's mode was: give it to its owner alone
@@ -34101,8 +34211,10 @@ class Responder:
             if os.path.islink(path):              # chmod would follow it and lock the file it points to
                 return {"ok": False, "error": "this is a link — quarantine the file it points to: "
                                               + os.path.realpath(path)}
+            token = None
             try:
                 os.makedirs(self.quarantine_dir, exist_ok=True)
+                os.chmod(self.quarantine_dir, 0o700)      # also keeps users from a copy that could not be locked
                 folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     where = self._folder_path(folder)
@@ -34110,21 +34222,28 @@ class Responder:
                     os.close(folder)
                 qpath = os.path.join(self.quarantine_dir,
                                      f"{os.path.basename(path)}.{uuid.uuid4().hex[:8]}")
+                saved = {"orig": path, "qpath": qpath, "sha256": sha, "dir": where,
+                         "mode": stat.S_IMODE(os.lstat(path).st_mode)}
+                # on disk before the file moves. When that fails the file is quarantined all the same
+                token = self._ledger_add(action_id, spec, saved, os.path.basename(path), path, pending=True)
                 os.replace(path, qpath)
-                st = os.lstat(qpath)
-                if not stat.S_ISREG(st.st_mode):  # swapped for something else since it was looked at
-                    os.replace(qpath, path)
-                    return {"ok": False, "error": "the file changed while it was being quarantined"}
-                try:
-                    os.chmod(qpath, 0o000)
-                except OSError:
-                    os.replace(qpath, path)
-                    raise
             except Exception as e:  # noqa: BLE001
+                if token:
+                    self._ledger_abort(token)
                 return {"ok": False, "error": str(e)}
-            token = self._ledger_add(action_id, spec, {"orig": path, "qpath": qpath, "sha256": sha,
-                                                       "mode": stat.S_IMODE(st.st_mode), "dir": where},
-                                     os.path.basename(path), path)
+            problem = None
+            try:
+                st = os.lstat(qpath)
+                saved["mode"] = stat.S_IMODE(st.st_mode)
+                if stat.S_ISREG(st.st_mode):
+                    os.chmod(qpath, 0o000)
+                else:                             # swapped for something else since it was looked at
+                    problem = "the file changed while it was being quarantined"
+            except OSError as e:
+                problem = str(e)
+            if problem:
+                return self._quarantine_failed(token, problem, saved)
+            self._ledger_commit(token)
             self._audit(action_id, {"path": path, "sha256": sha, "qpath": qpath}, "ok")
             return {"ok": True, "undo_token": token,
                     "result": f"Quarantined {os.path.basename(path)}", "status": self.status()}
@@ -34657,13 +34776,17 @@ class Responder:
                 except OSError:
                     pass
 
-    def _ledger_add(self, action_id, spec, target, name, match):
+    def _ledger_add(self, action_id, spec, target, name, match, pending=False):
+        """`pending`: written ahead of the action; _ledger_commit follows when it landed, _ledger_abort when not."""
         token = uuid.uuid4().hex[:12]
         with self.lock:
             self.ledger[token] = {"token": token, "action": action_id, "label": spec["label"],
                                   "undo": spec.get("undo"), "kind": spec["kind"], "target": target,
                                   "match": match, "name": name, "since": round(time.time(), 3)}
-            self._receipt_locked("add", token)
+            if pending:
+                self.ledger[token]["pending"] = True
+            else:
+                self._receipt_locked("add", token)
             self._save_ledger()
         return token
 

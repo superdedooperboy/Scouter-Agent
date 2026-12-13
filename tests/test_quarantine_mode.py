@@ -153,12 +153,164 @@ class QuarantineMode(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp + "/system"), [])
         self.still_locked(target)
 
+    def cant_lock(self, then=lambda: None):
+        """No stored copy can be given other permissions; `then` runs at the first try."""
+        real, calls = os.chmod, []
+
+        def chmod(p, mode, **k):
+            if not str(p).startswith(self.r.quarantine_dir + "/"):
+                return real(p, mode, **k)
+            if not calls:
+                then()
+            calls.append(p)
+            raise PermissionError("no chmod")
+        return mock.patch.object(agent.os, "chmod", chmod)
+
     def test_a_quarantine_that_cant_lock_the_file_puts_it_back(self):
         path = write(self.tmp + "/f", "x", 0o640)
-        with mock.patch.object(agent.os, "chmod", side_effect=PermissionError("no")):
+        with self.cant_lock():
             self.assertFalse(self.act("quarantine", {"path": path})["ok"])
-        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
         self.assertEqual(self.ledger, [])
+        self.assertEqual(os.listdir(self.r.quarantine_dir), [])
+
+    def test_it_never_overwrites_what_a_program_wrote_meanwhile(self):
+        path = write(self.tmp + "/f", "old", 0o640)
+        with self.cant_lock(lambda: write(path, "new", 0o644)):
+            res = self.act("quarantine", {"path": path})
+        self.assertFalse(res["ok"])
+        self.assertIn("another file", res["error"])
+        self.assertIn("0640", res["error"])                                  # what it really has
+        with open(path) as f:
+            self.assertEqual(f.read(), "new")
+        self.reload()
+        self.assertEqual([e["token"] for e in self.active()], [res["undo_token"]])
+        self.assertFalse(self.r.undo(res["undo_token"])["ok"])
+        os.remove(path)
+        self.assertTrue(self.r.undo(res["undo_token"])["ok"])
+        with open(path) as f:
+            self.assertEqual(f.read(), "old")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+        self.assertEqual(self.ledger, [])
+
+    def test_something_else_moved_in_the_files_place_goes_back_without_overwriting(self):
+        def link(p):
+            os.symlink("/nowhere", p)
+
+        def folder(p):
+            os.mkdir(p)
+            write(p + "/inside", "x", 0o644)
+        for make, kind in ((link, os.path.islink), (folder, os.path.isdir)):
+            for taken in (False, True):
+                path = write(self.tmp + "/f", "old", 0o644)
+                real = os.replace
+
+                def swapped(a, b, make=make, taken=taken, path=path):
+                    if a != path:
+                        return real(a, b)
+                    os.remove(path)
+                    make(path)
+                    real(a, b)
+                    if taken:
+                        write(path, "new", 0o644)
+                with mock.patch.object(agent.os, "replace", swapped):
+                    res = self.act("quarantine", {"path": path})
+                self.assertFalse(res["ok"])
+                if taken:
+                    with open(path) as f:
+                        self.assertEqual(f.read(), "new")
+                    os.remove(path)
+                    self.assertTrue(self.r.undo(res["undo_token"])["ok"])
+                self.assertTrue(kind(path))
+                self.assertEqual(self.ledger, [])
+                (shutil.rmtree if kind is os.path.isdir else os.remove)(path)
+
+    def reload(self):
+        """The agent starts again."""
+        old, self.r = self.r, agent.Responder.__new__(agent.Responder)
+        self.r.__dict__.update(old.__dict__)
+        self.r.ledger = self.r._load_ledger()
+        self.r._file_settle_ledger()
+
+    def active(self):
+        return [e for e in self.r.ledger.values() if not e.get("pending")]
+
+    def stop_at(self, name):
+        class Stop(BaseException):
+            pass
+
+        def stop(*_a, **_k):
+            raise Stop
+        return mock.patch.object(self.r, name, stop), Stop
+
+    def test_stopped_before_or_after_the_file_was_moved(self):
+        for name, moved in (("_ledger_commit", True), ("_folder_path", False)):
+            path = write(self.tmp + "/f", "old", 0o755)
+            patch, stop = self.stop_at(name)
+            with patch, self.assertRaises(stop):
+                self.act("quarantine", {"path": path})
+            self.reload()
+            self.assertEqual(len(self.active()), moved)
+            self.assertEqual(os.path.exists(path), not moved)
+            if moved:
+                self.restored(path, self.ledger[-1])
+        with mock.patch.object(agent.os, "replace", side_effect=OSError("no")):
+            self.assertFalse(self.act("quarantine", {"path": path})["ok"])
+        self.assertEqual(self.ledger, [])
+        self.r.ledger["t"] = {"kind": "file", "pending": True, "target": {"orig": path, "qpath": self.tmp + "/q/no"}}
+        self.r._save_ledger()
+        self.reload()
+        self.assertEqual((self.ledger, os.path.exists(path)), ([], True))
+
+    def stopped_undo(self):
+        """The file is back and the stored copy gone, but the record is still there. Read again from disk."""
+        path, _ = self.taken()
+        token = next(iter(self.r.ledger))
+        patch, stop = self.stop_at("_ledger_remove_match")
+        with patch, self.assertRaises(stop):
+            self.r.undo(token)
+        self.reload()
+        self.assertIn(token, self.r.ledger)
+        return path, token
+
+    def test_an_undo_stopped_before_its_record_was_removed(self):
+        path, token = self.stopped_undo()
+        self.assertTrue(self.r.undo(token)["ok"])
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o755)
+        self.reload()
+        self.assertEqual(self.ledger, [])
+
+    def test_the_file_changed_after_such_an_undo(self):
+        for change in (lambda p: write(p, "edited", 0o755), lambda p: os.chmod(p, 0o700), os.remove,
+                       lambda p: (write(p + ".n", "old", 0o755), os.replace(p + ".n", p))):
+            path, token = self.stopped_undo()
+            change(path)
+            before = os.path.exists(path) and (os.stat(path).st_mode, os.stat(path).st_ino)
+            res = self.r.undo(token)
+            self.assertFalse(res["ok"])
+            self.assertIn("has changed", res["error"])
+            self.assertEqual(os.path.exists(path) and (os.stat(path).st_mode, os.stat(path).st_ino), before)
+            self.reload()
+            self.assertEqual(self.ledger, [])                                # nothing is in quarantine any more
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_an_undo_whose_progress_cant_be_saved(self):
+        path, target = self.taken()
+        with mock.patch.object(self.r, "_save_ledger", lambda: False):
+            self.assertFalse(self.act("restore", target)["ok"])
+        self.still_locked(target)
+        self.assertFalse(os.path.lexists(path))
+        self.restored(path, target)
+
+    def test_a_cut_off_undo_that_fails_again_is_locked(self):
+        path, target = self.taken()
+        os.link(target["qpath"], path)
+        os.chmod(path, 0o755)
+        with mock.patch.object(agent.os, "remove", side_effect=PermissionError("no")):
+            self.assertFalse(self.act("restore", target)["ok"])
+        self.still_locked(target)
+        self.restored(path, target)
 
 
 if __name__ == "__main__":

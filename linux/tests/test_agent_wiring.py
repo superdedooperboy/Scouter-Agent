@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every sensor main() creates reaches the code that builds the snapshot (1.18).
+"""Every sensor main() creates reaches the code that builds the snapshot, and decoys are noticed when used (1.18).
 
 The Linux agent created its decoy store and never handed it on, so nobody was told when a decoy was used, and the
 decoys themselves were listed as suspicious files. The same file lives in both agents' test folders. Pure stdlib.
@@ -31,6 +31,30 @@ class Wiring(unittest.TestCase):
                     and getattr(n.func, "id", "") == "SnapshotCache")
         want = {a.arg for a in init.args.args} - {"self"}
         self.assertEqual(want - {k.arg for k in call.keywords}, set())
+
+
+class SshLog(unittest.TestCase):
+    def read(self, msg, proc="sshd"):
+        return agent.AuthCollector._classify_log(agent.AuthCollector.__new__(agent.AuthCollector), proc, msg,
+                                                 "2026-01-01 00:00:00")
+
+    def test_a_key_tried_for_a_decoy_account_is_a_failed_login(self):
+        ev = self.read("Invalid user svc-backup-x1y2 from 10.0.0.9 port 4")
+        self.assertEqual((ev["user"], ev["source"], ev["success"], ev["etype"]),
+                         ("svc-backup-x1y2", "10.0.0.9", False, "ssh"))
+        self.assertIsNone(self.read("Invalid user admin from 10.0.0.9 port 4"))
+
+    def test_the_process_that_logs_since_openssh_9_8(self):
+        self.assertIn("sshd-session", agent.AUTH_LOG_PROCS)
+        for proc in ("sshd", "sshd-session"):
+            self.assertTrue(self.read("Accepted publickey for ann from 10.0.0.9 port 4 ssh2", proc)["success"])
+            self.assertFalse(self.read("Failed password for ann from 10.0.0.9 port 4 ssh2", proc)["success"])
+
+    def test_decoy_names_have_that_form(self):
+        store = agent.DecoyStore.__new__(agent.DecoyStore)
+        store.lock, store.data = agent.threading.Lock(), {}
+        store._save_nolock = lambda: None
+        self.assertTrue(store.bait_user().startswith("svc-"))
 
 
 class PamRule(unittest.TestCase):

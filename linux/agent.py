@@ -324,7 +324,7 @@ BENIGN_HASHES = frozenset({
 })
 
 # Authentication telemetry (login sessions + journald auth events)
-AUTH_LOG_PROCS = ("sudo", "sshd", "su", "login", "polkitd")
+AUTH_LOG_PROCS = ("sudo", "sshd", "sshd-session", "su", "login", "polkitd")
 AUTH_BRUTE_FAILS = 5          # >= this many recent failures before a success = brute-force success
 AUTH_FAIL_WINDOW = 600        # seconds: how far back failures count toward a brute-force success
 AUTH_NODE_TTL = 6 * 3600      # keep a flagged auth event as a graph node for this long
@@ -7920,7 +7920,7 @@ class AuthCollector:
                 return {"etype": "sudo", "user": user, "source": "sudo", "method": "sudo",
                         "success": True, "command": mc.group(1).strip(), "ts": ts, "message": msg.strip()}
             return None
-        if proc == "sshd":
+        if proc in ("sshd", "sshd-session"):           # OpenSSH 9.8 split the part that logs in users off
             ma = re.search(r"Accepted (\S+) for (\S+) from (\S+)", msg)
             if ma:
                 return {"etype": "ssh", "user": ma.group(2), "source": ma.group(3),
@@ -7929,6 +7929,13 @@ class AuthCollector:
             mf = re.search(r"Failed \S+ for (?:invalid user )?(\S+) from (\S+)", msg)
             if mf:
                 return {"etype": "ssh", "user": mf.group(1), "source": mf.group(2),
+                        "method": "ssh", "success": False, "remote": True,
+                        "ts": ts, "message": msg.strip()}
+            # A key tried for an account that doesn't exist is logged only like this. Taken for the kind of name our
+            # decoys use: a stolen decoy key leaves no other trace, and the rest is everyday internet scanning.
+            mi = re.search(r"Invalid user (svc-\S+) from (\S+)", msg)
+            if mi:
+                return {"etype": "ssh", "user": mi.group(1), "source": mi.group(2),
                         "method": "ssh", "success": False, "remote": True,
                         "ts": ts, "message": msg.strip()}
             return None

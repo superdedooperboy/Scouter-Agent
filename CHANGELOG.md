@@ -466,6 +466,12 @@ agents, versioned independently.
 - **Decoys work on Linux.** Linux; since decoys were introduced. They were planted, but the part that reports on them
   was never connected: using one raised no alert, the console and a managing server showed them as disabled, and the
   decoys themselves could be listed as suspicious files.
+- **Trying a stolen decoy SSH key raises an alert.** Both agents. The SSH server logs a key tried for an account that
+  doesn't exist differently from a wrong password, and only the password form was read.
+- **SSH logins are read from the log with recent OpenSSH.** Both agents. Since OpenSSH 9.8 (current macOS and the newest
+  Linux releases) logins and failed logins are logged under a different process name, which wasn't looked for. Logins
+  that the system's own login records show were still seen; failed ones were not. After the upgrade a login from a
+  source that Scouter hadn't seen before can raise an alert.
 - **Ordinary files are no longer called a PAM backdoor.** Linux. A built-in rule marked any flagged file under
   `/home`, `/tmp` or `/dev/shm` as critical. It now takes a PAM module (`pam_*.so`) there, or any library in the
   system's PAM folder.

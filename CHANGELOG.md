@@ -468,6 +468,11 @@ agents, versioned independently.
   decoys themselves could be listed as suspicious files.
 - **Trying a stolen decoy SSH key raises an alert.** Both agents. The SSH server logs a key tried for an account that
   doesn't exist differently from a wrong password, and only the password form was read.
+- **The first finding after a restart is reported again.** Both agents. Most sensors that report what is new keep a
+  list of what they have seen. When that list was empty, on a computer without SSH keys for example, a restart made the
+  sensor start learning again, and the first thing it found was taken as normal. This affected SSH keys and remote
+  access, privacy permissions (macOS), persistence, installs and mounts, accounts, shell history, logins and the AI
+  surface. Lists that are empty when 1.18 is installed are learned once more.
 - **SSH logins are read from the log with recent OpenSSH.** Both agents. Since OpenSSH 9.8 (current macOS and the newest
   Linux releases) logins and failed logins are logged under a different process name, which wasn't looked for. Logins
   that the system's own login records show were still seen; failed ones were not. After the upgrade a login from a
@@ -485,6 +490,13 @@ agents, versioned independently.
   every user, whatever it was before. A file quarantined by an earlier version comes back readable and writable by
   its owner only, because its permissions weren't recorded. Quarantining a link is refused, naming the file it
   points to: it used to lock that file and move only the link.
+- **Undoing a file quarantine never overwrites a newer file.** Both agents. When another file had taken the
+  quarantined one's place, the undo replaced it. It's now refused, and works once that file has been moved away. An undo
+  that fails leaves the stored copy locked and can be repeated. Deleting the newer file no longer discards the undo
+  record of the quarantined one.
+- **The service can be updated when it was installed from a git worktree.** Both agents. The same goes for a clone
+  whose git data is kept in another folder. The installer took these for plain copies. Install again to fix such a
+  service.
 - **The background service looks in every user's home folder.** Both agents; since the service was introduced.
   A service runs as root, whose own home folder is empty, so it never saw the MCP servers, coding agents, skills,
   instruction files, credential stores and packages of the people who use the computer. It also missed their login

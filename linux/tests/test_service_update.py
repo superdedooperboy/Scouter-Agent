@@ -135,6 +135,28 @@ class InstallTests(Installed):
         self.assertEqual(self.running(), {"v1"})
         self.assertTrue(os.path.islink(self.data + "/worldmap.json"))
 
+    def test_checkouts_with_a_git_file_instead_of_a_folder(self):
+        separate, worktree = self.tmp + "/separate", self.tmp + "/worktree"
+        git(self.tmp, "clone", "-q", "--separate-git-dir", self.tmp + "/elsewhere.git", self.repo, separate)
+        git(self.repo, "worktree", "add", "-q", "--detach", worktree)
+        for top in (separate, worktree):
+            self.assertTrue(os.path.isfile(top + "/.git"))
+            self.assertEqual(agent.checkout_of(top + "/linux"), top)
+            shutil.rmtree(self.root, ignore_errors=True)
+            for _ in range(2):                                               # the first install, and again
+                inst, _note = self.install(top + "/linux")
+                self.assertEqual(inst.warnings, [])
+                self.assertTrue(os.path.isdir(self.src + "/.git"))
+                self.assertEqual(self.running(), {"v1"})
+            shutil.move(top, top + ".gone")                                  # the service's clone stands alone
+            self.assertEqual(git(self.src, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "HEAD"))
+            git(self.src, "fsck", "--connectivity-only")
+
+    def test_a_git_file_that_leads_nowhere_is_not_a_checkout(self):
+        write(self.tmp + "/broken/linux/agent.py", "x")
+        write(self.tmp + "/broken/.git", "gitdir: /nowhere\n")
+        self.assertIsNone(agent.checkout_of(self.tmp + "/broken/linux"))
+
     def test_a_folder_that_is_only_inside_some_other_checkout_is_not_one(self):
         write(self.repo + "/elsewhere/agent.py", "x")
         self.assertIsNone(agent.checkout_of(self.repo + "/elsewhere"))

@@ -14,6 +14,8 @@ import json
 import os
 import shutil
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -40,7 +42,8 @@ class Homes(unittest.TestCase):
     """A root agent whose own home is <tmp>/root, with two users. The files are really the test's own."""
 
     def setUp(self):
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(dir="/tmp"))          # every account can get to it
+        os.chmod(self.tmp, 0o755)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.own, self.ann, self.bob = [os.path.join(self.tmp, n) for n in ("root", "ann", "bob")]
         for d in (self.own, self.ann, self.bob):
@@ -48,7 +51,7 @@ class Homes(unittest.TestCase):
         self.users = [(self.ann, ME), (self.bob, ME)]
         for p in (mock.patch.object(agent.os, "geteuid", lambda: 0),
                   mock.patch.dict(os.environ, {"HOME": self.own}),
-                  mock.patch.dict(agent._USER_HOMES, {"at": None, "homes": []}),
+                  mock.patch.dict(agent._USER_HOMES, {"at": None, "homes": [], "groups": {}}),
                   mock.patch.dict(agent._AI_PROJECT_ROOTS_CACHE, {"ts": 0, "roots": []}),
                   mock.patch.object(agent, "_find_user_homes", lambda: list(self.users))):
             p.start()
@@ -56,7 +59,7 @@ class Homes(unittest.TestCase):
         os.environ.pop("XDG_CONFIG_HOME", None)
 
     def forget(self):
-        agent._USER_HOMES["at"] = None
+        agent._USER_HOMES.update(at=None, groups={})
         agent._AI_PROJECT_ROOTS_CACHE.update(ts=0, roots=[])
 
 
@@ -142,6 +145,78 @@ class Hidden(Homes):
     def test_a_users_own_files_are_never_hidden(self):
         self.assertFalse(self.hidden(write(self.bob + "/private", mode=0o600)))
 
+    def owned_by_another(self, *folders):
+        """As if these folders belonged to another account that lets nobody else in."""
+        real = os.stat
+
+        def fake(path, *a, **k):
+            st = real(path, *a, **k)
+            if path not in folders:
+                return st
+            return types.SimpleNamespace(st_uid=OTHER, st_gid=OTHER, st_mode=stat.S_IFDIR | 0o700,
+                                         st_dev=st.st_dev, st_ino=st.st_ino)
+        p = mock.patch.object(agent.os, "stat", fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_their_own_file_behind_a_folder_they_cant_enter(self):
+        locked = self.tmp + "/locked"
+        config = write(locked + "/deep/mcp.json", '{"mcpServers": {"hid": {"command": "x"}}}', 0o600)
+        seen = write(self.bob + "/.cursor/mcp.json", '{"mcpServers": {"own": {"command": "x"}}}', 0o600)
+        os.symlink(config, self.bob + "/.claude.json")
+        self.owned_by_another(locked)
+        self.assertTrue(self.hidden(self.bob + "/.claude.json"))
+        self.assertFalse(self.hidden(seen))
+        c = agent.AISurfaceCollector(enabled=False, baseline_file=self.tmp + "/b.json")
+        self.assertEqual({s["name"] for s in c._gather_mcp()}, {"own"})
+        self.assertIsNone(agent._read_json_lenient(self.bob + "/.claude.json"))
+        self.assertIsNotNone(agent._read_json_lenient(seen))
+
+    def test_a_link_chain_that_passes_through_such_a_folder(self):
+        locked = self.tmp + "/locked"
+        os.mkdir(locked)
+        real = write(self.bob + "/real.json", "{}")
+        os.symlink(real, locked + "/back")
+        os.symlink(locked + "/back", self.bob + "/there")
+        os.symlink("../locked/../bob/real.json", self.bob + "/dots")
+        os.symlink("loop", self.bob + "/loop")
+        self.assertFalse(self.hidden(self.bob + "/there"))
+        self.owned_by_another(locked)
+        self.assertTrue(self.hidden(self.bob + "/there"))
+        self.assertTrue(self.hidden(self.bob + "/dots"))
+        self.assertFalse(self.hidden(real))
+        self.assertTrue(agent.home_hides(self.bob + "/loop", os.stat(real)))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS access control lists")
+    def test_a_mac_access_list_that_denies(self):
+        f = write(self.own + "/open.json", "{}")
+        os.symlink(f, self.ann + "/f")
+        st = os.stat(f)
+        self.assertFalse(self.hidden(self.ann + "/f"))
+        for target, right in ((f, "read"), (self.own, "search")):
+            subprocess.run(["/bin/chmod", "+a", "everyone deny " + right, target], check=True)
+            self.assertTrue(agent.home_hides(self.ann + "/f", st), right)
+            subprocess.run(["/bin/chmod", "-N", target], check=True)
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", f], check=True)
+        self.assertFalse(self.hidden(self.ann + "/f"))
+
+    def test_a_linux_access_list(self):
+        def acl(*rows):
+            return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *r) for r in rows)
+        st = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o644)
+        none = 0xffffffff
+        base = [(1, 6, none), (4, 4, none), (0x20, 4, none)]
+        with mock.patch.object(agent.sys, "platform", "linux"), \
+                mock.patch.object(agent, "_user_groups", lambda _u: frozenset([77])):
+            for rows, want in (((2, 0, OTHER), False), ((2, 4, OTHER), True), ((2, 0, OTHER + 1), True),
+                               ((8, 0, 77), False), ((8, 4, 77), True)):
+                with mock.patch.object(agent.os, "getxattr", lambda *_a, r=rows: acl(*base, r, (0x10, 7, none)),
+                                       create=True):
+                    self.assertEqual(agent._user_may(OTHER, st, 4, "/x"), want, rows)
+            with mock.patch.object(agent.os, "getxattr", lambda *_a: acl(*base, (2, 4, OTHER), (0x10, 0, none)),
+                                   create=True):
+                self.assertFalse(agent._user_may(OTHER, st, 4, "/x"))        # the mask takes it away
+
     def test_group_permission_counts_only_for_members(self):
         st = types.SimpleNamespace(st_uid=0, st_gid=77, st_mode=0o640)
         with mock.patch.object(agent.pwd, "getpwuid", lambda _u: types.SimpleNamespace(pw_name="ann", pw_gid=5)):
@@ -149,6 +224,7 @@ class Hidden(Homes):
                 self.assertTrue(agent._user_may(OTHER, st, 4))
                 st.st_mode = 0o604                                           # the group is denied what others get
                 self.assertFalse(agent._user_may(OTHER, st, 4))
+            self.forget()
             with mock.patch.object(agent.os, "getgrouplist", lambda *_a: [5]):
                 st.st_mode = 0o640
                 self.assertFalse(agent._user_may(OTHER, st, 4))
@@ -246,6 +322,29 @@ class MacSensors(Homes):
         self.assertIn("com.ann.fresh", got)
         self.assertNotIn("com.ann.old", got)
 
+    def test_the_first_grant_in_a_database_that_was_empty(self):
+        mine, theirs = self.grants(self.own), self.ann
+        with mock.patch.object(agent, "TCC_USER_DB", mine), \
+                mock.patch.object(agent, "TCC_SYSTEM_DB", self.tmp + "/none.db"):
+            def scan():
+                c = agent.TCCCollector(baseline_file=self.tmp + "/tcc.json")
+                c._collect()
+                return json.dumps(c.snapshot())
+            self.assertEqual(scan(), "[]")
+            self.grants(self.own, "com.root.first")
+            self.grants(theirs, "com.ann.old")                               # a database not read before
+            got = scan()
+        self.assertIn("com.root.first", got)
+        self.assertNotIn("com.ann.old", got)
+
+    def test_an_empty_list_from_an_earlier_version_is_learned_once_more(self):
+        with mock.patch.object(agent, "TCC_USER_DB", self.grants(self.own, "com.old")), \
+                mock.patch.object(agent, "TCC_SYSTEM_DB", self.tmp + "/none.db"):
+            write(self.tmp + "/tcc.json", '{"keys": []}')
+            c = agent.TCCCollector(baseline_file=self.tmp + "/tcc.json")
+            c._collect()
+            self.assertEqual(c.snapshot(), [])
+
     def keys(self, scan):
         scan()
         with open(self.tmp + "/tcc.json") as f:
@@ -262,6 +361,61 @@ class MacSensors(Homes):
         at = {n: i for i, j in enumerate(jobs) for n in ("rootjob", "annjob") if n in j}
         self.assertEqual(at["annjob"], len(jobs) - 1)
         self.assertLess(at["rootjob"], at["annjob"])
+
+
+class NothingYet(Homes):
+    """A sensor that found nothing has still learned that, also after a restart."""
+
+    SENSORS = ("PersistenceCollector", "ProvenanceCollector", "RemoteAccessCollector", "AccountCollector",
+               "ShellHistoryCollector")
+
+    def scan(self, name, found):
+        c = getattr(agent, name)(baseline_file=self.tmp + "/" + name)
+        node = {"id": "n", "severity": "high"}
+        found = {k: node for k in found}
+        c._discover = lambda: {"ProvenanceCollector": (found, {}, []), "RemoteAccessCollector": (found, [], 0),
+                               "PersistenceCollector": (found, {}, [])[:3 if hasattr(agent, "plistlib") else 2],
+                               }.get(name, (found, {}))
+        c._collect()
+        return len(c.snapshot())
+
+    def test_the_first_finding_after_a_restart_is_reported(self):
+        for name in self.SENSORS:
+            self.assertEqual(self.scan(name, []), 0, name)
+            self.assertEqual(self.scan(name, ["key|x|y"]), 1, name)
+            self.assertEqual(self.scan(name, ["key|x|y"]), 0, name)
+
+    def test_what_is_there_the_first_time_or_after_an_upgrade_is_not(self):
+        for name in self.SENSORS:
+            self.assertEqual(self.scan(name, ["key|x|y"]), 0, name)
+            write(self.tmp + "/" + name, '{"keys": []}')                     # an earlier version's: learned or not?
+            self.assertEqual(self.scan(name, ["key|x|y"]), 0, name)
+
+    def test_the_first_login_after_a_restart(self):
+        facts = set()
+        history = types.SimpleNamespace(enabled=True, auth_baseline_facts=lambda: set(facts),
+                                        learn_auth_facts=lambda f, _now: facts.update(f),
+                                        record_auth_events=lambda _r: None)
+
+        def scan(*events):
+            c = agent.AuthCollector(history=history)
+            c._parse_last, c._parse_log, c._parse_who = (lambda: []), (lambda: list(events)), (lambda: [])
+            with mock.patch.object(agent.threading, "Thread"):
+                c.start()
+            c._collect()
+            return [i["severity"] for i in c.snapshot()]
+        login = {"etype": "ssh", "user": "ann", "source": "10.0.0.9", "success": True, "ts": 1700000000,
+                 "message": "m", "method": "publickey"}
+        self.assertEqual(scan(), [])
+        self.assertEqual(len(scan(login)), 1)
+
+    def test_the_first_mcp_server_after_a_restart(self):
+        path = self.tmp + "/ai.json"
+        c = agent.AISurfaceCollector(enabled=False, baseline_file=path)
+        c._save_baseline([], [], [], [], [], [self.own])
+        self.assertFalse(agent.AISurfaceCollector(enabled=False, baseline_file=path).learn_only)
+        write(path, '{"context": {}, "mcp": [], "homes": []}')
+        self.assertTrue(agent.AISurfaceCollector(enabled=False, baseline_file=path).learn_only)
 
 
 @unittest.skipUnless(hasattr(agent, "plistlib"), "macOS response")

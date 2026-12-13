@@ -89,14 +89,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def _has_git(folder):
+    """Whether `folder` is the top of a git checkout. Linked worktrees, and clones whose git data is kept elsewhere,
+    have a .git file instead of a folder; whether it leads anywhere is for git to say."""
+    mark = os.path.join(folder, ".git")
+    if os.path.isdir(mark):
+        return True
+    try:
+        top = os.path.isfile(mark) and subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", folder, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        return bool(top) and os.path.realpath(top) == os.path.realpath(folder)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def checkout_of(folder):
     """The git checkout an agent's code folder belongs to: the folder itself, or the one above it for the linux/
     folder of the repository both agents share. Links are followed, as in an installed service (SERVICE_SRC).
     None when it is in neither."""
     code = os.path.realpath(folder)
     up = os.path.dirname(code)
-    return code if os.path.isdir(os.path.join(code, ".git")) else \
-        up if os.path.basename(code) == "linux" and os.path.isdir(os.path.join(up, ".git")) else None
+    return code if _has_git(code) else up if os.path.basename(code) == "linux" and _has_git(up) else None
 
 
 CHECKOUT_DIR = checkout_of(os.path.dirname(os.path.realpath(__file__))) or HERE     # what a signed update acts on
@@ -8038,6 +8052,8 @@ class AuthCollector:
                 self.flagged[eid] = (now, self._node(f"auth:event:{eid}", ev, score, sev, reasons))
 
         # persist + learn
+        if self.learn_only:
+            to_learn.add("learned|")                 # so that "no logins yet" is known after a restart
         if self.history and self.history.enabled:
             self.history.learn_auth_facts(to_learn, now)
             self.history.record_auth_events(to_record)
@@ -8162,7 +8178,7 @@ class PersistenceCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
                 self.homes = list(d.get("homes") or [_ai_home()])       # before 1.18 only the agent's own
         except (OSError, ValueError):
             self.baseline = set()
@@ -8172,7 +8188,7 @@ class PersistenceCollector:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
                 json.dump({"keys": sorted(self.baseline), "homes": sorted(self.homes or []),
-                           "updated": int(time.time())}, f)
+                           "learned": not self.learn_only, "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -8330,8 +8346,8 @@ class PersistenceCollector:
 
         self.baseline |= set(found)
         self.homes = sorted(set(self.homes or []) | set(homes))
-        self._save_baseline()
         self.learn_only = False
+        self._save_baseline()
 
 
 # ---------------------------------------------------------------------------
@@ -8476,7 +8492,7 @@ class ProvenanceCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
         except (OSError, ValueError):
             self.baseline = set()
 
@@ -8484,7 +8500,8 @@ class ProvenanceCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "learned": not self.learn_only,
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -8637,8 +8654,8 @@ class ProvenanceCollector:
             self.counts = counts
 
         self.baseline |= set(found)
-        self._save_baseline()
         self.learn_only = False
+        self._save_baseline()
 
 
 class TCCCollector:
@@ -8673,7 +8690,7 @@ class TCCCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
         except (OSError, ValueError):
             self.baseline = set()
 
@@ -8681,7 +8698,8 @@ class TCCCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "learned": not self.learn_only,
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -8837,7 +8855,7 @@ class RemoteAccessCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
         except (OSError, ValueError):
             self.baseline = set()
 
@@ -8845,7 +8863,8 @@ class RemoteAccessCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "learned": not self.learn_only,
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -8958,8 +8977,8 @@ class RemoteAccessCollector:
             self.flagged = {k: v for k, v in self.flagged.items() if v[0] >= cutoff}
             self.counts = {"services_on": services_on, "authorized_keys": nkeys}
         self.baseline |= set(found)
-        self._save_baseline()
         self.learn_only = False
+        self._save_baseline()
 
 
 # ---------------------------------------------------------------------------
@@ -9046,7 +9065,7 @@ class AccountCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
         except (OSError, ValueError):
             self.baseline = set()
 
@@ -9054,7 +9073,8 @@ class AccountCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "learned": not self.learn_only,
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -9155,8 +9175,8 @@ class AccountCollector:
             self.flagged = {k: v for k, v in self.flagged.items() if v[0] >= cutoff}
             self.counts = counts
         self.baseline |= set(found)
-        self._save_baseline()
         self.learn_only = False
+        self._save_baseline()
 
 
 # ---------------------------------------------------------------------------
@@ -10170,7 +10190,7 @@ EGRESS_RAW_TOOLS = {"curl", "wget", "nc", "ncat", "netcat", "socat", "openssl", 
 # home must not show them root's files in the console.
 USER_HOMES_MAX = 40                     # home folders followed: the most recently used ones when there are more
 USER_HOMES_SECS = 120                   # how long the list is kept
-_USER_HOMES = {"at": None, "homes": [], "skipped": 0}
+_USER_HOMES = {"at": None, "homes": [], "skipped": 0, "groups": {}}
 
 
 def _ai_home():
@@ -10215,7 +10235,7 @@ def user_homes():
         return [(own, None)]
     now = time.monotonic()
     if _USER_HOMES["at"] is None or now - _USER_HOMES["at"] > USER_HOMES_SECS:
-        _USER_HOMES.update(homes=_find_user_homes(), at=now)
+        _USER_HOMES.update(homes=_find_user_homes(), at=now, groups={})
     return [(own, None)] + [(h, u) for h, u in _USER_HOMES["homes"] if h != own]
 
 
@@ -10230,39 +10250,100 @@ def home_of(path):
     return max(under, key=lambda x: len(x[0])) if under else homes[0]
 
 
-def _user_may(uid, st, bit):
+def _user_groups(uid):
+    if uid not in _USER_HOMES["groups"]:
+        try:
+            pw = pwd.getpwuid(uid)
+            _USER_HOMES["groups"][uid] = frozenset(os.getgrouplist(pw.pw_name, pw.pw_gid))
+        except (KeyError, OSError):
+            return frozenset()
+    return _USER_HOMES["groups"][uid]
+
+
+def _acl_text(path):
+    """A macOS access control list as text, "" when there is none."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.restype = libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes, libc.acl_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p], [ctypes.c_void_p]
+    acl = libc.acl_get_file(os.fsencode(path), 0x100)
+    if not acl:
+        err = ctypes.get_errno()
+        if err in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return ""
+        raise OSError(err, "can't read the access control list")
+    text = libc.acl_to_text(acl, None)
+    out = ctypes.string_at(text).decode("utf-8", "replace") if text else ":deny:read,execute"
+    libc.acl_free(text)
+    libc.acl_free(acl)
+    return out
+
+
+def _acl_may(uid, st, bit, path):
+    """What the access control list of `path` says about a user who doesn't own it: True, False, or None when the
+    mode decides. On macOS any entry that denies the access counts, for whoever it is meant."""
+    if sys.platform == "darwin":
+        words = {"read", "list"} if bit == 4 else {"execute", "search"}
+        rows = [x.split(":") for x in _acl_text(path).splitlines()]
+        return False if any("deny" in x[-2].split(",") and words & set(x[-1].split(",")) for x in rows if len(x) > 2) \
+            else None
+    try:
+        raw = os.getxattr(path, "system.posix_acl_access")
+    except OSError as e:
+        if e.errno in (errno.ENODATA, errno.EOPNOTSUPP):
+            return None
+        raise
+    rows = list(struct.iter_unpack("<HHI", raw[4:]))                # tag, permissions, uid or gid
+    mask = next((p for t, p, _ in rows if t == 0x10), 7)
+    named = [p for t, p, i in rows if t == 2 and i == uid]
+    if named:
+        return bool(named[0] & mask & bit)
+    groups = _user_groups(uid)
+    group = [p for t, p, i in rows if (t == 4 and st.st_gid in groups) or (t == 8 and i in groups)]
+    return any(p & mask & bit for p in group) if group else None
+
+
+def _user_may(uid, st, bit, path=None):
     """Whether the user's permissions on `st` include `bit` (4 read, 1 enter a folder)."""
     if st.st_uid == uid:
         return True                     # their own: they can give themselves the permission
-    try:
-        pw = pwd.getpwuid(uid)
-        if st.st_gid in os.getgrouplist(pw.pw_name, pw.pw_gid):
-            return bool(st.st_mode & bit << 3)
-    except (KeyError, OSError):
-        pass
-    return bool(st.st_mode & bit)
+    acl = _acl_may(uid, st, bit, path) if path else None
+    if acl is not None:
+        return acl
+    return bool(st.st_mode & (bit << 3 if st.st_gid in _user_groups(uid) else bit))
 
 
 def home_hides(path, st):
     """True for a file (its `st`) reached through another user's home folder that this user could not read
-    themselves: not theirs to read, or behind a folder they can't enter."""
+    themselves: not theirs to read, or behind a folder they can't enter, also when the file is their own. Every
+    folder on the way counts, the ones that links lead through too."""
     uid = home_of(path)[1]
-    if uid is None or st.st_uid == uid:
+    if uid is None:
         return False
-    if not _user_may(uid, st, 4):
-        return True
+    cur, todo, links = "/", str(path).split("/")[::-1], 0
     try:
-        real = os.path.realpath(path)
-        now = os.stat(real)
-        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-            return True                 # swapped while it was looked at
-        while real != "/":
-            real = os.path.dirname(real)
-            if not _user_may(uid, os.stat(real), 1):
+        while todo:
+            name = todo.pop()
+            if name in ("", "."):
+                continue
+            if not _user_may(uid, os.stat(cur), 1, cur):
                 return True
-    except OSError:
-        return True
-    return False
+            if name == "..":
+                cur = os.path.dirname(cur)
+                continue
+            here = os.path.join(cur, name)
+            if not stat.S_ISLNK(os.lstat(here).st_mode):
+                cur = here
+                continue
+            links += 1
+            if links > 40:
+                return True
+            target = os.readlink(here)
+            cur = "/" if target.startswith("/") else cur
+            todo += target.split("/")[::-1]
+        now = os.stat(cur)
+        return (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not _user_may(uid, now, 4, cur)
+    except (OSError, ValueError):
+        return True                     # gone, or swapped while it was looked at
 # <<< user homes
 
 
@@ -11515,17 +11596,18 @@ def _sc_open_regular(path):
     the type is checked on the opened descriptor: a FIFO or device planted where a manifest, config, lockfile
     or git file is expected (in a project, a cloned repository, or a folder another user owns) is skipped
     instead of stalling the collector or being read without end. So is one its user could not read."""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
-    except (OSError, ValueError, TypeError):
-        return None
-    try:
-        st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and not home_hides(path, st):
-            return os.fdopen(fd, "rb")
-    except OSError:
-        pass
-    os.close(fd)
+    for _ in range(2):                  # once more: an editor may have just put a new file in its place
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+        except (OSError, ValueError, TypeError):
+            return None
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and not home_hides(path, st):
+                return os.fdopen(fd, "rb")
+        except OSError:
+            pass
+        os.close(fd)
     return None
 
 
@@ -15548,7 +15630,7 @@ class AISurfaceCollector:
                                  "dest": list(d.get("dest") or []),
                                  # before 1.18 only the agent's own home folder was looked in
                                  "homes": list(d.get("homes") or [_ai_home()])}
-                self.learn_only = not (self.baseline["context"] or self.baseline["mcp"]
+                self.learn_only = not (d.get("learned") or self.baseline["context"] or self.baseline["mcp"]
                                        or self.baseline["nhi"] or self.baseline["access"]
                                        or self.baseline["dest"])
         except (OSError, ValueError):
@@ -15567,7 +15649,7 @@ class AISurfaceCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({**self.baseline, "updated": int(time.time())}, f)
+                json.dump({**self.baseline, "learned": True, "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -16939,7 +17021,7 @@ class ShellHistoryCollector:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
-                self.learn_only = not self.baseline
+                self.learn_only = not (self.baseline or d.get("learned"))      # nothing found is learned too
         except (OSError, ValueError):
             self.baseline = set()
 
@@ -16947,7 +17029,8 @@ class ShellHistoryCollector:
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "learned": not self.learn_only,
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -17033,8 +17116,8 @@ class ShellHistoryCollector:
             self.flagged = {k: v for k, v in self.flagged.items() if v[0] >= cutoff}
             self.counts = {"scanned": scanned}
         self.baseline |= set(found)
-        self._save_baseline()
         self.learn_only = False
+        self._save_baseline()
 
 
 # ---------------------------------------------------------------------------
@@ -33937,6 +34020,42 @@ class Responder:
             return {"ok": False, "error": f"cannot chmod {path}: {e}"}
         return {"ok": True}
 
+    @staticmethod
+    def _folder_path(fd):
+        """Where an open folder really is."""
+        if sys.platform == "darwin":
+            import fcntl
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0])
+        return os.readlink("/proc/self/fd/%d" % fd)
+
+    def _put_back(self, qpath, orig, mode, where=None):
+        """Move a quarantined file back, never over a file that is there now. The stored copy gets its mode back last
+        and loses it again when a step fails, so the undo can be repeated. `where`: the folder's real path when the
+        file was taken; a user could since have put a link there, to have root place the file somewhere else."""
+        folder = os.open(os.path.dirname(orig) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if where and self._folder_path(folder) != where:
+                raise OSError("the file's folder now leads somewhere else: " + self._folder_path(folder))
+            name, st = os.path.basename(orig), os.lstat(qpath)
+
+            def is_ours():
+                return os.path.samestat(st, os.stat(name, dir_fd=folder, follow_symlinks=False))
+            try:
+                os.link(qpath, name, dst_dir_fd=folder)         # refuses a name that is taken, in one step
+            except FileExistsError:
+                if not is_ours():                               # else: an earlier undo stopped halfway
+                    raise
+            try:
+                os.chmod(qpath, mode)
+                os.remove(qpath)
+            except OSError:
+                os.chmod(qpath, 0o000)
+                if is_ours():
+                    os.unlink(name, dir_fd=folder)
+                raise
+        finally:
+            os.close(folder)
+
     def _act_file(self, action_id, spec, target):
         if action_id == "restore":                # undo: move it back from quarantine
             orig, qpath = target.get("orig"), target.get("qpath")
@@ -33944,11 +34063,14 @@ class Responder:
                 return {"ok": False, "error": "quarantined copy not found"}
             try:
                 # records written before 1.18 don't say what the file's mode was: give it to its owner alone
-                os.chmod(qpath, target["mode"] if isinstance(target.get("mode"), int) else 0o600)
-                os.replace(qpath, orig)
+                self._put_back(qpath, orig, target["mode"] if isinstance(target.get("mode"), int) else 0o600,
+                               target.get("dir"))
+            except FileExistsError:
+                return {"ok": False, "error": f"another file is at {orig} now — nothing was changed. Move that file "
+                                              "away, then undo again"}
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": str(e)}
-            self._ledger_remove_match("file", orig)
+            self._ledger_remove_match("file", orig, qpath)
             self._audit(action_id, {"path": orig}, "ok")
             return {"ok": True, "result": f"Restored {os.path.basename(orig)}", "status": self.status()}
 
@@ -33965,7 +34087,7 @@ class Responder:
                         os.remove(qpath)
                 except Exception as e:  # noqa: BLE001
                     return {"ok": False, "error": str(e)}
-                self._ledger_remove_match("file", path)
+                self._ledger_remove_match("file", path, qpath)
                 self._audit("delete_file", {"path": path, "qpath": qpath, "sha256": qt.get("sha256")}, "ok")
                 return {"ok": True, "result": f"Deleted (quarantined) {os.path.basename(path)}",
                         "status": self.status()}
@@ -33981,6 +34103,11 @@ class Responder:
                                               + os.path.realpath(path)}
             try:
                 os.makedirs(self.quarantine_dir, exist_ok=True)
+                folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    where = self._folder_path(folder)
+                finally:
+                    os.close(folder)
                 qpath = os.path.join(self.quarantine_dir,
                                      f"{os.path.basename(path)}.{uuid.uuid4().hex[:8]}")
                 os.replace(path, qpath)
@@ -33988,11 +34115,15 @@ class Responder:
                 if not stat.S_ISREG(st.st_mode):  # swapped for something else since it was looked at
                     os.replace(qpath, path)
                     return {"ok": False, "error": "the file changed while it was being quarantined"}
-                os.chmod(qpath, 0o000)
+                try:
+                    os.chmod(qpath, 0o000)
+                except OSError:
+                    os.replace(qpath, path)
+                    raise
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": str(e)}
             token = self._ledger_add(action_id, spec, {"orig": path, "qpath": qpath, "sha256": sha,
-                                                       "mode": stat.S_IMODE(st.st_mode)},
+                                                       "mode": stat.S_IMODE(st.st_mode), "dir": where},
                                      os.path.basename(path), path)
             self._audit(action_id, {"path": path, "sha256": sha, "qpath": qpath}, "ok")
             return {"ok": True, "undo_token": token,
@@ -34002,7 +34133,7 @@ class Responder:
                 os.remove(path)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": str(e)}
-            self._ledger_remove_match("file", path)
+            self._ledger_remove_match("file", path, "")       # one quarantined from here earlier keeps its record
             self._audit(action_id, {"path": path, "sha256": sha}, "ok")
             return {"ok": True, "result": f"Deleted {os.path.basename(path)}", "status": self.status()}
         return {"ok": False, "error": "unsupported file action"}
@@ -34541,10 +34672,11 @@ class Responder:
             if self.ledger.pop(token, None) is not None:
                 self._save_ledger()
 
-    def _ledger_remove_match(self, kind, match):
+    def _ledger_remove_match(self, kind, match, qpath=None):
+        """`qpath`: only the record of that quarantined copy; several files can have been taken from one path."""
         with self.lock:
-            gone = [t for t, e in self.ledger.items()
-                    if e.get("kind") == kind and e.get("match") == match]
+            gone = [t for t, e in self.ledger.items() if e.get("kind") == kind and e.get("match") == match
+                    and (qpath is None or (e.get("target") or {}).get("qpath") == qpath)]
             for t in gone:
                 self.ledger.pop(t, None)
             receipt = self._receipt_locked("remove")       # called only once the undo's effect landed
@@ -39054,7 +39186,7 @@ class MeshReporter:
         untouched) → require a fast-forward → verify the fetched commit against the snapshotted anchor →
         only then fast-forward the checkout. Nothing touches live files until verification passes.
         Returns {ok, result|error}."""
-        if not os.path.isdir(os.path.join(d, ".git")):
+        if not _has_git(d):
             return {"ok": False, "error": "not a git checkout — update manually (git pull) or redeploy"}
         url = str((target or {}).get("repo") or "").strip()
         if url and not url.lower().startswith("https://"):

@@ -463,6 +463,10 @@ agents, versioned independently.
 
 ### Fixed
 
+- **Undoing a file quarantine puts the file's own permissions back.** Both agents. The file came back readable by
+  every user, whatever it was before. A file quarantined by an earlier version comes back readable and writable by
+  its owner only, because its permissions weren't recorded. Quarantining a link is refused, naming the file it
+  points to: it used to lock that file and move only the link.
 - **The background service looks in every user's home folder.** Both agents; since the service was introduced.
   A service runs as root, whose own home folder is empty, so it never saw the MCP servers, coding agents, skills,
   instruction files, credential stores and packages of the people who use the computer. It also missed their login

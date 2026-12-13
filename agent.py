@@ -37108,7 +37108,8 @@ class Responder:
             if not (orig and qpath and os.path.exists(qpath)):
                 return {"ok": False, "error": "quarantined copy not found"}
             try:
-                os.chmod(qpath, 0o644)
+                # records written before 1.18 don't say what the file's mode was: give it to its owner alone
+                os.chmod(qpath, target["mode"] if isinstance(target.get("mode"), int) else 0o600)
                 os.replace(qpath, orig)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": str(e)}
@@ -37140,15 +37141,23 @@ class Responder:
             return {"ok": False, "error": "refused — protected system path"}
         sha = self._sha256(path)                  # evidence: hash BEFORE touching it
         if action_id == "quarantine":
+            if os.path.islink(path):              # chmod would follow it and lock the file it points to
+                return {"ok": False, "error": "this is a link — quarantine the file it points to: "
+                                              + os.path.realpath(path)}
             try:
                 os.makedirs(self.quarantine_dir, exist_ok=True)
                 qpath = os.path.join(self.quarantine_dir,
                                      f"{os.path.basename(path)}.{uuid.uuid4().hex[:8]}")
                 os.replace(path, qpath)
+                st = os.lstat(qpath)
+                if not stat.S_ISREG(st.st_mode):  # swapped for something else since it was looked at
+                    os.replace(qpath, path)
+                    return {"ok": False, "error": "the file changed while it was being quarantined"}
                 os.chmod(qpath, 0o000)
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": str(e)}
-            token = self._ledger_add(action_id, spec, {"orig": path, "qpath": qpath, "sha256": sha},
+            token = self._ledger_add(action_id, spec, {"orig": path, "qpath": qpath, "sha256": sha,
+                                                       "mode": stat.S_IMODE(st.st_mode)},
                                      os.path.basename(path), path)
             self._audit(action_id, {"path": path, "sha256": sha, "qpath": qpath}, "ok")
             return {"ok": True, "undo_token": token,

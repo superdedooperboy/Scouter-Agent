@@ -8107,8 +8107,9 @@ class AuthCollector:
 # be unit-tested against live CLI output.
 # ---------------------------------------------------------------------------
 
-def _read_text_file(path):
-    fh = _sc_open_regular(path, runs=True)
+def _read_text_file(path, runs=False):
+    """`runs`: see home_hides."""
+    fh = _sc_open_regular(path, runs)
     if fh is None:
         return ""
     try:
@@ -8224,7 +8225,7 @@ class PersistenceCollector:
         homes = home_dirs()
         for d in [os.path.join(h, ".config", "autostart") for h in homes] + AUTOSTART_DIRS:
             for f in sorted(glob.glob(os.path.join(d, "*.desktop"))):
-                entry = parse_desktop_entry(_read_text_file(f))
+                entry = parse_desktop_entry(_read_text_file(f, runs=True))
                 if entry["hidden"] or not entry["exec"]:
                     continue
                 key = f"autostart|{f}|{entry['exec']}"
@@ -8241,7 +8242,7 @@ class PersistenceCollector:
         rc_files = [os.path.join(h, n) for h in self._home_dirs() for n in SHELL_RC_FILES]
         rc_files += SHELL_RC_SYSTEM
         for f in rc_files:
-            text = _read_text_file(f)
+            text = _read_text_file(f, runs=True)
             if not text:
                 continue
             for ln in text.splitlines():
@@ -10329,9 +10330,11 @@ def home_hides(path, st, runs=False):
     """True for a file (its `st`) reached through another user's home folder that this user could not read
     themselves: not theirs to read, or behind a folder they can't enter, also when the file is their own. Every
     folder on the way counts, the ones that links lead through too.
-    `runs`: the file matters because it runs or starts something, which it can without being readable (a program with
-    mode 0111, a login item that launchd reads as root). There the user's own permissions on what they own don't
-    count, or a program could hide by taking them away. They could put them back, so nothing of anyone else shows."""
+    `runs`: privileged monitoring, for downloads, programs and what starts them. The user's own permissions on the
+    files and folders they own don't count there, whatever kind of file it is: a program with mode 0111 runs without
+    being readable, and malware could hide by taking permissions away. The user could put them back, so nothing of
+    anyone else shows: folders and files owned by others are checked as always. Every collector that uses it says so
+    where it calls."""
     uid = home_of(path)[1]
     if uid is None:
         return False
@@ -11692,19 +11695,20 @@ def file_stamp(st):
     return out + [uuid.uuid4().hex] if file_unsettled(st) else out
 
 
-def sc_file_sha256(path):
-    """SHA-256 of a regular file, cached by identity; None for anything else or a file past SC_HASH_CAP."""
+def sc_file_sha256(path, runs=False):
+    """SHA-256 of a regular file, cached by identity; None for anything else or a file past SC_HASH_CAP.
+    `runs`: see home_hides."""
     try:
         st = os.stat(path)
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size > SC_HASH_CAP:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > SC_HASH_CAP or home_hides(path, st, runs):
         return None
     key = (path, st.st_dev) + tuple(file_stamp(st))
     if key in _SC_HASH_CACHE:
         return _SC_HASH_CACHE[key]
     h = hashlib.sha256()
-    f = _sc_open_regular(path, runs=True)          # re-checked on the descriptor: the path may have been swapped
+    f = _sc_open_regular(path, runs)    # re-checked on the descriptor: the path may have been swapped
     if f is None:
         return None
     try:
@@ -12018,7 +12022,7 @@ def sc_resolve_binary(cmd, home):
         return {"state": "unresolvable", "ecosystem": "binary", "name": os.path.basename(str(cmd or "")),
                 "note": "program not found"}
     real = os.path.realpath(p)
-    digest = sc_file_sha256(real)
+    digest = sc_file_sha256(real, runs=True)        # a program runs without being readable
     out = {"state": "ok" if digest else "unresolvable", "ecosystem": "binary", "name": os.path.basename(p),
            "path": real, "version": "", "artifact": ("sha256:" + digest) if digest else "", "tree": []}
     g = sc_git_info(real)
@@ -32931,6 +32935,8 @@ class Responder:
         # receipt rather than by guessing from the ledger. Bounded; persisted with the ledger.
         self.receipts = self._load_receipts()
         self._cmd_ctx = threading.local()        # the mesh command currently executing on this thread
+        self._ledger_disk = set(self.ledger)     # the records that are safely on disk
+        self._ledger_retrying = False
         self._mcp_settle_ledger()                # MCP edits a previous run did not finish
         self._file_settle_ledger()               # file quarantines likewise
         # Phase B — dry-run auto-response: "off" | "dry-run" (live deferred until measured).
@@ -33208,6 +33214,7 @@ class Responder:
                                           sources=self._mcp_config_sources((e.get("target") or {}).get("path"))))
                       if e.get("kind") == "ai-mcp" else e
                       for e in self.ledger.values() if not e.get("pending")]
+            active = [e if e.get("token") in self._ledger_disk else dict(e, undo_unsaved=True) for e in active]
         caps = [{"id": aid, "label": s["label"], "icon": s["icon"], "mode": s["mode"],
                  "applies": s["applies"], "destructive": s["destructive"], "kind": s["kind"],
                  "backend": s.get("backend", "native"), "reversible": s["reversible"],
@@ -33685,7 +33692,8 @@ class Responder:
                    "ai-mcp": self._act_mcp}.get(spec["kind"])
         if not handler:
             return {"ok": False, "error": "no handler for this action"}
-        return handler(action_id, spec, target)
+        res = handler(action_id, spec, target)
+        return res if res.get("warning") or not (res.get("ok") and res.get("undo_token")) else self._undo_unsaved(res)
 
     def undo(self, token, entry_at=None):
         """Reverse one containment. entry_at ({"block_key", "project"}) says which config entry is meant when a
@@ -34102,20 +34110,67 @@ class Responder:
 
     def _restore_finish(self, orig, qpath, what):
         """The stored copy is gone and the record says an undo had put the file back: it stopped before the record was
-        removed. Nothing is contained any more, so the record goes. Success only if that file is still there."""
+        removed. Nothing is contained any more, so the record goes. Success only when that file is certainly still
+        there: without both checksums nothing says whether it was edited."""
+        why, now = "changed", None
         try:
             st = os.lstat(orig)
-            same = stat.S_ISREG(st.st_mode) and st.st_ino == what.get("ino") and \
-                stat.S_IMODE(st.st_mode) == what.get("mode") and self._sha256(orig) == what.get("sha256")
+            if stat.S_ISREG(st.st_mode) and (st.st_ino, stat.S_IMODE(st.st_mode)) == (what.get("ino"), what.get("mode")):
+                now = self._sha256(orig)
+                if not (now and what.get("sha256")):
+                    why = "unverified"
+                elif now == what["sha256"]:
+                    why = ""
         except OSError:
-            same = False
+            pass
         self._ledger_remove_match("file", orig, qpath)
-        self._audit("restore", {"path": orig}, "ok" if same else "conflict:changed-since")
-        if same:
+        self._audit("restore", {"path": orig, "sha256": now, "expected_sha256": what.get("sha256")},
+                    {"changed": "conflict:changed-since", "unverified": "conflict:could-not-verify"}.get(why, "ok"))
+        if not why:
             return {"ok": True, "result": f"Restored {os.path.basename(orig)}", "status": self.status()}
-        return {"ok": False, "error": f"an earlier undo had already put the file back, but what is at {orig} has changed "
-                                      "since. It was left alone. Nothing is in quarantine any more, so the record was "
-                                      "closed"}
+        return {"ok": False, "error": "an earlier undo had already put the file back, but " + (
+            f"what is at {orig} has changed since" if why == "changed" else
+            f"it could not be verified that {orig} is still that file, because its contents could not be read then or now"
+        ) + ". It was left alone. Nothing is in quarantine any more, so the record was closed"}
+
+    UNSAVED = ("could not be saved (check disk space and permissions on the agent folder). Undo works until the agent "
+               "restarts, and saving is tried again until it succeeds. ")
+
+    def _undo_unsaved(self, res, saved=None):
+        """Say so when an action's undo record isn't on disk, and keep trying to save it."""
+        with self.lock:
+            if res.get("undo_token") in self._ledger_disk:
+                return res
+            start, self._ledger_retrying = not self._ledger_retrying, True
+        if start:
+            threading.Thread(target=self._ledger_retry_loop, daemon=True).start()
+        res["warning"] = "The undo record " + self.UNSAVED
+        if saved:                               # a quarantined file: how to bring it back without the record
+            res["warning"] += (f"If the agent restarts before that, the file has to be brought back by hand: it is "
+                               f"{saved['qpath']}, it was {saved['orig']} with mode {saved['mode']:04o}")
+            self._audit("quarantine", saved, "warning:undo-record-not-saved")
+        if res.get("result"):
+            res["result"] += " (warning: the undo record could not be saved)"
+        return res
+
+    def _ledger_retry(self):
+        """One more try to save. True when every record is on disk."""
+        with self.lock:
+            late = [e for t, e in self.ledger.items() if t not in self._ledger_disk]
+            done = not late or bool(self._save_ledger())
+            if done:
+                self._ledger_retrying = False
+        for e in late if done else ():
+            self._audit(e.get("action"), {"name": e.get("name"), "undo_token": e.get("token")}, "undo-record-saved")
+        return done
+
+    def _ledger_retry_loop(self):
+        wait = 5
+        while True:
+            time.sleep(wait)
+            if self._ledger_retry():
+                return
+            wait = min(60, wait * 2)
 
     def _file_settle_ledger(self):
         """At start: quarantines a previous run did not finish. The record is on disk before the file is moved, so
@@ -34157,9 +34212,11 @@ class Responder:
                 now = str(e2)
             why = f"another file is at {path} now" if isinstance(e, FileExistsError) else str(e)
             self._audit("quarantine", {"path": path, "qpath": qpath}, "error:kept:" + problem[:120])
-            return {"ok": False, "undo_token": token,
+            res = self._undo_unsaved({"ok": False, "undo_token": token}, saved)
+            return {**res,
                     "error": f"{problem}. It could not be put back either: {why}. Nothing was overwritten. The original "
-                             f"is kept in quarantine ({now}); undo brings it back once {path} is free"}
+                             f"is kept in quarantine ({now}); undo brings it back once {path} is free" +
+                             (". " + res["warning"] if res.get("warning") else "")}
         self._ledger_abort(token)
         self._audit("quarantine", {"path": path}, "error:" + problem[:120])
         return {"ok": False, "error": problem}
@@ -34245,8 +34302,8 @@ class Responder:
                 return self._quarantine_failed(token, problem, saved)
             self._ledger_commit(token)
             self._audit(action_id, {"path": path, "sha256": sha, "qpath": qpath}, "ok")
-            return {"ok": True, "undo_token": token,
-                    "result": f"Quarantined {os.path.basename(path)}", "status": self.status()}
+            return self._undo_unsaved({"ok": True, "undo_token": token,
+                                       "result": f"Quarantined {os.path.basename(path)}", "status": self.status()}, saved)
         if action_id == "delete_file":
             try:
                 os.remove(path)
@@ -34760,13 +34817,17 @@ class Responder:
             d = os.path.dirname(os.path.abspath(self.state_file)) or "."
             fd, tmp = tempfile.mkstemp(prefix=".respond-", dir=d)
             with os.fdopen(fd, "w") as fh:
+                tokens = set(self.ledger)
                 json.dump({"active": self.ledger,
                            "receipts": dict(getattr(self, "receipts", {}) or {})}, fh, indent=2)
                 fh.flush()
                 _fsync_file(fh.fileno())
             os.replace(tmp, self.state_file)
             tmp = None
-            return _fsync_dir(self.state_file)             # receipts durable only once the dir is synced
+            synced = _fsync_dir(self.state_file)           # receipts durable only once the dir is synced
+            if synced:
+                self._ledger_disk = tokens
+            return synced
         except (OSError, TypeError, ValueError):
             return False
         finally:

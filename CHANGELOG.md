@@ -498,7 +498,12 @@ agents, versioned independently.
 - **A file quarantine or its undo can be cut off at any point.** Both agents. The undo record is now saved before the
   file is moved, and an undo notes what it put back before the stored copy goes. When the agent stopped in between, a
   file could be left in quarantine without a record, or a restored one could stay listed as quarantined for good. The
-  quarantine folder is now open to the agent's own user only.
+  quarantine folder is now open to the agent's own user only. When an undo had been cut off and the file's contents
+  can't be read to compare them, the agent says it couldn't verify the file instead of reporting success.
+- **The agent says so when an action's undo record can't be saved.** Both agents. With a full disk, a file was
+  quarantined and the undo then forgotten at the next restart, without a word. The action still goes ahead. The result
+  and the audit log now carry a warning, for a file with where it is, where it was and its permissions, and the agent
+  keeps trying to save the record until it succeeds.
 - **The service can be updated when it was installed from a git worktree.** Both agents. The same goes for a clone
   whose git data is kept in another folder. The installer took these for plain copies. Install again to fix such a
   service.

@@ -163,9 +163,14 @@ class Hidden(Homes):
                     except PermissionError:
                         can = False
                     hides = agent.home_hides(f, st)
+                    # a mismatch was seen once under load and never again: say what was really there
+                    about = "" if hides == (not can) else "%s %s %s: opened %s, hidden %s, euid %d, then %s\n%s" % (
+                        what, oct(mode), acl, can, hides, os.geteuid(), os.access(f, os.R_OK), subprocess.run(
+                            ["/bin/ls", "-lde" if sys.platform == "darwin" else "-ld", what],
+                            capture_output=True, text=True).stdout)
                     if acl:
                         subprocess.run(["/bin/chmod", "-N", what], check=True)
-                    self.assertEqual(hides, not can, (what, oct(mode), acl))
+                    self.assertEqual(hides, not can, about)
                     seen.add(can)
                 os.chmod(what, 0o700)
         self.assertEqual(seen, {True, False})
@@ -178,9 +183,16 @@ class Hidden(Homes):
         self.assertFalse(agent.home_hides(prog, os.stat(prog), runs=True))
         os.chmod(prog, 0o755)
         asked, real = [], agent.home_hides
+        self.assertTrue(agent.sc_file_sha256(prog))                          # readable: both ways
         with mock.patch.object(agent, "home_hides", lambda p, st, runs=False: asked.append(runs) or real(p, st, runs)):
-            self.assertTrue(agent.sc_file_sha256(prog))
+            agent._SC_HASH_CACHE.clear()
+            self.assertEqual(agent.sc_resolve_binary(prog, self.bob)["state"], "ok")
+            self.assertEqual(set(asked), {True})
+            asked.clear()
+            agent.sc_resolve_script(prog, {}, self.bob)                      # its interpreter has to read it
             agent._sc_read(prog)
+            self.assertEqual(set(asked), {False})
+            asked.clear()
             if hasattr(agent, "plistlib"):
                 write(self.bob + "/Library/LaunchAgents/a.plist")
                 with mock.patch.object(agent, "run", lambda *_a, **_k: (1, "", "")), \
@@ -189,8 +201,11 @@ class Hidden(Homes):
                     agent.collect_persistence()
             else:
                 agent._parse_systemd_unit(prog)
+                agent._read_text_file(prog, runs=True)
+                self.assertFalse(asked.pop() is not True)
                 agent._read_text_file(prog)
-        self.assertEqual(asked, [True, False, True] + ([] if hasattr(agent, "plistlib") else [True]))
+                self.assertFalse(asked.pop())
+        self.assertEqual(asked, [True])
 
     def test_a_users_own_files_are_never_hidden(self):
         self.assertFalse(self.hidden(write(self.bob + "/private", mode=0o600)))
@@ -332,6 +347,43 @@ class Downloads(Homes):
         w.scan()
         self.assertEqual({f["name"]: f["baseline"] for f in w.snapshot()},
                          {"old.bin": True, "new.bin": False, "his.bin": True})
+
+    def pretend(self, path, uid, mode):
+        """As if `path` had this owner and mode. The test's own access stays as it is."""
+        real = os.stat
+
+        def fake(p, *a, **k):
+            st = real(p, *a, **k)
+            return st if p != path else types.SimpleNamespace(
+                st_uid=uid, st_gid=uid, st_mode=stat.S_IFMT(st.st_mode) | mode, st_dev=st.st_dev, st_ino=st.st_ino,
+                st_size=st.st_size, st_mtime=st.st_mtime, st_mtime_ns=st.st_mtime_ns, st_ctime=st.st_ctime,
+                st_ctime_ns=st.st_ctime_ns)
+        return mock.patch.object(agent.os, "stat", fake)
+
+    def test_what_the_exception_for_monitoring_shows(self):
+        """Downloads are monitored whatever the user's permissions on their own files and folders say, also a file that
+        isn't a program. What is reported: name, path, size, time, checksums and where it came from. Never contents.
+        Someone else's folder stays closed. The config beside it follows the strict rule each time."""
+        folder = self.ann + "/Downloads"
+        f, conf = write(folder + "/note.txt", "PRIVATE WORDS"), write(folder + "/mcp.json", "{}")
+        for path, uid, mode, seen, readable in (
+                (f, ME, 0o600, True, True),                                  # an ordinary file
+                (f, ME, 0o000, True, True),                                  # not a program, its owner can't read it
+                (folder, ME, 0o600, True, False),                            # their own folder, which they can't enter
+                (folder, ME, 0o300, True, True),                             # or not list
+                (folder, OTHER, 0o700, False, False)):                       # another account's folder
+            with self.pretend(path, uid, mode):
+                w = agent.DownloadsWatcher(None)
+                w.scan()
+                got = {x["name"]: x for x in w.snapshot()}
+                self.assertEqual("note.txt" in got, seen, (path, oct(mode)))
+                self.assertEqual(agent._read_json_lenient(conf) is not None, readable, (path, oct(mode)))
+                if path == f:
+                    self.assertEqual(agent._sc_read(f) is not None, mode == 0o600)
+            if seen:
+                self.assertEqual(set(got["note.txt"]), {"path", "name", "size", "mtime", "hashes", "quarantine",
+                                                        "source_urls", "is_download", "baseline"})
+                self.assertNotIn("PRIVATE", json.dumps(got))
 
     def test_a_given_folder_is_the_only_one(self):
         write(self.ann + "/Downloads/a.bin")

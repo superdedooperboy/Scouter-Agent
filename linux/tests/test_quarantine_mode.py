@@ -34,6 +34,7 @@ class QuarantineMode(unittest.TestCase):
         self.r.quarantine_dir = self.tmp + "/q"
         self.r.state_file = self.tmp + "/state.json"
         self.r.ledger.clear()
+        self.r._ledger_disk = set()
         self.r._audit = lambda *_a: None
         self.r.status = lambda: {}
         self.r.PROTECTED_PATH_PREFIXES = ("/nowhere/",)
@@ -230,6 +231,7 @@ class QuarantineMode(unittest.TestCase):
         old, self.r = self.r, agent.Responder.__new__(agent.Responder)
         self.r.__dict__.update(old.__dict__)
         self.r.ledger = self.r._load_ledger()
+        self.r._ledger_disk, self.r._ledger_retrying = set(self.r.ledger), False
         self.r._file_settle_ledger()
 
     def active(self):
@@ -294,6 +296,92 @@ class QuarantineMode(unittest.TestCase):
             self.assertEqual(self.ledger, [])                                # nothing is in quarantine any more
             if os.path.exists(path):
                 os.remove(path)
+
+    def test_such_an_undo_without_checksums_is_not_called_a_success(self):
+        real = self.r._sha256
+        for saved, fresh in ((False, False), (False, True), (True, False), (True, True)):
+            for edited in (False, True):
+                path, _ = self.taken()
+                token = next(iter(self.r.ledger))
+                patch, stop = self.stop_at("_ledger_remove_match")
+                with patch, mock.patch.object(self.r, "_sha256", real if saved else lambda _p: None), \
+                        self.assertRaises(stop):
+                    self.r.undo(token)
+                self.reload()
+                if edited:
+                    with open(path, "r+") as f:                              # same inode, size and mode
+                        f.write("EDT")
+                logged = []
+                with mock.patch.object(self.r, "_sha256", real if fresh else lambda _p: None), \
+                        mock.patch.object(self.r, "_audit", lambda *a: logged.append(a)):
+                    res = self.r.undo(token)
+                sure = saved and fresh
+                self.assertEqual(res["ok"], sure and not edited, (saved, fresh, edited))
+                if not res["ok"]:
+                    self.assertIn("has changed" if sure else "could not be verified", res["error"])
+                    self.assertEqual(logged[-1][2], "conflict:changed-since" if sure else "conflict:could-not-verify")
+                with open(path) as f:
+                    self.assertEqual(f.read(), "EDT" if edited else "old")
+                self.assertEqual(self.ledger, [])
+                os.remove(path)
+
+    def saves(self, *results):
+        """The first saves of the record have these results; later ones work."""
+        left, real = list(results), self.r._save_ledger
+        return mock.patch.object(self.r, "_save_ledger", lambda: real() if not left or left.pop(0) else False)
+
+    def test_a_quarantine_without_a_saved_record_says_so(self):
+        path = write(self.tmp + "/f", "old", 0o755)
+        logged = []
+        with mock.patch.object(agent.threading, "Thread") as thread, self.saves(False, False), \
+                mock.patch.object(self.r, "_audit", lambda *a: logged.append(a)):
+            res = self.act("quarantine", {"path": path})
+            self.assertTrue(res["ok"])                                       # contained all the same
+            self.assertFalse(os.path.exists(path))
+            saved = self.ledger[-1]
+            for part in (saved["qpath"], path, "0755", "restarts"):
+                self.assertIn(part, res["warning"])
+            self.assertIn("warning", res["result"])
+            self.assertIn("warning:undo-record-not-saved", [a[2] for a in logged])
+            self.assertFalse(os.path.exists(self.r.state_file))
+            thread.assert_called_once()
+            self.assertTrue(self.r._ledger_retry())                          # storage works again
+            self.assertEqual(logged[-1][2], "undo-record-saved")
+        self.reload()
+        self.assertTrue(self.r.undo(res["undo_token"])["ok"])
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o755)
+
+    def test_one_save_that_works_is_enough(self):
+        for results in ((False, True), (True, False)):
+            path = write(self.tmp + "/f", "old", 0o755)
+            with mock.patch.object(agent.threading, "Thread") as thread, self.saves(*results):
+                res = self.act("quarantine", {"path": path})
+                self.assertNotIn("warning", res)
+                thread.assert_not_called()
+            self.reload()
+            self.assertTrue(self.r.undo(res["undo_token"])["ok"])
+            self.assertTrue(os.path.exists(path))
+
+    def test_the_retry_goes_on_until_it_works(self):
+        path = write(self.tmp + "/f", "old", 0o755)
+        with mock.patch.object(agent.threading, "Thread"), self.saves(False, False, False, False):
+            self.act("quarantine", {"path": path})
+            waits = []
+            with mock.patch.object(agent.time, "sleep", waits.append):
+                self.r._ledger_retry_loop()
+        self.assertEqual(waits, [5, 10, 20])
+        self.reload()
+        self.assertEqual(len(self.active()), 1)
+
+    def test_other_actions_say_it_too(self):
+        def block(*_a):
+            return {"ok": True, "undo_token": self.r._ledger_add("block_ip", {"label": "x", "kind": "network"},
+                                                                 {"ip": "192.0.2.1"}, "x", "192.0.2.1")}
+        with mock.patch.object(agent.threading, "Thread"), mock.patch.object(self.r, "_act_network", block):
+            with self.saves(False):
+                self.assertIn("could not be saved", self.r._dispatch("block_ip", {"kind": "network"}, {})["warning"])
+            self.r._ledger_retry()
+            self.assertNotIn("warning", self.r._dispatch("block_ip", {"kind": "network"}, {}))
 
     def test_an_undo_whose_progress_cant_be_saved(self):
         path, target = self.taken()

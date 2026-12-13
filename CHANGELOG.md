@@ -463,6 +463,18 @@ agents, versioned independently.
 
 ### Fixed
 
+- **The background service looks in every user's home folder.** Both agents; since the service was introduced.
+  A service runs as root, whose own home folder is empty, so it never saw the MCP servers, coding agents, skills,
+  instruction files, credential stores and packages of the people who use the computer. It also missed their login
+  items, privacy grants, applications and downloads (macOS) and their autostart entries and systemd user units
+  (Linux). An agent started by hand was not affected.
+  - Every real user's home folder is now looked in, up to 40 of them, the most recently used first.
+  - What users already have is learned quietly after the upgrade and not reported as new. Real exposures in it,
+    such as a world-writable MCP config, are reported.
+  - A file reached through a user's home is read only when that user could read it themselves, so a planted link
+    doesn't show them root's files in the console.
+  - Two people who run the same MCP server each keep their own entry, with their own processes.
+  - Disabling another user's login item stops it in that user's session (macOS).
 - **Scouter's edits to MCP configs are safe beside the client that owns the file.** Both agents. Quarantine
   and restore have shipped since 1.14.0; pinning is new in 1.18.
   - An edit made by the MCP client while Scouter was editing the same file could be lost. Scouter now

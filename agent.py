@@ -2095,17 +2095,18 @@ def collect_persistence():
             })
 
     # --- launchd ---
+    mine, *others = [os.path.join(h, "Library", "LaunchAgents") for h in home_dirs()]
     launchd_dirs = [
-        os.path.expanduser("~/Library/LaunchAgents"),
+        mine,
         "/Library/LaunchAgents",
         "/Library/LaunchDaemons",
         "/System/Library/LaunchAgents",
         "/System/Library/LaunchDaemons",
-    ]
+    ] + others
     for d in launchd_dirs:
         for f in sorted(glob.glob(os.path.join(d, "*.plist"))):
             try:
-                with open(f, "rb") as fh:
+                with _sc_open_regular(f) as fh:
                     pl = plistlib.load(fh)
             except Exception:  # noqa: BLE001 — unreadable/corrupt plist
                 continue
@@ -4393,7 +4394,7 @@ class SoftwareInventory:
     """Installed-software inventory: top-level .app bundles, Homebrew formulae, and (for OSV
     matching) globally-installed language packages (pip / npm)."""
 
-    APP_DIRS = ("/Applications", os.path.expanduser("~/Applications"))
+    APP_DIRS = ("/Applications",)            # and ~/Applications in every home folder we look in
 
     def __init__(self, osv="auto"):
         # which language ecosystems to inventory: "auto" (whatever's installed), "off", or a
@@ -4409,7 +4410,7 @@ class SoftwareInventory:
 
     def _apps(self):
         out = []
-        for base in self.APP_DIRS:
+        for base in [*self.APP_DIRS, *(os.path.join(h, "Applications") for h in home_dirs())]:
             try:
                 entries = sorted(os.listdir(base))
             except OSError:
@@ -6385,22 +6386,41 @@ class DownloadsWatcher:
     def __init__(self, enrich, dirs=None, enabled=True):
         self.enabled = enabled
         self.enrich = enrich
-        self.dirs = [os.path.realpath(os.path.expanduser(d)) for d in (dirs or DEFAULT_DOWNLOAD_DIRS)]
+        self._dirs = [os.path.expanduser(d) for d in dirs] if dirs else None
+        self.known = set()     # folders listed before: what one holds the first time is not a new download
         self.lock = threading.Lock()
         self.files = {}        # path -> info dict
         self.meta_cache = {}   # (path, mtime, size) -> {quarantine, source_urls}
         self.baseline = set()
         self.baseline_done = False
 
+    def _folders(self):
+        """The folders given with --downloads-dir, else ~/Downloads in every home folder we look in."""
+        return self._dirs or [os.path.join(h, d[2:]) for h in home_dirs() for d in DEFAULT_DOWNLOAD_DIRS]
+
+    @property
+    def dirs(self):
+        return list(dict.fromkeys(os.path.realpath(d) for d in self._folders()))
+
     def scan(self):
         if not self.enabled:
             return
-        present = set()
-        for d in self.dirs:
+        present, done = set(), set()
+        for src in self._folders():
+            d = os.path.realpath(src)
+            if d in done:
+                continue
+            done.add(d)
             try:
-                names = os.listdir(d)
+                names = [] if home_hides(src, os.stat(d)) else os.listdir(d)
+            except FileNotFoundError:
+                self.known.add(d)
+                continue
             except OSError:
                 continue
+            if d not in self.known:
+                self.known.add(d)
+                self.baseline.update(os.path.join(d, n) for n in names)
             for name in names:
                 if name.startswith("."):
                     continue
@@ -6412,7 +6432,7 @@ class DownloadsWatcher:
                     st = os.stat(p)
                 except OSError:
                     continue
-                if not stat.S_ISREG(st.st_mode):
+                if not stat.S_ISREG(st.st_mode) or home_hides(os.path.join(src, name), st):
                     continue
                 present.add(p)
                 self._observe(p, st)
@@ -8426,7 +8446,8 @@ class TCCCollector:
         self.enabled = enabled
         self.interval = max(60, interval)
         self.baseline_file = baseline_file
-        self.dbs = dbs if dbs is not None else [("user", TCC_USER_DB), ("system", TCC_SYSTEM_DB)]
+        self._dbs = dbs                   # None: the system's and every user's
+        self.learned = set()              # databases read before: what one holds the first time isn't new
         self.lock = threading.Lock()
         self.flagged = {}                 # nid -> (first_flagged_ts, node)
         self.status = {}                  # dbname -> ok/absent/noaccess/error
@@ -8443,14 +8464,24 @@ class TCCCollector:
             if isinstance(d, dict) and isinstance(d.get("keys"), list):
                 self.baseline = set(d["keys"])
                 self.learn_only = not self.baseline
+                self.learned = set(d.get("dbs") or (["user", "system"] if self.baseline else []))
         except (OSError, ValueError):
             self.baseline = set()
+
+    @property
+    def dbs(self):
+        if self._dbs is not None:
+            return self._dbs
+        rel = os.path.relpath(TCC_USER_DB, _ai_home())
+        return [("user", TCC_USER_DB), ("system", TCC_SYSTEM_DB)] + \
+            [("user %s" % os.path.basename(h), os.path.join(h, rel)) for h in home_dirs()[1:]]
 
     def _save_baseline(self):
         try:
             tmp = self.baseline_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({"keys": sorted(self.baseline), "updated": int(time.time())}, f)
+                json.dump({"keys": sorted(self.baseline), "dbs": sorted(self.learned),
+                           "updated": int(time.time())}, f)
             os.replace(tmp, self.baseline_file)
         except OSError:
             pass
@@ -8521,7 +8552,8 @@ class TCCCollector:
                 if row["allowed"] and row["service"] in TCC_SERVICES:
                     sens += 1
                     found[key] = self._node(dbname, row)
-        new_keys = set() if self.learn_only else (set(found) - self.baseline)
+        new_keys = set() if self.learn_only else \
+            {k for k in set(found) - self.baseline if k.split("|", 1)[0] in self.learned}
         with self.lock:
             for key in new_keys:
                 item = found[key]
@@ -8533,6 +8565,7 @@ class TCCCollector:
             self.counts = {"rows": total, "sensitive_allowed": sens}
         # only learn keys we actually observed this pass (so a denied DB doesn't wipe baseline)
         self.baseline |= set(found)
+        self.learned |= {n for n, st in status.items() if st == "ok"}
         self._save_baseline()
         if any(st == "ok" for st in status.values()):
             self.learn_only = False
@@ -9253,8 +9286,107 @@ EGRESS_SCRIPT_TOOLS = {"python", "python2", "python3", "perl", "ruby", "node", "
 EGRESS_RAW_TOOLS = {"curl", "wget", "nc", "ncat", "netcat", "socat", "openssl", "nscurl"}
 
 
+# >>> user homes (shared: byte-identical in both agents, tests/test_user_homes.py enforces it)
+# Whose files a sensor looks at. Started by hand, the agent looks in the home folder of the user who started it.
+# Installed as a service it runs as root, whose own home folder holds nothing of interest, so it looks in every
+# real user's as well. What it reads there is limited to what that user could read: a link a user plants in their
+# home must not show them root's files in the console.
+USER_HOMES_MAX = 40                     # home folders followed: the most recently used ones when there are more
+USER_HOMES_SECS = 120                   # how long the list is kept
+_USER_HOMES = {"at": None, "homes": [], "skipped": 0}
+
+
 def _ai_home():
     return os.path.expanduser("~")
+
+
+def _find_user_homes():
+    """[(home folder, uid)] of every real user: accounts with a user's uid, and folders beside them (a directory
+    service need not list its accounts). A home counts only when it belongs to that user."""
+    mac = sys.platform == "darwin"
+    low, parent, cands = 500 if mac else 1000, "/Users" if mac else "/home", []
+    try:
+        cands = [(p.pw_dir, p.pw_uid) for p in pwd.getpwall()]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        cands += [(os.path.join(parent, n), None) for n in os.listdir(parent) if not n.startswith(".")]
+    except OSError:
+        pass
+    found, seen = [], set()
+    for home, uid in cands:
+        home = os.path.normpath(home or "/")
+        try:
+            st = os.stat(home)
+        except (OSError, ValueError):
+            continue
+        uid = st.st_uid if uid is None else uid
+        if home.count("/") < 2 or not stat.S_ISDIR(st.st_mode) or uid < low or uid in (65534, 4294967294) \
+                or st.st_uid != uid or (st.st_dev, st.st_ino) in seen:
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        found.append((st.st_mtime, home, uid))
+    found.sort(reverse=True)
+    _USER_HOMES["skipped"] = max(0, len(found) - USER_HOMES_MAX)
+    return sorted((h, u) for _, h, u in found[:USER_HOMES_MAX])
+
+
+def user_homes():
+    """[(home folder, uid)] to look in: the agent's own first (uid None), then, as root, every real user's."""
+    own = _ai_home()
+    if os.geteuid() != 0:
+        return [(own, None)]
+    now = time.monotonic()
+    if _USER_HOMES["at"] is None or now - _USER_HOMES["at"] > USER_HOMES_SECS:
+        _USER_HOMES.update(homes=_find_user_homes(), at=now)
+    return [(own, None)] + [(h, u) for h, u in _USER_HOMES["homes"] if h != own]
+
+
+def home_dirs():
+    return [h for h, _ in user_homes()]
+
+
+def home_of(path):
+    """(home folder, uid) the path is under; the agent's own when it is under none of them."""
+    homes, p = user_homes(), str(path or "")
+    under = [x for x in homes if p == x[0] or p.startswith(x[0].rstrip("/") + "/")]
+    return max(under, key=lambda x: len(x[0])) if under else homes[0]
+
+
+def _user_may(uid, st, bit):
+    """Whether the user's permissions on `st` include `bit` (4 read, 1 enter a folder)."""
+    if st.st_uid == uid:
+        return True                     # their own: they can give themselves the permission
+    try:
+        pw = pwd.getpwuid(uid)
+        if st.st_gid in os.getgrouplist(pw.pw_name, pw.pw_gid):
+            return bool(st.st_mode & bit << 3)
+    except (KeyError, OSError):
+        pass
+    return bool(st.st_mode & bit)
+
+
+def home_hides(path, st):
+    """True for a file (its `st`) reached through another user's home folder that this user could not read
+    themselves: not theirs to read, or behind a folder they can't enter."""
+    uid = home_of(path)[1]
+    if uid is None or st.st_uid == uid:
+        return False
+    if not _user_may(uid, st, 4):
+        return True
+    try:
+        real = os.path.realpath(path)
+        now = os.stat(real)
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            return True                 # swapped while it was looked at
+        while real != "/":
+            real = os.path.dirname(real)
+            if not _user_may(uid, os.stat(real), 1):
+                return True
+    except OSError:
+        return True
+    return False
+# <<< user homes
 
 
 def _world_writable(path):
@@ -9278,10 +9410,13 @@ def _read_json_lenient(path, cap=2_000_000):
     """Bounded, comment-tolerant JSON read for MCP/editor config files (many are JSONC).
     Returns the parsed object or None. Never raises."""
     try:
-        if os.path.getsize(path) > cap:
+        fh = _sc_open_regular(path)
+        if fh is None:
             return None
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
+        with fh:
+            if os.fstat(fh.fileno()).st_size > cap:
+                return None
+            raw = fh.read(cap + 1).decode("utf-8", "replace").replace("\r\n", "\n")
     except OSError:
         return None
     try:
@@ -9299,13 +9434,22 @@ def _read_json_lenient(path, cap=2_000_000):
 
 
 def _mcp_config_paths():
-    """(path, client, scope) for every MCP-config location we parse. User-scope configs
-    are fixed; project-scope ones are discovered under a bounded set of dev roots."""
-    home = _ai_home()
-    mac = sys.platform == "darwin"
-    app_sup = os.path.join(home, "Library", "Application Support") if mac \
-        else os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(home, ".config")))
-    out = [
+    """(path, client, scope) for every MCP-config location we parse, in every home folder we look in.
+    User-scope configs are fixed; project-scope ones are discovered under a bounded set of dev roots."""
+    out = [x for home in home_dirs() for x in _mcp_user_configs(home)]
+    # project-scope MCP configs under bounded dev roots (depth-limited so we never walk $HOME)
+    for root in _ai_project_roots():
+        for rel, client in ((".cursor/mcp.json", "Cursor"),
+                            (".vscode/mcp.json", "VS Code"),
+                            (".mcp.json", "Claude Code")):
+            out.append((os.path.join(root, rel), client, "project"))
+    return out
+
+
+def _mcp_user_configs(home):
+    app_sup = os.path.join(home, "Library", "Application Support") if sys.platform == "darwin" \
+        else (os.environ.get("XDG_CONFIG_HOME") if home == _ai_home() else None) or os.path.join(home, ".config")
+    return [
         (os.path.join(home, ".claude.json"), "Claude Code", "user"),
         (os.path.join(app_sup, "Claude", "claude_desktop_config.json"), "Claude Desktop", "user"),
         (os.path.join(home, ".cursor", "mcp.json"), "Cursor", "user"),
@@ -9316,13 +9460,6 @@ def _mcp_config_paths():
         (os.path.join(home, ".config", "github-copilot", "mcp.json"), "Copilot", "user"),
         (os.path.join(home, ".gemini", "settings.json"), "Gemini CLI", "user"),
     ]
-    # project-scope MCP configs under bounded dev roots (depth-limited so we never walk $HOME)
-    for root in _ai_project_roots():
-        for rel, client in ((".cursor/mcp.json", "Cursor"),
-                            (".vscode/mcp.json", "VS Code"),
-                            (".mcp.json", "Claude Code")):
-            out.append((os.path.join(root, rel), client, "project"))
-    return out
 
 
 _AI_PROJECT_ROOTS_CACHE = {"ts": 0.0, "roots": []}
@@ -9335,11 +9472,18 @@ def _ai_project_roots(limit=60):
     now = time.time()
     if _AI_PROJECT_ROOTS_CACHE["roots"] and now - _AI_PROJECT_ROOTS_CACHE["ts"] < 600:
         return _AI_PROJECT_ROOTS_CACHE["roots"]
-    home = _ai_home()
+    roots, seen = [], set()
+    for home in home_dirs():
+        roots += _ai_home_projects(home, limit, seen)
+    _AI_PROJECT_ROOTS_CACHE.update(ts=now, roots=roots)
+    return roots
+
+
+def _ai_home_projects(home, limit, seen):
     parents = [home] + [os.path.join(home, d) for d in
                         ("Documents", "Projects", "projects", "src", "code", "dev",
                          "git", "repos", "workspace", "work", "Developer")]
-    roots, seen = [], set()
+    roots = []
     for parent in parents:
         if not os.path.isdir(parent):
             continue
@@ -9361,7 +9505,6 @@ def _ai_project_roots(limit=60):
                 if key not in seen:
                     seen.add(key)
                     roots.append(e.path)
-    _AI_PROJECT_ROOTS_CACHE.update(ts=now, roots=roots)
     return roots
 
 
@@ -9439,10 +9582,13 @@ def classify_cred_env(key):
 def _nhi_read_lines(path, cap=200_000, maxlines=400):
     """Bounded, never-raising line read for light label parsing. Returns [] on any problem."""
     try:
-        if os.path.getsize(path) > cap:
+        fh = _sc_open_regular(path)
+        if fh is None:
             return []
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            return [fh.readline() for _ in range(maxlines)]
+        with fh:
+            if os.fstat(fh.fileno()).st_size > cap:
+                return []
+            return [fh.readline(cap).decode("utf-8", "replace") for _ in range(maxlines)]
     except OSError:
         return []
 
@@ -9541,7 +9687,7 @@ def scan_credential_stores(home=None, platform=None):
 
     for rel, provider, kind, secret, labeler in CREDENTIAL_STORES:
         path = os.path.join(home, rel)
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or home_hides(path, os.stat(path)):
             continue
         labels = []
         if labeler:
@@ -10491,13 +10637,14 @@ def _sc_open_regular(path):
     """A binary file object for `path` only when it is a regular file, else None. The open never blocks and
     the type is checked on the opened descriptor: a FIFO or device planted where a manifest, config, lockfile
     or git file is expected (in a project, a cloned repository, or a folder another user owns) is skipped
-    instead of stalling the collector or being read without end."""
+    instead of stalling the collector or being read without end. So is one its user could not read."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
     except (OSError, ValueError, TypeError):
         return None
     try:
-        if stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and not home_hides(path, st):
             return os.fdopen(fd, "rb")
     except OSError:
         pass
@@ -10836,10 +10983,24 @@ def sc_git_info(path):
     return {"remote": remote, "ref": ref, "commit": commit, "forced": forced[-5:]}
 
 
+def _sc_expand(path, home):
+    """~ and ~/x mean the home folder of the user whose config this is, not the agent's."""
+    p = str(path or "")
+    return home + p[1:] if p == "~" or p.startswith("~/") else os.path.expanduser(p)
+
+
+def _sc_homes(home):
+    return [home] if isinstance(home, str) else list(home)
+
+
+def _sc_home_for(path, homes):
+    """The one of these home folders the path is under, else the first."""
+    p = str(path or "")
+    return max([h for h in homes if p == h or p.startswith(h.rstrip("/") + "/")] or homes[:1], key=len)
+
+
 def sc_resolve_script(path, sdef, home):
-    p = os.path.expanduser(str(path or ""))
-    if p.startswith("~"):
-        p = os.path.join(home, p[2:])
+    p = _sc_expand(path, home)
     if not os.path.isabs(p):
         p = os.path.join(str(sdef.get("cwd") or home), p)
     p = os.path.normpath(p)
@@ -10873,7 +11034,7 @@ def sc_which(cmd, home):
 
 
 def sc_resolve_binary(cmd, home):
-    p = sc_which(os.path.expanduser(str(cmd or "")), home)
+    p = sc_which(_sc_expand(cmd, home), home)
     if not p:
         return {"state": "unresolvable", "ecosystem": "binary", "name": os.path.basename(str(cmd or "")),
                 "note": "program not found"}
@@ -11904,9 +12065,11 @@ class MCPSupplyChain:
                     for (e, n, v), s in sorted(agg.items())]
 
     def process(self, entries, home, procs=None):
-        """entries: [(inventory record, raw server definition)]. Adds rec['supply']; returns the findings."""
+        """entries: [(inventory record, raw server definition)]. Adds rec['supply']; returns the findings.
+        home: the user's home folder, or a list of them; each entry is resolved in the one its config is in."""
         if not self.enabled:
             return {}
+        homes = _sc_homes(home)
         now = self.clock()
         lookups = self._lookups_ok()
         budget = [SC_LOOKUPS_PER_CYCLE if lookups else 0]
@@ -11924,7 +12087,7 @@ class MCPSupplyChain:
             resolved = []
             for rec, sdef in entries:
                 try:
-                    res = self.resolve(sdef, home, budget, now)
+                    res = self.resolve(sdef, _sc_home_for(rec.get("source"), homes), budget, now)
                 except Exception as e:  # noqa: BLE001
                     res = {"state": "unresolvable", "ecosystem": "unknown", "name": "", "note": str(e)[:120]}
                 if res.get("tree"):
@@ -12244,9 +12407,12 @@ class MCPSupplyChain:
         (type ai-package): a known-malicious package anywhere in a global or per-user tree, a package an
         install put on disk that was published inside the cool-down window (weighed up when a coding agent
         ran the install), and a tool checkout whose upstream default branch was rewritten or whose origin
-        changed. The full inventory stays on this host (package_inventory)."""
+        changed. The full inventory stays on this host (package_inventory). home: one folder or a list."""
         if not (self.enabled and self.packages):
             return {}
+        homes = _sc_homes(home)
+        # system-wide folders belong to the first one's turn
+        every = lambda find: dict.fromkeys(x for i, h in enumerate(homes) for x in find(h, not i))     # noqa: E731
         now = self.clock()
         lookups = self._lookups_ok()
         budget = [SC_LOOKUPS_PER_CYCLE if lookups else 0]
@@ -12266,9 +12432,9 @@ class MCPSupplyChain:
         # 1. inventory, read from disk (a package's tree is re-read only when its folder changed)
         roots = {}
         self._unreadable = 0                # projects a reader gave up on this pass; the rest are still checked
-        for path, listing in sc_npm_roots(home, system):
+        for path, listing in every(lambda h, first: sc_npm_roots(h, system and first)):
             prior = (old_roots.get(path) or {}).get("tops") or {}
-            named = None
+            named, partial = None, False
             if listing:
                 named = set(_sc_map(_sc_map(_sc_json(listing)).get("dependencies")))
             entries = {}
@@ -12282,17 +12448,23 @@ class MCPSupplyChain:
                 if mbudget[0] <= 0:
                     if was:
                         entries[rel] = was          # out of budget this pass: keep what was read before
+                    partial = True
                     continue
                 mbudget[0] -= 1
                 name, ver = _sc_manifest(d)
                 if not (name and ver):
                     continue
                 top = True if named is None else name in named
+                had = mbudget[0]
                 tree = sc_npm_tree(d, mbudget) if named is None else []
+                if mbudget[0] <= 0 and had < SC_PKG_MANIFESTS_PER_PASS - 1:
+                    stamp = None                    # cut short by what came before it: read whole next pass
                 entries[rel] = {"n": name, "v": ver, "stamp": stamp, "top": top, "tree": tree}
             roots[path] = {"eco": "npm", "first": (old_roots.get(path) or {}).get("first") or int(now),
                            "tops": entries}
-        for site, tool in sc_py_roots(home, system):
+            if partial:
+                roots[path]["partial"] = True       # still being learned: what turns up next was not installed since
+        for site, tool in every(lambda h, first: sc_py_roots(h, system and first)):
             entries = {}
             for name, ver in sc_py_dists(site).items():
                 entries[name] = {"n": name, "v": ver, "top": tool is None or name == tool, "tree": []}
@@ -12301,7 +12473,7 @@ class MCPSupplyChain:
         deps = {}                           # project root -> every installed package (kept in memory, not saved)
         self._conda_system = system
         if self.projects:
-            self._project_roots(home, project_roots, old_roots, roots, deps, mbudget, now)
+            self._project_roots(homes, project_roots, old_roots, roots, deps, mbudget, now)
 
         # 2. installs seen since the last pass, with the coding agent that ran each one
         installs = sc_install_events(execs, procs)
@@ -12314,7 +12486,7 @@ class MCPSupplyChain:
         events = []
         self.lock.acquire()                 # pkg_meta reads and fills the shared lookup cache
         try:
-            self._pkg_events(roots, old_roots, installs, prev_ts, now, cool, home, budget, events)
+            self._pkg_events(roots, old_roots, installs, prev_ts, now, cool, homes, budget, events)
         finally:
             self.lock.release()
         # 4. malicious-package intelligence, offline, over every member of every tree
@@ -12368,7 +12540,7 @@ class MCPSupplyChain:
 
         # 5. git checkouts of tools: origin, commit, and rewrites of the upstream default branch
         repos = {}
-        for repo in sc_git_repos(home, git_roots):
+        for repo in every(lambda h, first: sc_git_repos(h, git_roots if first else ())):
             try:
                 g = sc_git_info(repo) or {}
             except Exception:  # noqa: BLE001
@@ -12404,17 +12576,17 @@ class MCPSupplyChain:
             sv["installs"] = ((sv.get("installs") or []) + [i for i in installs if i.get("packages") or i.get("agent")])[-100:]
             sv["malicious"] = malicious
             sv["unreadable"] = self._unreadable
-            findings = self._pkg_findings(sv, home, procs, now)
+            findings = self._pkg_findings(sv, homes, procs, now)
             self.pkg_items = findings
             self._save()
         return dict(findings)
 
-    def _project_roots(self, home, extra, old_roots, roots, deps, mbudget, now):
+    def _project_roots(self, homes, extra, old_roots, roots, deps, mbudget, now):
         """Each project's node_modules and virtual environments, as roots whose direct dependencies are watched
         for installs and updates and whose every installed package is checked for malicious releases."""
         reads = [SC_PROJECT_READS_PER_PASS]
         live = set()
-        for proj, nm, sites in sc_projects(home, extra):
+        for proj, nm, sites in [x for i, h in enumerate(homes) for x in sc_projects(h, () if i else extra)]:
             if nm:
                 live.add(nm)
                 prior = old_roots.get(nm) or {}
@@ -12457,7 +12629,8 @@ class MCPSupplyChain:
                                         if direct_py is None or n in direct_py},
                                "project": proj, "count": len(dists)}
                 deps[site] = list(dists.items())
-        for env in sc_conda_envs(home, self._conda_system):
+        for env in dict.fromkeys(e for i, h in enumerate(homes)
+                                 for e in sc_conda_envs(h, self._conda_system and not i)):
             meta = os.path.join(env, "conda-meta")
             pkgs = sc_conda_packages(env)
             asked = sc_conda_requested(env)
@@ -12506,14 +12679,15 @@ class MCPSupplyChain:
                             "top": pname in direct, "hits": hits[:20], "pids": pids, "where": proj})
         return out
 
-    def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, home, budget, events):
+    def _pkg_events(self, roots, old_roots, installs, prev_ts, now, cool, homes, budget, events):
         """Install / update events for the roots seen before (caller holds the lock). A release date is looked
         up only for a package shown to come from the public registry (sc_origin), and never after an install
         command that named another one."""
         looks = SC_ORIGIN_CHECKS_PER_PASS
         for path, r in roots.items():
-            if path not in old_roots:
+            if path not in old_roots or old_roots[path].get("partial"):
                 continue
+            home = _sc_home_for(path, homes)
             before = {e.get("n"): e.get("v") for e in ((old_roots[path].get("tops") or {}).values()) if e.get("top")}
             for e in r["tops"].values():
                 if not e.get("top"):
@@ -12548,8 +12722,9 @@ class MCPSupplyChain:
                         ev["install_script"] = True
                 events.append(ev)
 
-    def _pkg_findings(self, sv, home, procs, now):
+    def _pkg_findings(self, sv, homes, procs, now):
         out = {}
+        homes = _sc_homes(homes)
 
         def add(ident, suffix, label, score, mitre, text, detail, sev=None):
             tag = "ai:pkgsc:" + hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
@@ -12562,6 +12737,7 @@ class MCPSupplyChain:
             ids = sorted({h["id"] for h in m["hits"]})
             pk = sorted({"%s@%s%s" % (h["package"], h["version"], " (dependency)" if h["dependency"] else "")
                          for h in m["hits"]})
+            home = _sc_home_for(m["root"], homes)
             where = _sc_home_rel(m["root"], home)
             place = ("the conda environment " if m.get("kind") == "conda" else "the project ") + \
                 os.path.basename(m["project"]) if m.get("project") else \
@@ -12584,6 +12760,7 @@ class MCPSupplyChain:
             if now - float(ev.get("ts") or 0) > SC_CHANGE_WINDOW or not ev.get("young"):
                 continue
             who = ev.get("by")
+            home = _sc_home_for(ev["root"], homes)
             where = _sc_home_rel(ev["root"], home)
             cmd = _sc_home_cmd(ev.get("cmd"), home)[:200]     # shortened first, so a long home path costs nothing
             proj = (sv.get("roots") or {}).get(ev["root"]) or {}
@@ -12605,7 +12782,7 @@ class MCPSupplyChain:
                  "age_hours": age, "published_at": ev.get("published_at"), "command": cmd,
                  "install_script": bool(ev.get("install_script"))})
         for repo, r in (sv.get("repos") or {}).items():
-            where, tool = _sc_home_rel(repo, home), os.path.basename(repo)
+            where, tool = _sc_home_rel(repo, _sc_home_for(repo, homes)), os.path.basename(repo)
             pids = sorted(pid for pid, p in (procs or {}).items() if repo + "/" in str(p.get("cmdline") or ""))[:10]
             for c in r.get("changes") or []:
                 if now - float(c.get("ts") or 0) > SC_CHANGE_WINDOW:
@@ -12656,10 +12833,16 @@ class MCPSupplyChain:
                                              if c.get("kind") == "remote" and now - float(c.get("ts") or 0) <= SC_CHANGE_WINDOW)}
 
     def package_inventory(self, home):
-        """The full inventory, for this host's own console only (paths, remotes and commands stay here)."""
+        """The full inventory, for this host's own console only (paths, remotes and commands stay here). ~ is the
+        agent's own home folder, ~name another user's."""
+        homes = _sc_homes(home)
         with self.lock:
             sv = json.loads(json.dumps(self.state.get("survey") or {}))
-        rel = lambda p: _sc_home_rel(p, home)   # noqa: E731
+
+        def rel(p):
+            h = _sc_home_for(p, homes)
+            r = _sc_home_rel(p, h)
+            return "~" + os.path.basename(h) + r[1:] if r.startswith("~") and h != homes[0] else r
         roots = [{"root": rel(p), "ecosystem": r.get("eco"), "tool": r.get("tool"),
                   "project": rel(r["project"]) if r.get("project") else None, "kind": r.get("kind"),
                   "top": sum(1 for e in (r.get("tops") or {}).values() if e.get("top")),
@@ -12848,10 +13031,11 @@ class MCPSupplyChain:
         now = self.clock()
         procs, net, dns_ipmap = procs or {}, net or {}, dns_ipmap or {}
         open_files = open_files or sc_rt_open_files
-        home = _ai_home()
+        homes = home_dirs()
         servers = [(self.server_key(rec), rec, sdef) for rec, sdef in entries]
         binding, roots = sc_bind_processes([(k, sdef, sc_bind_needles(sdef, rec.get("supply")))
-                                            for k, rec, sdef in servers], procs)
+                                            for k, rec, sdef in servers], procs,
+                                           owners={k: home_of(rec.get("source"))[1] for k, rec, _ in servers})
         execs = []
         if history is not None and hasattr(history, "recent_execs"):
             try:                                  # short-lived children the endpoint sensor saw since last pass
@@ -12868,6 +13052,7 @@ class MCPSupplyChain:
             findings = {}
             fd_budget = [SC_RT_FD_PIDS]
             for key, rec, sdef in servers:
+                home = _sc_home_for(rec.get("source"), homes)
                 pids = sorted(p for p, b in binding.items() if b["key"] == key)
                 rt = rt_all.get(key)
                 supply = rec.get("supply")
@@ -13170,12 +13355,14 @@ def sc_bind_needles(sdef, supply=None):
     return sorted(keep, key=len, reverse=True)
 
 
-def sc_bind_processes(servers, procs, maxdepth=16):
+def sc_bind_processes(servers, procs, maxdepth=16, owners=None):
     """servers: [(key, sdef, needles)]. Returns ({pid: {"key", "root"}}, {key: [root pids]}).
     A process binds to the server whose longest needle its command line contains (shells are skipped: the
     shell a client wraps a server in is not the server). Only the topmost match in a chain is a root, and
-    every descendant of a root is attributed to the nearest root above it."""
-    procs = procs or {}
+    every descendant of a root is attributed to the nearest root above it. owners: {key: uid} for a config in
+    one user's home: two people can run the same server, and a process is bound to its own user's entry."""
+    procs, owners = procs or {}, owners or {}
+    servers = sorted(servers, key=lambda s: owners.get(s[0]) is None)
     matched = {}                                  # pid -> key
     for pid, p in procs.items():
         cl = str((p or {}).get("cmdline") or "")
@@ -13183,6 +13370,8 @@ def sc_bind_processes(servers, procs, maxdepth=16):
             continue
         best, blen = None, 0
         for key, sdef, needles in servers:
+            if owners.get(key) is not None and p.get("uid") is not None and str(p["uid"]) != str(owners[key]):
+                continue
             want = str(sdef.get("cwd") or "") if isinstance(sdef, dict) else ""
             if want and p.get("cwd") and os.path.realpath(p["cwd"]) != os.path.realpath(want):
                 continue                          # same command, different project: not this server
@@ -14479,19 +14668,22 @@ class AISurfaceCollector:
                                  "mcp": list(d.get("mcp") or []),
                                  "nhi": list(d.get("nhi") or []),
                                  "access": list(d.get("access") or []),
-                                 "dest": list(d.get("dest") or [])}
+                                 "dest": list(d.get("dest") or []),
+                                 # before 1.18 only the agent's own home folder was looked in
+                                 "homes": list(d.get("homes") or [_ai_home()])}
                 self.learn_only = not (self.baseline["context"] or self.baseline["mcp"]
                                        or self.baseline["nhi"] or self.baseline["access"]
                                        or self.baseline["dest"])
         except (OSError, ValueError):
             self.baseline = {"context": {}, "mcp": [], "nhi": [], "access": [], "dest": []}
 
-    def _save_baseline(self, context, mcp, nhi, access, dest):
+    def _save_baseline(self, context, mcp, nhi, access, dest, homes=()):
         self.baseline = {"context": {c["path"]: c["sha256"] for c in context if c.get("sha256")},
                          "mcp": sorted({self._mcp_identity(s) for s in mcp}),
                          "nhi": sorted({self._nhi_identity(r) for r in nhi}),
                          "access": sorted({self._access_identity(a) for a in access}),
-                         "dest": sorted({self._dest_identity(d) for d in dest})}
+                         "dest": sorted({self._dest_identity(d) for d in dest}),
+                         "homes": sorted(set(self.baseline.get("homes") or []) | set(homes or ()))}
         self.learn_only = False
         if not self.baseline_file:
             return
@@ -14582,7 +14774,7 @@ class AISurfaceCollector:
                     if ref not in rec["mcp_refs"]:
                         rec["mcp_refs"].append(ref)
         try:
-            for rec in scan_credential_stores():
+            for rec in [r for h in home_dirs() for r in scan_credential_stores(h)]:
                 identities[f"file|{rec['provider']}|{rec['kind']}|{rec['source']}"] = rec
         except Exception:  # noqa: BLE001
             pass
@@ -14797,16 +14989,15 @@ class AISurfaceCollector:
 
     # -- C1: agent CLIs (installed and/or running) ---------------------------
     def _gather_agents(self, procs):
-        found = {}   # name -> record
+        found, homes = {}, home_dirs()   # name -> record
         for name, product in AI_AGENT_CLIS.items():
-            path = find_tool(name)
+            path = find_tool(name) or next((p for p in (sc_which(name, h) for h in homes) if p), None)
             if path:
                 found[name] = {"name": product, "cli": name, "path": path,
                                "running": False, "pids": [], "scope": "installed"}
         # marker-path products that we don't match by a (too-generic) basename
-        qmarks = [os.path.join(_ai_home(), "Library", "Application Support", "amazon-q"),
-                  os.path.join(_ai_home(), ".aws", "amazonq"),
-                  os.path.join(_ai_home(), ".local", "share", "amazon-q")]
+        qmarks = [os.path.join(h, *rel) for h in homes for rel in (
+            ("Library", "Application Support", "amazon-q"), (".aws", "amazonq"), (".local", "share", "amazon-q"))]
         for m in qmarks:
             if os.path.exists(m):
                 found.setdefault("amazon-q", {"name": "Amazon Q", "cli": "q",
@@ -14892,7 +15083,7 @@ class AISurfaceCollector:
         for pid, p in procs.items():
             for slug in offensive_frameworks_running(p):
                 running.setdefault(slug, []).append(pid)
-        roots = [_ai_home()] + _ai_project_roots() + self.extra_roots
+        roots = home_dirs() + _ai_project_roots() + self.extra_roots
         found = {}
         for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items():
             evidence, path, pids = [], "", running.get(slug, [])
@@ -14913,7 +15104,7 @@ class AISurfaceCollector:
                         break
                 if "marker" in evidence:
                     break
-            fpath = offensive_framework_path(meta, _ai_home())     # (1.18) files the framework leaves
+            fpath = next((p for p in (offensive_framework_path(meta, h) for h in home_dirs()) if p), "")  # (1.18)
             if fpath:
                 evidence.append("files")
                 path = path or fpath
@@ -14988,21 +15179,22 @@ class AISurfaceCollector:
     # -- C4: agent instruction / rules files (path + sha256 + mtime only) -----
     def _gather_context(self):
         out, seen = [], set()
-        roots = [_ai_home()] + _ai_project_roots() + self.extra_roots
+        roots = home_dirs() + _ai_project_roots() + self.extra_roots
         for root in roots:
             for rel, product in AI_CONTEXT_FILES:
                 path = os.path.join(root, rel)
                 rp = os.path.realpath(path)
-                if rp in seen or not os.path.isfile(path):
+                fh = _sc_open_regular(path) if rp not in seen else None
+                if fh is None:
                     continue
-                seen.add(rp)
+                seen.add(rp)                    # only once read: one user's link must not hide another user's file
                 try:
-                    st = os.stat(path)
-                    if st.st_size > 5_000_000:
+                    with fh:
+                        st = os.fstat(fh.fileno())
+                        data = fh.read(5_000_001) if st.st_size <= 5_000_000 else None
+                    if data is None:
                         digest, note, hidden = "", "oversize", None
                     else:
-                        with open(path, "rb") as fh:
-                            data = fh.read()
                         # One read serves both the hash and the Phase-4 hidden-instruction scan; the
                         # scan returns only counts/codepoints, so no content is retained or exposed.
                         digest, note = hashlib.sha256(data).hexdigest(), ""
@@ -15021,7 +15213,7 @@ class AISurfaceCollector:
     @staticmethod
     def _egress_homes(procs):
         return sorted({f"/Users/{p['user']}" for p in procs.values()
-                       if p.get("user") not in ("root", "_", None)} | {os.path.expanduser("~")})
+                       if p.get("user") not in ("root", "_", None)} | set(home_dirs()))
 
     def _classify_egress(self, p, pid, ai_pids, ai_bases, homes):
         """(category, score, why) for one process reaching an LLM endpoint. score 0 = expected /
@@ -15108,7 +15300,8 @@ class AISurfaceCollector:
         agents = self._gather_agents(procs)
         runtimes = self._gather_runtimes(procs, net)
         offensive = self._gather_offensive(procs, net)
-        skills = ai_skill_inventory(_ai_home(), _ai_project_roots() + list(self.extra_roots))
+        skills = [k for i, h in enumerate(home_dirs())
+                  for k in ai_skill_inventory(h, () if i else _ai_project_roots() + list(self.extra_roots))]
         mcp_raw = []
         mcp = self._gather_mcp(mcp_raw) if self.supply is not None else self._gather_mcp()
         context = self._gather_context()
@@ -15142,16 +15335,22 @@ class AISurfaceCollector:
         base_nhi = set(self.baseline.get("nhi", []))
         base_access = set(self.baseline.get("access", []))
         base_dest = set(self.baseline.get("dest", []))
+        homes = home_dirs()
+        unseen = set(homes) - set(self.baseline.get("homes") or homes)
+
+        def learning(path):                 # what is in a home folder looked in for the first time isn't new
+            return self.learn_only or (bool(unseen) and home_of(path)[0] in unseen)
         for c in context:
             prev = base_ctx.get(c["path"])
             c["changed"] = bool(prev and c.get("sha256") and prev != c["sha256"])
-            c["new"] = bool(prev is None and not self.learn_only)
+            c["new"] = bool(prev is None and not learning(c["path"]))
         for s in mcp:
-            s["new_since_baseline"] = bool(not self.learn_only
-                                           and self._mcp_identity(s) not in base_mcp)
+            s["new_since_baseline"] = bool(self._mcp_identity(s) not in base_mcp
+                                           and not learning(s.get("source")))
         for r in nhi:
-            r["new_since_baseline"] = bool(not self.learn_only
-                                           and self._nhi_identity(r) not in base_nhi)
+            at = [r["path"]] if r.get("path") else [m.get("path") for m in r.get("mcp_refs") or []] or [None]
+            r["new_since_baseline"] = bool(self._nhi_identity(r) not in base_nhi
+                                           and not all(learning(p) for p in at))
             # P6: policy verdict for the identity (used by nhi-new) and scope (used by scope-excessive).
             r["policy_identity"] = policy_identity_approved(
                 self.policy, (r.get("used_by") or [""])[0].split("/")[0], r.get("provider"), r.get("kind"))
@@ -15510,7 +15709,7 @@ class AISurfaceCollector:
         supply = {"enabled": False}
         if self.supply is not None and self.supply.enabled:
             try:
-                items.update(self.supply.process(mcp_raw, _ai_home(), procs))
+                items.update(self.supply.process(mcp_raw, home_dirs(), procs))
                 # Phase 3: bind running processes to these servers and check what each one
                 # reaches, reads and starts against its own baseline.
                 items.update(self.supply.observe(mcp_raw, procs, net, dns_ipmap, self.policy,
@@ -15532,7 +15731,7 @@ class AISurfaceCollector:
             supply = self.supply.summary()
             # Phase 5: the same checks for packages installed outside MCP configs, and git checkouts of tools
             try:
-                items.update(self.supply.survey(_ai_home(), procs, self.history))
+                items.update(self.supply.survey(home_dirs(), procs, self.history))
             except Exception as e:  # noqa: BLE001
                 print("[!] package supply-chain check failed: %s" % e, file=sys.stderr)
             supply["packages"] = self.supply.packages_summary()
@@ -15569,7 +15768,7 @@ class AISurfaceCollector:
         # Fold the current state into the baseline for the next run (and turn off learn-only after the
         # first pass). Done after findings are computed, so this run is diffed against the PREVIOUS
         # state, not against itself.
-        self._save_baseline(context, mcp, nhi, access, dest)
+        self._save_baseline(context, mcp, nhi, access, dest, homes)
         with self.lock:
             self.items, self.inv = items, inv
 
@@ -29263,8 +29462,11 @@ def ai_skill_inventory(home, project_roots=(), cap=AI_SKILL_CAP):
                     rec["size"] = st.st_size
                     rec["mtime"] = int(st.st_mtime)
                     if st.st_size <= 2_000_000:
-                        with open(hfile, "rb") as fh:
-                            data = fh.read()
+                        fh = _sc_open_regular(hfile)
+                        if fh is None:
+                            raise OSError("not readable by its user")
+                        with fh:
+                            data = fh.read(2_000_001)
                         rec["sha256"] = hashlib.sha256(data).hexdigest()
                         hidden = _scan_hidden_instructions(data)
                         if hidden:
@@ -36875,7 +37077,9 @@ class Responder:
         is_daemon = "/LaunchDaemons/" in path
         if is_daemon and os.geteuid() != 0:
             return {"ok": False, "error": "disabling a system LaunchDaemon needs root — relaunch with sudo"}
-        uid = int(os.environ.get("SUDO_UID") or os.getuid())
+        uid = home_of(path)[1]                    # another user's login item runs in that user's session
+        if uid is None:
+            uid = int(os.environ.get("SUDO_UID") or os.getuid())
         domain = "system" if is_daemon else f"gui/{uid}"
         sub = "bootout" if action_id == "disable_job" else "bootstrap"
         try:
@@ -38130,7 +38334,7 @@ def make_handler(cache):
                 # checkouts with their remotes. Local console only, like the scan excerpts: a managing server
                 # gets the counts in /api/ai-surface and the findings, never this list.
                 sc = getattr(cache, "supply_chain", None)
-                self._send_json(sc.package_inventory(_ai_home()) if sc else {"ok": False, "enabled": False})
+                self._send_json(sc.package_inventory(home_dirs()) if sc else {"ok": False, "enabled": False})
             elif path == "/api/agent-access-summary":
                 # P5: Agent Access Audit COUNTS + scored findings only (no raw identity inventory). This
                 # is the fleet-relay surface; the full NHI/access/dest lists stay on-host in /api/ai-surface.

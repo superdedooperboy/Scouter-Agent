@@ -171,6 +171,7 @@ class ContextPrivacy(unittest.TestCase):
         _write(p, "# agents\n" + secret + "\n")
 
         orig_home = agent._ai_home
+        orig_homes, agent.home_dirs = agent.home_dirs, lambda: []      # as root it looks in every user's home
         orig_roots = agent._ai_project_roots
         agent._ai_home = lambda: "/nonexistent-home-xyz"
         agent._ai_project_roots = lambda limit=60: []
@@ -178,7 +179,7 @@ class ContextPrivacy(unittest.TestCase):
             c = agent.AISurfaceCollector(enabled=True, endpoints=None, context_roots=[tmp])
             ctx = c._gather_context()
         finally:
-            agent._ai_home = orig_home
+            agent._ai_home, agent.home_dirs = orig_home, orig_homes
             agent._ai_project_roots = orig_roots
 
         self.assertEqual(len(ctx), 1)

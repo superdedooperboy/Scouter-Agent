@@ -4,12 +4,24 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [Unreleased] — 1.18.0
+## [1.18.0] — 2026-12-13
+
+### Before you upgrade
+
+- **Linux services installed with 1.17.1 to 1.17.3 need one manual reinstall.** Pull, then run
+  `sudo python3 agent.py --install-service` in `linux/`. Data and settings are kept. A managing server can update
+  the host again after that.
+- **False decoy alerts recorded by 1.17.3 on Linux stay open.** 1.18 doesn't raise them anymore, but the old ones
+  have to be closed by hand.
+- **Automatic response needs the console open or a managing server.** An agent with neither still detects and
+  records, but doesn't respond on its own. This isn't new, and a later release will change it.
+- **The service sees more than before.** It now looks in every user's home folder, so real exposures that were
+  there all along can show up for the first time.
 
 ### Added
 
-- **Quantum readiness, part 1: Post-quantum handshake probes.** Both agents. This is the foundation for
-  the Quantum view coming later in 1.18.
+- **Quantum readiness, part 1: Post-quantum handshake probes.** Both agents. The PQC
+  Coverage tab (part 4) is built on these.
   - A TLS probe asks a server whether it will agree a post-quantum (ML-KEM) key exchange. It sends a
     TLS 1.3 ClientHello that offers only post-quantum groups and an empty key share. A server that
     supports one replies with a HelloRetryRequest naming it. The probe stops there: no keys are

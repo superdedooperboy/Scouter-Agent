@@ -503,7 +503,8 @@ agents, versioned independently.
 - **The agent says so when an action's undo record can't be saved.** Both agents. With a full disk, a file was
   quarantined and the undo then forgotten at the next restart, without a word. The action still goes ahead. The result
   and the audit log now carry a warning, for a file with where it is, where it was and its permissions, and the agent
-  keeps trying to save the record until it succeeds.
+  keeps trying to save the record until it succeeds. The audit log then says so once, with the same undo token as the
+  warning, also when another action's save was the one that worked.
 - **The service can be updated when it was installed from a git worktree.** Both agents. The same goes for a clone
   whose git data is kept in another folder. The installer took these for plain copies. Install again to fix such a
   service.

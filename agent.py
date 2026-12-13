@@ -36048,6 +36048,7 @@ class Responder:
         self._cmd_ctx = threading.local()        # the mesh command currently executing on this thread
         self.isolation = self._load_isolation()  # host network-isolation state (pf), persisted
         self._ledger_disk = set(self.ledger)     # the records that are safely on disk
+        self._ledger_warned = set()              # the ones somebody was told are not
         self._ledger_retrying = False
         self._mcp_settle_ledger()                # MCP edits a previous run did not finish
         self._file_settle_ledger()               # file quarantines likewise
@@ -37308,30 +37309,44 @@ class Responder:
 
     def _undo_unsaved(self, res, saved=None):
         """Say so when an action's undo record isn't on disk, and keep trying to save it."""
+        self._ledger_tell_saved()               # saving this one may have saved earlier ones
+        token = res.get("undo_token")
         with self.lock:
-            if res.get("undo_token") in self._ledger_disk:
+            if token in self._ledger_disk:
                 return res
+            entry = self.ledger.get(token) or {}
             start, self._ledger_retrying = not self._ledger_retrying, True
+            self._ledger_warned.add(token)
+            # under the lock, so that it can't come after the line that says it is saved
+            self._audit(entry.get("action"), dict(saved or {"name": entry.get("name")}, undo_token=token),
+                        "warning:undo-record-not-saved")
         if start:
             threading.Thread(target=self._ledger_retry_loop, daemon=True).start()
         res["warning"] = "The undo record " + self.UNSAVED
         if saved:                               # a quarantined file: how to bring it back without the record
             res["warning"] += (f"If the agent restarts before that, the file has to be brought back by hand: it is "
                                f"{saved['qpath']}, it was {saved['orig']} with mode {saved['mode']:04o}")
-            self._audit("quarantine", saved, "warning:undo-record-not-saved")
         if res.get("result"):
             res["result"] += " (warning: the undo record could not be saved)"
         return res
 
+    def _ledger_tell_saved(self):
+        """One audit line for each record that was reported as not saved and is on disk by now, whichever action's save
+        did it. Nothing for a record that is gone: its undo has its own line."""
+        with self.lock:
+            done = [dict(self.ledger[t], token=t) for t in self._ledger_warned
+                    if t in self.ledger and t in self._ledger_disk]
+            self._ledger_warned = {t for t in self._ledger_warned if t in self.ledger and t not in self._ledger_disk}
+        for e in done:
+            self._audit(e.get("action"), {"name": e.get("name"), "undo_token": e["token"]}, "undo-record-saved")
+
     def _ledger_retry(self):
         """One more try to save. True when every record is on disk."""
         with self.lock:
-            late = [e for t, e in self.ledger.items() if t not in self._ledger_disk]
-            done = not late or bool(self._save_ledger())
+            done = set(self.ledger) <= self._ledger_disk or bool(self._save_ledger())
             if done:
                 self._ledger_retrying = False
-        for e in late if done else ():
-            self._audit(e.get("action"), {"name": e.get("name"), "undo_token": e.get("token")}, "undo-record-saved")
+        self._ledger_tell_saved()
         return done
 
     def _ledger_retry_loop(self):

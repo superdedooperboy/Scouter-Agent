@@ -34,7 +34,7 @@ class QuarantineMode(unittest.TestCase):
         self.r.quarantine_dir = self.tmp + "/q"
         self.r.state_file = self.tmp + "/state.json"
         self.r.ledger.clear()
-        self.r._ledger_disk = set()
+        self.r._ledger_disk, self.r._ledger_warned = set(), set()
         self.r._audit = lambda *_a: None
         self.r.status = lambda: {}
         self.r.PROTECTED_PATH_PREFIXES = ("/nowhere/",)
@@ -231,7 +231,7 @@ class QuarantineMode(unittest.TestCase):
         old, self.r = self.r, agent.Responder.__new__(agent.Responder)
         self.r.__dict__.update(old.__dict__)
         self.r.ledger = self.r._load_ledger()
-        self.r._ledger_disk, self.r._ledger_retrying = set(self.r.ledger), False
+        self.r._ledger_disk, self.r._ledger_warned, self.r._ledger_retrying = set(self.r.ledger), set(), False
         self.r._file_settle_ledger()
 
     def active(self):
@@ -351,6 +351,47 @@ class QuarantineMode(unittest.TestCase):
         self.assertTrue(self.r.undo(res["undo_token"])["ok"])
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o755)
 
+    def record_lines(self, logged, token):
+        return [a[2] for a in logged if "undo-record" in a[2] and a[1].get("undo_token") == token]
+
+    def test_another_actions_save_is_logged_for_the_first_one(self):
+        a, b = write(self.tmp + "/a", "A", 0o644), write(self.tmp + "/b", "B", 0o644)
+        logged = []
+        with mock.patch.object(agent.threading, "Thread"), \
+                mock.patch.object(self.r, "_audit", lambda *x: logged.append(x)):
+            with self.saves(False, False):
+                first = self.act("quarantine", {"path": a})["undo_token"]
+                second = self.act("quarantine", {"path": b})["undo_token"]   # saves both, before the timer
+            self.assertTrue(self.r._ledger_retry())
+            self.assertTrue(self.r._ledger_retry())
+        self.assertEqual(self.record_lines(logged, first), ["warning:undo-record-not-saved", "undo-record-saved"])
+        self.assertEqual(self.record_lines(logged, second), [])
+        self.reload()
+        self.assertTrue(self.r.undo(first)["ok"])
+        with open(a) as f:
+            self.assertEqual(f.read(), "A")
+
+    def test_nothing_more_is_logged_for_a_record_that_is_gone(self):
+        for undone_first in (True, False):
+            a, b = write(self.tmp + "/a", "A", 0o644), write(self.tmp + "/b", "B", 0o644)
+            logged = []
+            with mock.patch.object(agent.threading, "Thread"), \
+                    mock.patch.object(self.r, "_audit", lambda *x: logged.append(x)):
+                with self.saves(False, False, False, False):
+                    first = self.act("quarantine", {"path": a})["undo_token"]
+                    second = self.act("quarantine", {"path": b})["undo_token"]
+                if undone_first:
+                    self.assertTrue(self.r.undo(first)["ok"])
+                self.assertTrue(self.r._ledger_retry())
+                if not undone_first:
+                    self.assertTrue(self.r.undo(first)["ok"])
+                self.assertTrue(self.r._ledger_retry())
+                self.assertTrue(self.r.undo(second)["ok"])
+            both = ["warning:undo-record-not-saved", "undo-record-saved"]
+            self.assertEqual(self.record_lines(logged, first), both[:1] if undone_first else both)
+            self.assertEqual(self.record_lines(logged, second), both)
+            self.assertEqual(self.r._ledger_warned, set())
+
     def test_one_save_that_works_is_enough(self):
         for results in ((False, True), (True, False)):
             path = write(self.tmp + "/f", "old", 0o755)
@@ -378,9 +419,15 @@ class QuarantineMode(unittest.TestCase):
             return {"ok": True, "undo_token": self.r._ledger_add("block_ip", {"label": "x", "kind": "network"},
                                                                  {"ip": "192.0.2.1"}, "x", "192.0.2.1")}
         with mock.patch.object(agent.threading, "Thread"), mock.patch.object(self.r, "_act_network", block):
-            with self.saves(False):
-                self.assertIn("could not be saved", self.r._dispatch("block_ip", {"kind": "network"}, {})["warning"])
-            self.r._ledger_retry()
+            logged = []
+            with mock.patch.object(self.r, "_audit", lambda *x: logged.append(x)):
+                with self.saves(False):
+                    res = self.r._dispatch("block_ip", {"kind": "network"}, {})
+                    self.assertIn("could not be saved", res["warning"])
+                self.r._ledger_retry()
+            self.assertEqual([x[0] for x in logged], ["block_ip", "block_ip"])
+            self.assertEqual(self.record_lines(logged, res["undo_token"]),
+                             ["warning:undo-record-not-saved", "undo-record-saved"])
             self.assertNotIn("warning", self.r._dispatch("block_ip", {"kind": "network"}, {}))
 
     def test_an_undo_whose_progress_cant_be_saved(self):

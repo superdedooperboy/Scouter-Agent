@@ -10,6 +10,7 @@ The same file lives in both agents' test folders.
 Everything runs against scratch folders. Pure stdlib.
     python3 -m unittest discover -s tests -v
 """
+import errno
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -28,6 +30,7 @@ sys.path.insert(0, AGENT_DIR)
 import agent  # noqa: E402
 
 ME, OTHER = os.getuid(), 54321           # OTHER: an account that doesn't exist here
+REAL_EUID = os.geteuid()                 # the fixture below makes os.geteuid() answer 0 for everybody
 
 
 def write(path, text="x", mode=0o644):
@@ -143,6 +146,27 @@ class Hidden(Homes):
         self.assertFalse(self.hidden(self.ann + "/hosts"))
 
     @unittest.skipIf(ME == 0, "root can read everything")
+    @staticmethod
+    def really_open(path):
+        try:
+            with open(path):
+                return "opened"
+        except PermissionError as e:
+            return errno.errorcode[e.errno]
+
+    def what_was_there(self, f, what, how, first, hides):
+        """Twice, on one Mac, the first open after an access list was set succeeded although the list denied it, and
+        the next access check did not. Unexplained: keep the first answer as the failure, and say what came after."""
+        after = []
+        for wait in (0, 0, 0.01, 0.1, 1):
+            time.sleep(wait)
+            after.append("%s/%s/%s" % (self.really_open(f), "access" if os.access(f, os.R_OK) else "no access",
+                                       "hidden" if agent.home_hides(f, os.stat(f)) else "shown"))
+        listing = subprocess.run(["/bin/ls", "-lde" if sys.platform == "darwin" else "-ld", what],
+                                 capture_output=True, text=True).stdout
+        return "%s %s: first open %s, agent %s; then %s; real euid %d, simulated service euid %d\n%s" % (
+            what, how, first, "hid it" if hides else "showed it", ", ".join(after), REAL_EUID, os.geteuid(), listing)
+
     def test_the_answer_is_what_the_owner_really_can_do(self):
         folder = self.bob + "/d"
         f = write(folder + "/f", "{}")
@@ -157,17 +181,9 @@ class Hidden(Homes):
                     os.chmod(what, mode)
                     if acl:
                         subprocess.run(["/bin/chmod", "+a", acl % right, what], check=True)
-                    try:
-                        with open(f):
-                            can = True
-                    except PermissionError:
-                        can = False
-                    hides = agent.home_hides(f, st)
-                    # a mismatch was seen once under load and never again: say what was really there
-                    about = "" if hides == (not can) else "%s %s %s: opened %s, hidden %s, euid %d, then %s\n%s" % (
-                        what, oct(mode), acl, can, hides, os.geteuid(), os.access(f, os.R_OK), subprocess.run(
-                            ["/bin/ls", "-lde" if sys.platform == "darwin" else "-ld", what],
-                            capture_output=True, text=True).stdout)
+                    first = self.really_open(f)
+                    can, hides = first == "opened", agent.home_hides(f, st)
+                    about = "" if hides == (not can) else self.what_was_there(f, what, (oct(mode), acl), first, hides)
                     if acl:
                         subprocess.run(["/bin/chmod", "-N", what], check=True)
                     self.assertEqual(hides, not can, about)

@@ -20,6 +20,8 @@ import json
 import os
 import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -137,6 +139,9 @@ class Discovery(Base):
     def test_a_tree_is_reread_only_when_its_folder_changes(self):
         d = npm_pkg(self.nvm, "tool", "1.0.0", deps=[("dep", "1.0.0")])
         sc = self.sc()
+        settled = mock.patch.object(agent, "FILE_SETTLE_NS", 0)             # as if its files weren't brand new
+        settled.start()
+        self.addCleanup(settled.stop)
         self.survey(sc)
         root = sc.state["survey"]["roots"][self.nvm]["tops"]["tool"]
         self.assertEqual(root["tree"], [["dep", "1.0.0"]])
@@ -190,6 +195,43 @@ class Malicious(Base):
         npm_pkg(self.nvm, "old", "1.0.0")
         sc = self.sc(osv=FakeOSV({("npm", "old", "1.0.0"): [{"id": "GHSA-1", "aliases": ["CVE-1"], "title": "ReDoS"}]}))
         self.assertEqual(self.survey(sc), {})
+
+
+class Unchanged(Base):
+    """When a file counts as unchanged. Found on a real Linux host before the 1.18 release."""
+
+    def test_an_edit_that_puts_the_size_and_time_back(self):
+        p = os.path.join(self.home, "index.js")
+        kinds = {"hash": agent.sc_file_sha256, "survey": agent._sc_stamp,
+                 "package": lambda path: agent._sc_files_stamp([("index.js", path)])}
+        with mock.patch.object(agent, "FILE_SETTLE_NS", 0):                 # the change time has to show it
+            for name, stamp in kinds.items():
+                write(p, "run('good')")
+                os.utime(p, (NOW, NOW))
+                before = stamp(p)
+                self.assertEqual(stamp(p), before, name)
+                time.sleep(0.05)
+                write(p, "run('evil')")
+                os.utime(p, (NOW, NOW))
+                self.assertNotEqual(stamp(p), before, name)
+
+    def test_a_file_changed_a_moment_ago_is_read_again(self):
+        """Two changes a few milliseconds apart can carry the same times, whatever the filesystem says."""
+        def st(age_ns):
+            t = time.time_ns() - age_ns
+            return types.SimpleNamespace(st_mtime_ns=t, st_ctime_ns=t, st_size=1, st_ino=1)
+        new, old = st(0), st(60 * 10 ** 9)
+        self.assertNotEqual(agent.file_stamp(new), agent.file_stamp(new))
+        self.assertEqual(agent.file_stamp(old), agent.file_stamp(old))
+
+    def test_an_update_right_after_a_survey(self):
+        npm_pkg(self.nvm, "tool", "1.0.0")
+        sc = self.sc()
+        for v in ("1.0.1", "1.0.2", "1.0.3"):
+            self.survey(sc)
+            npm_pkg(self.nvm, "tool", v)                                    # same size, and on Linux the same times
+            self.survey(sc)
+            self.assertEqual(sc.state["survey"]["roots"][self.nvm]["tops"]["tool"]["v"], v)
 
 
 class Installs(Base):
@@ -771,12 +813,15 @@ class Projects(Base):
     def test_unchanged_projects_are_not_reread(self):
         nm = self.npm_project(self.app, {"express": "^4"}, lock={"node_modules/express": {"version": "4.19.2"}})
         sc = self.sc()
-        self.survey(sc)
         calls = []
         real = agent.sc_npm_project
         agent.sc_npm_project = lambda *a: calls.append(a) or real(*a)
         try:
-            self.survey(sc)
+            with mock.patch.object(agent, "FILE_SETTLE_NS", 0):             # as if its files weren't brand new
+                self.survey(sc)
+                self.assertEqual(len(calls), 1)
+                calls.clear()
+                self.survey(sc)
             self.assertEqual(calls, [])
             write(os.path.join(nm, ".package-lock.json"), json.dumps({"packages": {"node_modules/express": {"version": "4.19.3"}}}))
             self.survey(sc)

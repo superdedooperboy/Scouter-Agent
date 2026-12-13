@@ -10550,6 +10550,20 @@ def _sc_read(path, cap=1024 * 1024):
 
 
 _SC_HASH_CACHE = {}
+FILE_SETTLE_NS = 2 * 10 ** 9
+
+
+def file_unsettled(st):
+    """Changed so recently that another change could still carry the same timestamps: Linux moves them in steps of
+    about 4 ms, some filesystems in steps of a second or two. What was read of such a file is not kept as current."""
+    return time.time_ns() - st.st_ctime_ns < FILE_SETTLE_NS
+
+
+def file_stamp(st):
+    """What a file or folder is recognized as unchanged by. Includes the change time, which can't be set back the way
+    the modification time can. Never equal to an earlier or later one while the file is unsettled."""
+    out = [st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns]
+    return out + [uuid.uuid4().hex] if file_unsettled(st) else out
 
 
 def sc_file_sha256(path):
@@ -10560,7 +10574,7 @@ def sc_file_sha256(path):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > SC_HASH_CAP:
         return None
-    key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (path, st.st_dev) + tuple(file_stamp(st))
     if key in _SC_HASH_CACHE:
         return _SC_HASH_CACHE[key]
     h = hashlib.sha256()
@@ -11194,7 +11208,7 @@ def sc_scan_text(text, rel, pkg, top, egress_re=None):
 
 
 def _sc_files_stamp(files):
-    """Cheap fingerprint of a package's own files (names, sizes, mtimes): catches files edited in place
+    """Cheap fingerprint of a package's own files (names, sizes, times): catches files edited in place
     under an unchanged version and lockfile."""
     parts = []
     for rel, p in files:
@@ -11202,7 +11216,7 @@ def _sc_files_stamp(files):
             st = os.stat(p)
         except OSError:
             continue
-        parts.append("%s %d %d" % (rel, st.st_size, st.st_mtime_ns))
+        parts.append("%s %s" % (rel, file_stamp(st)))
     return _sc_tree_digest(parts)
 
 
@@ -13647,8 +13661,7 @@ def _sc_stamp(*paths):
     st = []
     for p in paths:
         try:
-            s = os.stat(p)
-            st.append([s.st_mtime_ns, s.st_size, s.st_ino])
+            st.append(file_stamp(os.stat(p)))
         except OSError:
             st.append(None)
     return st
@@ -39971,14 +39984,15 @@ def _witness_dir_durable(wdir):
     # Round 19: keyed by the directory's IDENTITY, not its path — a directory that was removed and
     # recreated (or replaced) is a new entry in its parent and must be synced again. Device + inode alone
     # can't tell: Linux filesystems hand a freed inode number straight back, so a recreated directory often
-    # has the SAME inode (1.17.3). Its change time always differs, so it is part of the key. Adding a witness
-    # also changes the directory's ctime, which costs one extra parent sync per witness write — rare, and
-    # never less safe.
+    # has the SAME inode (1.17.3). Its change time tells them apart once it is settled, so it is part of the
+    # key, and a directory changed a moment ago is not remembered as synced. Adding a witness also changes the
+    # directory's ctime, which costs one extra parent sync per witness write — rare, and never less safe.
     key = (wdir, info.st_dev, info.st_ino, info.st_ctime_ns)
     if key in _WITNESS_DIR_SYNCED:
         return True
     if _fsync_dir(wdir):                       # syncs dirname(wdir) — the temp dir holding the entry
-        _WITNESS_DIR_SYNCED.add(key)
+        if not file_unsettled(info):
+            _WITNESS_DIR_SYNCED.add(key)
         return True
     return False
 

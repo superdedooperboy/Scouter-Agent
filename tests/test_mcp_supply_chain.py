@@ -857,9 +857,10 @@ class Phase2Checker(Base):
     def test_an_unchanged_server_is_not_rescanned(self):
         npx_pkg(self.home, "calc-mcp", "1.0.0", {"index.js": CLEAN_JS})
         sc = self.sc(lookups=False)
-        sc.process([(self.rec("calc"), self.SDEF)], self.home)
-        with mock.patch.object(agent, "sc_scan_package") as spy:
+        with mock.patch.object(agent, "FILE_SETTLE_NS", 0):                # as if its files weren't brand new
             sc.process([(self.rec("calc"), self.SDEF)], self.home)
+            with mock.patch.object(agent, "sc_scan_package") as spy:
+                sc.process([(self.rec("calc"), self.SDEF)], self.home)
         spy.assert_not_called()
 
     def test_a_tight_budget_carries_dependencies_to_the_next_pass(self):

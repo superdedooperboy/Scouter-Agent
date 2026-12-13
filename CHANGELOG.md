@@ -500,6 +500,10 @@ agents, versioned independently.
   stepping down from Counter-Offensive to Defensive, now cancels what had been chosen before. An AI review cut short
   by such a switch is done again instead of being skipped. The same holds for MCP pins and quarantines that a policy
   pass had already planned.
+- **An edited package file can't pass as unchanged.** Both agents; the package checks are new in 1.18, never released.
+  They compared size and modification time, so an edit that put both back wasn't scanned. The change time now counts
+  too, and a file changed in the last two seconds is always read again, because Linux can give two quick changes the
+  same time. The update safety record follows the same rule.
 - **The circuit breaker's limit holds for both automatic stages together.** Both agents. When an alert response and
   the AI stage acted at the same moment, each could take the last slot, so one action more than the limit went through.
   And a pause that one of them had already decided on can no longer undo your choice to switch the stage back on.

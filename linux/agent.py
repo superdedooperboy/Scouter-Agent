@@ -951,7 +951,7 @@ BUILTIN_RULES = [
     _b("b-pam-module-drop", "PAM module written outside package management (PAM backdoor)", "critical",
        "T1556.003",
        [_c("path", "regex", r"/lib(64)?/security/.*\.so$"),
-        _c("path", "regex", r"(?i)/(tmp|dev/shm|var/tmp|home)/")], match="any", nt="file",
+        _c("path", "regex", r"(?i)/(tmp|dev/shm|var/tmp|home)/(.*/)?pam_[^/]*\.so$")], match="any", nt="file",
        depth_override=3),
     _b("b-qlnx-credlog", "Hidden credential log in /var/log (.ICE-unix pattern)", "critical", "T1552.001",
        [_c("path", "regex", r"^/var/log/\.[A-Za-z0-9_-]+")], nt="file", depth_override=3),
@@ -42204,7 +42204,7 @@ def main():
                           accounts=accounts, posture=posture, shellhist=shellhist,
                           rules=rules, sqldet=sqldet, vr=vr, responder=responder,
                           lifecycle=lifecycle, ai=ai, suppressions=suppressions, incidents=incidents,
-                          attack=attack, exporter=exporter, realtime=realtime, ntfy=ntfy,
+                          attack=attack, exporter=exporter, realtime=realtime, ntfy=ntfy, decoys=decoys,
                           provenance=provenance, webshell=webshell, ialog=ialog,
                           aisurf=aisurf, ai_audit=ai_audit, dns=dns, shirudo=shirudo, accepted=accepted, pqc=pqc)
     pqc.start()

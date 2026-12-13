@@ -2489,7 +2489,7 @@
     {
      "field": "path",
      "op": "regex",
-     "value": "(?i)/(tmp|dev/shm|var/tmp|home)/"
+     "value": "(?i)/(tmp|dev/shm|var/tmp|home)/(.*/)?pam_[^/]*\\.so$"
     }
    ],
    "depth_override": 3,

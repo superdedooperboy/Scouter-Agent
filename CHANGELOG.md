@@ -463,6 +463,12 @@ agents, versioned independently.
 
 ### Fixed
 
+- **Decoys work on Linux.** Linux; since decoys were introduced. They were planted, but the part that reports on them
+  was never connected: using one raised no alert, the console and a managing server showed them as disabled, and the
+  decoys themselves could be listed as suspicious files.
+- **Ordinary files are no longer called a PAM backdoor.** Linux. A built-in rule marked any flagged file under
+  `/home`, `/tmp` or `/dev/shm` as critical. It now takes a PAM module (`pam_*.so`) there, or any library in the
+  system's PAM folder.
 - **An installed Linux service can be updated by a managing server again.** Linux; broken since 1.17.1, when the
   two agents moved into one repository. The service was installed as three copied files, and every update was
   refused with "not a git checkout". It now has its own clone in `/opt/scouter/src`, which signed updates are

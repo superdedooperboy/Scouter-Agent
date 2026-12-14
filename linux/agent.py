@@ -17907,8 +17907,7 @@ def cyberchef_file(entry, rel=""):
     file, it serves only what each of them could read (a hard link, or a link as the folder, gets no further)."""
     folder = os.path.dirname(os.path.abspath(entry))
     base = os.path.realpath(folder)
-    name = rel or os.path.basename(entry)
-    real = os.path.realpath(os.path.join(base, name))
+    real = os.path.realpath(os.path.join(base, rel or os.path.basename(entry)))
     if not real.startswith(base + os.sep):
         return None
     try:
@@ -17918,7 +17917,7 @@ def cyberchef_file(entry, rel=""):
             if not stat.S_ISREG(st.st_mode):
                 return None
             if os.geteuid() == 0:
-                if any(home_hides(real, st, uid=u) for u in _path_controllers(os.path.join(folder, name))):
+                if any(home_hides(real, st, uid=u) for u in _path_controllers(folder) | _path_controllers(real)):
                     return None
             return real, f.read()
     except (OSError, ValueError):

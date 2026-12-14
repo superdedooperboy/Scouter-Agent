@@ -1,0 +1,6 @@
+# The tests create unsafe files, weak hashes and fake secrets on purpose, so scanning them only buries
+# findings about the agents themselves.
+name: Scouter
+paths-ignore:
+  - tests
+  - linux/tests

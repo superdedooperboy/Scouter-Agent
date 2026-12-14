@@ -27,7 +27,7 @@ Scouter is a lightweight, dependency-free (pure Python 3 standard library) EDR/X
 **macOS and Linux**. It runs on the host you're watching: a local, read-only sensor that snapshots
 the live system, scores findings with heuristics tagged to MITRE ATT&CK techniques, and draws
 everything as an interactive, real-time graph of processes, their network connections and the jobs
-that persist them. A web console on `127.0.0.1` holds the alert queue, investigations, hunting,
+that persist them. A web console on `localhost` holds the alert queue, investigations, hunting,
 threat intelligence and opt-in, reversible response.
 
 Think of it as a magnifying glass for "what is running on this host right now, what is it talking to,
@@ -86,8 +86,9 @@ cd scouter/linux
 sudo python3 agent.py
 ```
 
-Your browser opens to `http://127.0.0.1:8787/`. The header shows whether you're running with full
-visibility. Press Ctrl-C to stop the agent.
+Your browser opens to `http://localhost:8787/` and asks for a one-time code, which the terminal shows. The
+header shows whether you're running with full visibility. Press Ctrl-C to stop the agent.
+→ [Signing in](docs/installation.md#signing-in-to-the-console)
 
 ### Run it as a background service (recommended)
 
@@ -96,6 +97,7 @@ starts at boot and restarts itself if it stops.
 
 ```bash
 sudo python3 agent.py --install-service     # launchd on macOS, systemd on Linux
+sudo scouter                                # a one-time code for signing in to the console
 sudo python3 agent.py --service-status      # running? is any sensor still limited?
 sudo python3 agent.py --uninstall-service   # data is kept (--purge deletes it)
 ```
@@ -134,7 +136,7 @@ The agent checks GitHub for newer releases on launch (read-only; `--no-update-ch
 
 | Guide | What's in it |
 |---|---|
-| [Installation & options](docs/installation.md) | The background service, MDM deployment, every option, files, updates |
+| [Installation & options](docs/installation.md) | The background service, signing in, MDM deployment, every option, files, updates |
 | [What Scouter collects](docs/collection.md) | Every sensor and its source, on macOS and Linux |
 | [Detection & scoring](docs/detection.md) | Scoring, built-in ATT&CK detections, custom rules, auto-triage, suppression |
 | [Threat intelligence & enrichment](docs/threat-intelligence.md) | VirusTotal, IOC feeds, geo/ASN, the Threat Intelligence views, the Threat Group Graph |
@@ -157,8 +159,9 @@ links each one to its new home.
 - **Read-only by default.** In Scouting mode (the default) Scouter only runs read-only inspection
   tools and reads files. Response actions run only after you arm Defensive or Counter-Offensive mode,
   and `--no-response` locks them off.
-- **Local by default.** The console binds to `127.0.0.1`, telemetry stays on the host, and the
-  control plane is protected against CSRF and DNS rebinding from your own browser.
+- **Local by default.** The console only answers on this computer, and only after you sign in with a
+  one-time code that needs administrator rights. Web pages and other programs can't use it. Telemetry
+  stays on the host.
 - **You control what leaves.** Anything that sends host data off the machine is off until you
   configure it: VirusTotal (hashes and public IPs, never file contents), AI models, alert export and
   reporting to a managing server. Threat-intel feeds, vulnerability data and the update check are on

@@ -2,7 +2,13 @@
 
 [← Back to the README](../README.md) · [All guides](README.md)
 
-Finding your way around the web console: tab groups, the graph, metrics, incident correlation and the ATT&CK coverage matrix.
+Finding your way around the web console: signing in, tab groups, the graph, metrics, incident correlation and the ATT&CK coverage matrix.
+
+## Signing in
+
+The console asks for a one-time code before it shows anything: run the command on the page (usually `sudo scouter`) and
+type the code it prints. Viewing lasts 7 days in that browser. Changes ask for a new code after the page is opened, or
+after 15 minutes without one. **Sign out** is in the header. → [The details](installation.md#signing-in-to-the-console)
 
 ## Tab groups
 
@@ -154,7 +160,7 @@ technique or group, or running a scoped Hunt query for a history hit.
   to the node. Your choice is remembered between sessions; the first scan after loading is a
   baseline so you aren't flooded on startup, and a burst of >3 new items is coalesced into a
   single summary. **Clicking a notification — browser or native — opens Scouter and jumps
-  straight to that alert's details** (it works for closed/historical alerts too, not just live
+  straight to that alert's details**, after you sign in if you need to (it works for closed/historical alerts too, not just live
   nodes).
   - Deliver via lets you choose macOS notification (native), Browser, or Both.
     The default macOS path posts a real Notification Center banner *through the agent*

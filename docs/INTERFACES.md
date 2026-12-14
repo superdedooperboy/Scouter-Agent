@@ -25,7 +25,8 @@ Because the help text is generated from the argument parser, it never drifts fro
 most common options are also documented, with defaults and descriptions, in the **Options** table of
 the [installation guide](installation.md#options). The main groups:
 
-- **Serving** — `--port N` (localhost only), `--no-open` (don't open a browser), and the
+- **Serving** — `--port N` (localhost only), `--sign-in` (show a one-time code for the console), `--no-sign-in` (not
+  as root), `--watch-interval N`, `--no-open` (don't open a browser), and the
   service-management actions `--install-service` / `--restart-service` / `--uninstall-service`.
 - **Sensor scope** — e.g. `--no-esf` (disable real-time Endpoint Security events), interval and
   collector toggles.
@@ -57,7 +58,8 @@ ATT&CK coverage matrix, AI Surface, response controls, and configuration are all
 
 Its use is documented throughout the README — start at
 [Using the visualizer](console.md#using-the-visualizer), with a feature-by-feature walk-through in
-the sections that follow it. The console is read-only by default; state-changing actions
+the sections that follow it. It asks for a one-time code first:
+[Signing in](installation.md#signing-in-to-the-console). The console is read-only by default; state-changing actions
 (triage, containment, configuration) are gated and audited.
 
 ## 3. Integration outputs (machine-readable output)
@@ -79,6 +81,8 @@ The agent's `/api/*` HTTP endpoints exist to serve its own bundled console (the 
 loaded from `/`). They are an **internal interface**, versioned together with the console that
 consumes them, and are **not** a supported third-party API — their shapes may change between
 releases without notice. Integrators should use the documented **integration outputs** above
-(alert export, chat webhooks) rather than calling `/api/*` directly. When an agent is Mesh-managed,
+(alert export, chat webhooks) rather than calling `/api/*` directly. Every endpoint except `/api/health` answers 401
+without a console session, and unattended scripts can't get one; without a session `/api/health` only says that the
+agent is up, which version it is and whether it has full visibility. When an agent is Mesh-managed,
 write access to these endpoints is additionally restricted to a whitelist and gated by the Mesh
 authority / break-glass model described in [SECURITY.md](../SECURITY.md).

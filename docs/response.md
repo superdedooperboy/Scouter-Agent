@@ -116,13 +116,16 @@ the reversible, high-confidence steps only — it can *never* auto-kill or auto-
 plan steps stay manual + confirmed):
 
 - Off *(default)* — no automation.
-- Dry-run — every snapshot, logs what it _would_ do (reversible + high-confidence, deduped per
+- Dry-run — at every check of the machine, logs what it _would_ do (reversible + high-confidence, deduped per
   artifact) to `response-audit.log` (`would-…`) and a review feed in the mode panel — never acts.
   Run this first to watch the would-be decisions against ground truth and judge precision before
   trusting any autonomy. The mode pill shows a `⊘dry` marker.
 - Live — actually performs the recommended reversible containment automatically (suspend /
   block-IP / quarantine / disable), then fires a notification and lands it in the Containment ledger
   with Undo. The mode pill shows a red `⚡live` marker, and each action is logged (`auto-act`).
+
+Both work without the console being open: the agent checks the machine every few seconds while a page is open, and at
+least every 30 seconds otherwise (`--watch-interval`).
 
 Live is wrapped in deliberate safety:
 
@@ -145,14 +148,17 @@ disabled entirely under `--no-response`.
 Beyond the deterministic auto-response, you can put your AI fully in the loop so it isn't just
 advisory. The model runs as a second stage: the deterministic policy acts first (fast), then —
 on its own worker thread, off the snapshot path — the AI reviews each alert and may take an
-additional reversible action, or undo a deterministic containment it judges a false positive.
+additional reversible action. If it judges a containment a false positive it can suggest undoing it, but that stays
+your decision.
 It has the same three levels (Off / Dry-run / Live) in the mode panel, gated behind an armed mode
 + a reachable model + a typed `LIVE` confirm, and bounded by the same circuit breaker.
 
 Safety is structural, not just policy:
 
 - Reversible-only, always. The AI can `concur`, `act` (apply the one proposed reversible action),
-  `undo` (release an existing containment), or `hold` — and nothing else. It can never kill or delete.
+  `undo` (suggest releasing an existing containment), or `hold` — and nothing else. It can never kill or delete.
+- It can't release anything. An alert contains text that the program it is about can write, so a suggested undo
+  changes nothing in any mode. In Live it sends you a notification, and the decision feed shows an Undo button.
 - The AI never names an action or target. Those are computed deterministically and handed to it as
   a fixed menu; its reply is parsed as strict JSON and any deviation fails safe to `hold`. So
   attacker-controlled telemetry (process names, command lines) can't widen what executes — this is the

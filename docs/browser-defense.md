@@ -52,12 +52,13 @@ The extension's source, loading instructions and privacy notes are in [`extensio
 Paired, the extension's warnings gain a threat-intel verdict from the agent's feeds, and a
 one-click, reversible block that protects the whole machine rather than just the browser.
 
-1. Open `http://127.0.0.1:8787/api/ext/pair-info` (use your agent's port) to see the agent URL and
-   pairing token.
+1. Open `http://localhost:8787/#pair` (use your agent's port) and [sign in](installation.md#signing-in-to-the-console)
+   if it asks, to see the agent URL and pairing token. The older `/api/ext/pair-info` address leads there too.
 2. Paste both into the extension's **Options**, click **Save**, then **Test connection**.
 
 The bridge accepts only loopback requests carrying the extension's own token, which a web page can't
-read or forge. `--no-browser-ext` turns the bridge off. The block button follows the same rules as the
+read or forge. `--no-browser-ext` turns the bridge off. **After updating from 1.18.1 or earlier, pair once more:** the
+old token is replaced, because any program on the computer could have read it. The block button follows the same rules as the
 console: it does nothing with `--no-response`, or while a managing server is in charge of the machine.
 
 A verdict blocks on its own only when the agent is armed and a feed lists that site or address itself. One

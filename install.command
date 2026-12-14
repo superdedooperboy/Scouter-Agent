@@ -69,7 +69,7 @@ if [ "$(uname)" = "Darwin" ] && [ -f "$DIR/agent.py" ]; then
     echo "Recommended: install Scouter as a background service."
     echo "  • runs as root, so every sensor has full visibility"
     echo "  • starts automatically at boot, and restarts itself if it ever stops"
-    echo "  • nothing to keep open — just type 'scouter' or visit http://127.0.0.1:8787/"
+    echo "  • nothing to keep open — just type 'scouter' or visit http://localhost:8787/"
     printf "Install the background service now? (asks for your password) [Y/n] "
   fi
   read -r ans
@@ -78,6 +78,12 @@ if [ "$(uname)" = "Darwin" ] && [ -f "$DIR/agent.py" ]; then
     *) sudo python3 "$DIR/agent.py" --install-service || echo "  ✗ the service install did not finish — see the messages above." ;;
   esac
   echo
+fi
+
+# --- the service installer adds its own 'scouter' command, which runs the root-owned copy ---
+if grep -qs "Written by Scouter's --install-service" /usr/local/bin/scouter; then
+  echo "  ✓ 'scouter' opens the console, and 'sudo scouter' shows a sign-in code for it."
+  exit 0
 fi
 
 # --- already installed? ---

@@ -28,7 +28,8 @@ account is required.
 ## Pairing with the Scouter agent (optional)
 
 1. In the agent, open `<agent URL>/api/ext/pair-info` in your browser
-   (e.g. `http://127.0.0.1:7777/api/ext/pair-info`) to see the agent URL + a one-time pairing token.
+   (e.g. `http://127.0.0.1:8787/api/ext/pair-info`) and sign in to the console if it asks, to see the agent URL + the
+   pairing token. Agents up to 1.18.1 don't ask; updating one means pairing again.
 2. Open the extension's **Options**, paste both, click **Save**, then **Test connection**.
 3. The token is a persistent secret stored on your device; a web page can't reach these endpoints
    (loopback `Host` check + the unguessable `X-Scouter-Ext-Token` + the CORS-preflight barrier).

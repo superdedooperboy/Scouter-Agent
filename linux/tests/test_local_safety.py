@@ -49,7 +49,7 @@ class Shared(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 s = f.read()
             texts.append([s[s.index("# >>> " + n):s.index("# <<< " + n)]
-                          for n in ("local safety", "ai prompt minimization")])
+                          for n in ("local safety", "console sign-in", "ai prompt minimization")])
         self.assertEqual(texts[0], texts[1])
 
 
@@ -127,7 +127,7 @@ class Console(Temp):
                             ("Content-Length: %d" % (agent.HTTP_MAX_BODY + 1), 413),
                             ("Content-Length: 99999999999999999999999999", 400)):
             self.assertIn(" %d " % code, self.raw(head % extra), extra)
-        self.assertIn(" 403 ", self.raw(head % "Content-Length: 0"))                 # reached the token check
+        self.assertIn(" 401 ", self.raw(head % "Content-Length: 0"))                 # reached the sign-in check
 
     def test_connections_are_limited_and_given_back(self):
         with mock.patch.object(agent, "HTTP_MAX_ACTIVE", 4):
@@ -145,7 +145,7 @@ class Console(Temp):
         for s in held:
             s.close()
         self.assertTrue(until(lambda: srv._slots._value == 4))
-        self.assertEqual(self.ask("GET", "/api/ext/pair-info")[0], 200)
+        self.assertEqual(self.ask("GET", "/api/health")[0], 200)
 
     def test_a_silent_connection_is_closed(self):
         self.assertEqual(self.srv.RequestHandlerClass.timeout, agent.HTTP_SOCKET_TIMEOUT)
@@ -223,11 +223,13 @@ class Console(Temp):
         self.assertTrue(real._kill(p.pid, agent.proc_identity(p.pid)))
 
     def test_a_managed_console_cannot_empty_the_lookup_queue(self):
-        tok = self.cache.csrf_token
-        self.assertEqual(self.ask("POST", "/api/vt-queue?action=cancel-all", headers={"X-Scouter-Token": tok})[0], 200)
+        auth = self.cache.console_auth
+        keys = auth.sign_in(auth.new_code())
+        signed = {"X-Scouter-View": keys["view"], "X-Scouter-Control": keys["control"]}
+        self.assertEqual(self.ask("POST", "/api/vt-queue?action=cancel-all", headers=signed)[0], 200)
         self.resp.remote_enabled = True
         with mock.patch.object(agent, "breakglass_grant", lambda: None):
-            st, raw = self.ask("POST", "/api/vt-queue?action=cancel-all", headers={"X-Scouter-Token": tok})
+            st, raw = self.ask("POST", "/api/vt-queue?action=cancel-all", headers=signed)
         self.assertEqual((st, self.vt.cancelled), (403, 1), raw)
         with open(os.path.join(AGENT_DIR, "index.html"), encoding="utf-8") as f:
             page = f.read()

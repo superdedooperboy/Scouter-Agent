@@ -8,14 +8,35 @@ agents, versioned independently.
 
 ### Before you upgrade
 
+- **The console now asks you to sign in.** Run `sudo scouter`, or the command the page shows, and type the one-time
+  code. There is nothing to set up first, also when a managing server installs the update.
+  → [Signing in](docs/installation.md#signing-in-to-the-console)
+- **The console's address is now `http://localhost:8787/`.** The old one sends you there. Settings your browser kept for
+  the old address, such as the theme and desktop alerts, have to be chosen again.
+- **Pair the browser extension again.** Its old token is replaced, because any program on the computer could read it.
 - **If you started Scouter with `--mesh-token <token>`, replace that token on the managing server.** It was visible
   to every user of that computer while the agent ran. An installed service keeps the token in a protected file
   instead, but the command that installed it may still be in shell history and in the system's `sudo` log.
 - **Update the managing server first.** It has to pass on when a process started, so the agent can be sure it acts
   on the right one.
 
+### Added
+
+- **Signing in to the console.** Both agents. Viewing lasts 7 days in your browser; changes need a new code after the
+  page is opened, or after 15 minutes without one. **Sign out** is in the header, and every sign-in is in the audit
+  log. New options: `--sign-in` and, for an agent that doesn't run as root, `--no-sign-in`. `--break-glass` also
+  prints a code.
+- **Scouter keeps watching with the console closed.** Both agents. Without a managing server, the agent only checked
+  the machine while a console page was open, so automatic response, alert export and chat alerts stopped when you closed
+  it. Now it checks at least every 30 seconds. `--watch-interval` changes that.
+- **A `scouter` command on Linux**, added by the service installer. On macOS the installer now adds one that runs the
+  service's own protected copy.
+
 ### Fixed
 
+- **Security: Any program on the computer could use the console.** Both agents. Without a password, and as any user,
+  it could read everything the agent had recorded. On a machine without a managing server it could also change
+  settings and, when the agent runs as root, act as root. The console now needs a sign-in.
 - **Security: The Linux console answered requests made under another name.** A web page could use DNS rebinding to
   read the console's data. Changes were already refused. macOS was not affected.
 - **Security: Any local program could exhaust the agent.** Both agents. Console requests now have a size limit, a time
@@ -36,6 +57,10 @@ agents, versioned independently.
 
 ### Changed
 
+- **The AI can only suggest undoing a containment.** Both agents. It used to undo one itself in Live mode, and the
+  alert it judged could contain text written by the very program that was contained. You get a notification and an
+  Undo button instead.
+- **A local CyberChef opens at `127.0.0.1`**, apart from the console, so nothing in it can reach the console.
 - **The Linux installer refuses a Python that a group with members can change**, because the service runs it as root.
   On macOS the admin group stays a warning: that is how python.org installs Python.
 - **`--mesh-token -` asks for the token**, so it never shows in `ps` or in your shell history.

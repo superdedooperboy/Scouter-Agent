@@ -316,18 +316,23 @@ class Breaker(Base):
         self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
         self.assertEqual(len(self.audited("auto-breaker-trip")), 1)
 
-    def test_an_ai_undo_takes_a_slot_too(self):
-        contained, rule = self.alert("contained"), self.alert("rule")
+    def test_an_ai_undo_is_only_a_suggestion(self):
+        contained = self.alert("contained")
         self.assertTrue(self.r.act("quarantine", contained["rec"]["target"], confirm=True)["ok"])
         token = next(iter(self.r.ledger))
-        self.go_live(self.r.BREAKER_MAX - 1)
+        self.go_live(0)
         self.decide("undo")
-        with self.meet(), mock.patch.object(self.r, "_active_token_for_node", lambda n: token):
-            self.both(lambda: self.r.auto_evaluate([dict(rule, severity="info")]),
-                      lambda: self.r._process_ai_job(contained))
-        self.assertEqual(self.there(contained), self.there(rule))      # one of them: released, or the other taken
-        self.assertEqual(len(self.r._auto_acts), self.r.BREAKER_MAX)
-        self.assertEqual((self.r.auto_mode, self.r.ai_auto), ("dry-run", "dry-run"))
+        with mock.patch.object(self.r, "_active_token_for_node", lambda n: token):
+            self.r._process_ai_job(contained)
+        self.assertFalse(self.there(contained))                         # still contained
+        self.assertEqual((list(self.r.ledger), len(self.r._auto_acts)), ([token], 0))
+        last = self.r.auto_log[-1]
+        self.assertEqual((last["decision"], last["action"], last["executed"], last["suggest_undo"]),
+                         ("suggests undo", None, False, token))
+        self.assertEqual(self.audited("ai-review"), ["suggests undo"])
+        self.assertIn("your decision", " ".join(self.notes))
+        self.assertTrue(self.r.undo(token)["ok"])                       # the operator's own undo
+        self.assertTrue(self.there(contained))
 
     def trip_then_enable(self, ai):
         """What happens meanwhile: the AI stage meets the full window, then the operator switches rules on again."""

@@ -68,6 +68,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import ssl
 import stat
@@ -2087,6 +2088,478 @@ def mesh_unprotected(url, insecure=False):
                 "mesh. Turn off Skip TLS Verification once the mesh has a certificate this host trusts.")
     return ""
 # <<< local safety
+
+
+# >>> console sign-in (identical in agent.py and linux/agent.py; checked by the tests)
+# Any program on this computer can open a connection to the console, so being local proves nothing. Reading needs a
+# "view" key and changing anything also needs a "control" key. Both come from a one-time code that only root (or, for
+# an agent that isn't root, the same user) can ask the running agent for: sudo python3 agent.py --sign-in.
+CONSOLE_VIEW_SECS = 7 * 86400         # how long the browser may read before another code is needed
+CONSOLE_CONTROL_SECS = 15 * 60        # how long after the last change the open page may make another
+CONSOLE_CODE_SECS = 120
+CONSOLE_CODE_MAX_SECS = 600
+CONSOLE_CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"          # nothing that reads like another character
+CONSOLE_CODE_LEN = 8
+CONSOLE_WRONG_ALERT = 5               # wrong codes within CONSOLE_WRONG_SECS that raise an alert
+CONSOLE_WRONG_SECS = 600
+CONSOLE_SESSIONS = 32
+
+
+def console_url(port, v6_ok=True):
+    """The console's address. Passkeys and the browser's own storage belong to a name, so it is always `localhost`,
+    unless another program holds that name's IPv6 address and would receive what is typed there."""
+    return "http://%s:%d/" % ("localhost" if v6_ok else "127.0.0.1", int(port))
+
+
+def console_key_dir(home=None):
+    """Where the running agent leaves the key that asks it for a code; only its own user can read it."""
+    if home is None and os.geteuid() == 0:
+        return "/var/run/scouter"
+    return os.path.join(home or os.path.expanduser("~"), ".scouter", "run")
+
+
+def console_key_write(port, key, folder=None):
+    folder = folder or console_key_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise OSError("%s belongs to another user" % folder)
+    os.chmod(folder, 0o700)
+    path = os.path.join(folder, "console-%d.json" % int(port))
+    tmp = "%s.%s" % (path, secrets.token_hex(6))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"key": key, "pid": os.getpid()}, f)
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+        raise
+    return path
+
+
+def console_key_read(port, folder, uid):
+    """The key in `folder` if it is a private file of `uid`'s, else ""."""
+    try:
+        fd = os.open(os.path.join(folder, "console-%d.json" % int(port)),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077 or st.st_size > 4096:
+            return ""
+        return str((json.loads(os.read(fd, 4096).decode("utf-8")) or {}).get("key") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    finally:
+        os.close(fd)
+
+
+def console_key_clear(folder):
+    """Remove the keys of agents that no longer run, and the folder if that was all."""
+    try:
+        for name in os.listdir(folder):
+            m = re.fullmatch(r"console-(\d+)\.json", name)
+            with open(os.path.join(folder, name)) as f:
+                pid = int((json.load(f) or {}).get("pid") or 0) if m else 0
+            try:
+                if pid > 0:
+                    os.kill(pid, 0)
+            except ProcessLookupError:
+                os.unlink(os.path.join(folder, name))
+        os.rmdir(folder)
+    except (OSError, ValueError, AttributeError):
+        pass                                          # an agent started by hand still uses it
+
+
+def console_keys(port):
+    """The keys this user may use for the agent on `port`: The root service's, the user's behind sudo, its own."""
+    places = []
+    if os.geteuid() == 0:
+        places.append((console_key_dir(), 0))
+        try:
+            pw = pwd.getpwnam(os.environ.get("SUDO_USER") or "")
+            places.append((console_key_dir(pw.pw_dir), pw.pw_uid))
+        except KeyError:
+            pass
+    else:
+        places.append((console_key_dir(), os.geteuid()))
+    return [k for k in (console_key_read(port, folder, uid) for folder, uid in places) if k]
+
+
+def console_local(port, path, body=None, key="", timeout=5):
+    """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered."""
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (int(port), path),
+                                 data=None if body is None else json.dumps(body).encode("utf-8"),
+                                 headers={"X-Scouter-Key": key, "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # never through a proxy: it carries the key
+    try:
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                status, raw = r.status, r.read(8 * 1024 * 1024)
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read(65536)
+        d = json.loads(raw.decode("utf-8", "replace"))
+        return status, d if isinstance(d, dict) else {}
+    except Exception as e:  # noqa: BLE001 - nothing there, or something that isn't Scouter
+        return None, str(e)[:120]
+
+
+def console_new_code(port, seconds=CONSOLE_CODE_SECS):
+    """(code, the address to type it at) from the running agent, or ("", why not)."""
+    who = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+    for key in console_keys(port):
+        status, d = console_local(port, "/api/signin/code", {"by": who, "seconds": seconds}, key)
+        code, url = str(d.get("code")), str(d.get("url"))
+        if status == 200 and re.fullmatch("[%s-]{9}" % CONSOLE_CODE_CHARS, code) and url in (
+                console_url(port), console_url(port, False)):                  # it ends up in a root terminal
+            return code, url
+    status, d = console_local(port, "/api/health")
+    if status is None:
+        return "", "Scouter isn't answering on port %d. Is it running?" % int(port)
+    if os.geteuid() != 0:
+        return "", "Scouter runs as another user here, so this needs administrator rights:  sudo %s" % (
+            _console_command_line(port))
+    return "", "The Scouter on port %d (version %s) doesn't give out sign-in codes. Restart or update it." % (
+        int(port), d.get("version") or "unknown")
+
+
+def _console_command_line(port):
+    return "python3 %s --sign-in%s" % (shlex.quote(os.path.abspath(__file__)),
+                                       "" if int(port) == 8787 else " --port %d" % int(port))
+
+
+def console_code_text(code, url, seconds=CONSOLE_CODE_SECS):
+    return "\n  Sign-in code:  %s\n\n  Type it at %s within %d minutes. It works once.\n" % (
+        code, url, seconds // 60)
+
+
+def console_sign_in_main(port):
+    code, where = console_new_code(port)
+    print(console_code_text(code, where) if code else where)
+    return 0 if code else 1
+
+
+def console_commands(port):
+    """What to type for a code, best first. A `scouter` command is only named if it knows how to ask for one."""
+    sudo = "sudo " if os.geteuid() == 0 else ""
+    out = [sudo + _console_command_line(port)]
+    if sudo and _console_command_ours(CONSOLE_COMMAND) and os.lstat(CONSOLE_COMMAND).st_uid == 0:
+        out.insert(0, "sudo scouter")
+    return out
+
+
+CONSOLE_COMMAND = "/usr/local/bin/scouter"
+CONSOLE_COMMAND_MARK = "# Written by Scouter's --install-service"
+
+
+def _console_command_ours(path):
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return CONSOLE_COMMAND_MARK in f.read(4096)
+    except OSError:
+        return False
+
+
+def console_command_install(python, script, port, opener="", path=CONSOLE_COMMAND, uid=0):
+    """Give a root service a `scouter` command that runs the service's own copy, which only root can change. Returns
+    what was done. Leaves somebody else's `scouter` alone, and a folder where others could swap the command."""
+    old_link = os.path.islink(path) and os.path.basename(os.readlink(path)) == "Launch Mac Scouter.command"
+    if os.path.lexists(path) and not (old_link or _console_command_ours(path)):
+        return "not added: %s is another program" % path
+    folder = os.path.dirname(path)
+    try:
+        os.makedirs(folder, mode=0o755, exist_ok=True)
+        st = os.stat(folder)
+        if st.st_uid != uid or st.st_mode & 0o002 or (st.st_mode & 0o020 and group_writers(st.st_gid)):
+            return "not added: other users can change %s" % folder
+        text = ("#!/bin/sh\n%s\nrun() { exec %s %s \"$@\"; }\n[ $# -gt 0 ] && run \"$@\"\n"
+                "[ \"$(id -u)\" = 0 ] && run --sign-in --port %d\n"
+                "echo \"Scouter: %s\"\necho \"For a sign-in code:  sudo scouter\"\n%s" % (
+                    CONSOLE_COMMAND_MARK, shlex.quote(python), shlex.quote(script), int(port), console_url(port),
+                    "%s %s\n" % (opener, console_url(port)) if opener else ""))
+        tmp = "%s.%s" % (path, secrets.token_hex(6))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except OSError as e:
+        return "not added: %s" % e
+    return path
+
+
+def console_command_remove(path=CONSOLE_COMMAND):
+    if _console_command_ours(path):
+        try:
+            os.unlink(path)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+class ConsoleAuth:
+    """The codes and keys, in memory only: a restart ends every session."""
+
+    def __init__(self, port=8787, enforce=True, audit=None, alert=None, clock=time.time):
+        self.port, self.enforce, self.clock = int(port), enforce, clock
+        self.audit, self.alert = audit or (lambda *a: None), alert or (lambda text: None)
+        self.key = secrets.token_urlsafe(32)          # asks for codes and reads status; handed out by console_key_write
+        self.v6_ok = True
+        self.commands = None
+        self.lock = threading.Lock()
+        self._code = None                             # [from, until, digest, by]
+        self._view, self._control = {}, {}            # digest: [from, until, by]   digest: [from, until, view digest]
+        self._wrong, self._alerted = [], 0.0
+        self._open = None                             # the page's own keys, with --no-sign-in
+
+    @staticmethod
+    def _digest(text):
+        return hashlib.sha256(str(text or "").encode("utf-8", "surrogateescape")).hexdigest()
+
+    def _live(self, entry):
+        return bool(entry) and entry[0] - 5 <= self.clock() < entry[1]         # also over if the clock was set back
+
+    def is_key(self, text):
+        return secrets.compare_digest(self._digest(text), self._digest(self.key))
+
+    def new_code(self, by="", seconds=CONSOLE_CODE_SECS):
+        code = "".join(secrets.choice(CONSOLE_CODE_CHARS) for _ in range(CONSOLE_CODE_LEN))
+        now, seconds = self.clock(), max(10, min(int(seconds), CONSOLE_CODE_MAX_SECS))
+        with self.lock:
+            self._code = [now, now + seconds, self._digest(code), str(by or "")[:64]]
+        self.audit("console-code", {"by": str(by or "")[:64]}, "ok")
+        return code[:4] + "-" + code[4:]
+
+    def sign_in(self, text, view=""):
+        """{"view", "control"} for the right code, else None. Wrong codes are answered one at a time and slowly, and
+        never shut out the right one: otherwise any program could keep the operator from signing in."""
+        digest = self._digest("".join(ch for ch in str(text or "")[:64].upper() if ch.isalnum()))
+        with self.lock:
+            code, now = self._code, self.clock()
+            if self._live(code) and secrets.compare_digest(digest, code[2]):
+                self._code, by = None, code[3]
+                vd = self._digest(view)
+                if not (view and self._live(self._view.get(vd))):
+                    view = secrets.token_urlsafe(32)
+                    vd = self._digest(view)
+                self._view[vd] = [now, now + CONSOLE_VIEW_SECS, by]
+                for old in sorted(self._view, key=lambda d: self._view[d][0])[:-CONSOLE_SESSIONS]:
+                    self._drop(old)
+                control = secrets.token_urlsafe(32)
+                self._control = {d: c for d, c in self._control.items() if self._live(c)}
+                self._control[self._digest(control)] = [now, now + CONSOLE_CONTROL_SECS, vd]
+                wrong = None
+            else:
+                time.sleep(0.01)
+                self._wrong = [t for t in self._wrong if 0 <= now - t < CONSOLE_WRONG_SECS][-CONSOLE_WRONG_ALERT:] + [now]
+                wrong = len(self._wrong)
+                tell = wrong >= CONSOLE_WRONG_ALERT and not 0 <= now - self._alerted < CONSOLE_WRONG_SECS
+                if tell:
+                    self._alerted = now
+        if wrong is None:
+            self.audit("console-signin", {"by": by}, "ok")
+            return {"view": view, "control": control}
+        if tell:
+            self.audit("console-signin", {"wrong_codes": wrong}, "alert: repeated wrong codes")
+            threading.Thread(target=self.alert, daemon=True, args=(
+                "%d wrong sign-in codes were tried on the Scouter console in the last 10 minutes. If that wasn't you, "
+                "a program on this computer may be guessing." % wrong,)).start()
+        elif wrong < CONSOLE_WRONG_ALERT:
+            self.audit("console-signin", {}, "wrong code")
+        return None
+
+    def can_view(self, view):
+        with self.lock:
+            return bool(view) and self._live(self._view.get(self._digest(view)))
+
+    def can_control(self, view, control):
+        """Also starts the 15 minutes again."""
+        with self.lock:
+            vd, c = self._digest(view), self._control.get(self._digest(control)) if control else None
+            if not (self._live(c) and c[2] == vd and self._live(self._view.get(vd))):
+                return False
+            c[0], c[1] = self.clock(), max(c[1], self.clock() + CONSOLE_CONTROL_SECS)
+            return True
+
+    def who(self, view):
+        with self.lock:
+            return (self._view.get(self._digest(view)) or [0, 0, ""])[2]
+
+    def _drop(self, vd):
+        self._view.pop(vd, None)
+        self._control = {d: c for d, c in self._control.items() if c[2] != vd}
+
+    def sign_out(self, view):
+        by = self.who(view)
+        with self.lock:
+            self._drop(self._digest(view))
+        self.audit("console-signout", {"by": by}, "ok")
+
+    def open_keys(self):
+        """For an agent started with --no-sign-in: The page gets keys that work for as long as the agent runs."""
+        with self.lock:
+            if not self._open:
+                self._open = {"view": secrets.token_urlsafe(32), "control": secrets.token_urlsafe(32)}
+                now, view = self.clock(), self._digest(self._open["view"])
+                self._view[view] = [now, float("inf"), "--no-sign-in"]
+                self._control[self._digest(self._open["control"])] = [now, float("inf"), view]
+            return self._open
+
+
+class ConsoleSignIn:
+    """What each request needs, decided in one place before any route runs, so a new route can't be left open."""
+    auth = None                                       # make_handler sets the agent's ConsoleAuth
+    mesh_token = ""                                   # the in-process mesh relay's
+    OPEN_GET = {"/", "/index.html", "/api/signin", "/api/ext/pair-info"}      # the empty page, and ways to it
+    OWN_KEY_GET = {"/api/ext/config"}                                         # checks the extension's own key
+    STATUS_GET = {"/api/health", "/api/sensors"}                              # without a key: only up, and which version
+    VIEW_POST = {"/api/notify"}                                               # plus LOCAL_READS: they change nothing
+
+    def end_headers(self):
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
+    def _relayed(self):
+        return bool(self.mesh_token) and secrets.compare_digest(
+            ConsoleAuth._digest(self.headers.get("X-Scouter-Token")), ConsoleAuth._digest(self.mesh_token))
+
+    def _has_view(self):
+        return self._relayed() or self.auth.can_view(self.headers.get("X-Scouter-View"))
+
+    def _drain(self):
+        """Read the request's body before refusing it: closing with it unread can lose the answer."""
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), 1024 * 1024)
+            while left > 0:
+                got = self.rfile.read(min(left, 65536))
+                if not got:
+                    break
+                left -= len(got)
+        except (OSError, ValueError):
+            pass
+
+    def _need(self, what):
+        """401, with what the page has to ask for: "view" or "control"."""
+        self._drain()
+        body = json.dumps({"ok": False, "signin": what, "error": (
+            "Sign in first." if what == "view" else "Nothing was changed. That needs a new sign-in code.")}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Scouter-Auth", what)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
+    def _may_get(self, path):
+        if path in self.OPEN_GET or path in self.OWN_KEY_GET or path == "/cyberchef" or path.startswith("/cyberchef/"):
+            return True
+        if self._has_view() or self.auth.is_key(self.headers.get("X-Scouter-Key")):
+            return True
+        if path in self.STATUS_GET:
+            priv = "full" if os.geteuid() == 0 else "user"
+            self._send_json({"ok": True, "version": __version__, "privilege": priv, "signed_in": False,
+                             "meta": {"privilege": priv}})
+            return False
+        return self._need("view")
+
+    def _may_control(self, path):
+        if self._relayed() or path in self.VIEW_POST or path in self.LOCAL_READS:
+            return True
+        return (self.auth.can_control(self.headers.get("X-Scouter-View"), self.headers.get("X-Scouter-Control"))
+                or self._need("control"))
+
+    def _local_port(self):
+        """The port the browser used (it may be a tunnel's), from a Host that _host_ok accepted."""
+        tail = (self.headers.get("Host") or "").rsplit("]", 1)[-1].rpartition(":")[2]
+        return int(tail) if tail.isascii() and tail.isdigit() and 0 < int(tail) < 65536 else 80
+
+    def _go(self, url):
+        self.send_response(302)
+        self.send_header("Location", url)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return True
+
+    def _moved(self, path):
+        """Send the page to its one address, and CyberChef to the other one: A page there can't read the console's keys."""
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip().lower()
+        if path == "/api/ext/pair-info":
+            return self._go("http://%s:%d/#pair" % ("localhost" if self.auth.v6_ok else "127.0.0.1", self._local_port()))
+        if not self.auth.v6_ok:
+            return False
+        rest = self.path.lstrip("/")
+        if path in ("/", "/index.html") and host != "localhost":
+            return self._go("http://localhost:%d/%s" % (self._local_port(), rest))
+        if (path == "/cyberchef" or path.startswith("/cyberchef/")) and host == "localhost":
+            return self._go("http://127.0.0.1:%d/%s" % (self._local_port(), rest))
+        return False
+
+    def _page_auth(self):
+        """What the page needs to sign in: how to get a code, or with --no-sign-in the keys themselves."""
+        if self.auth.commands is None:
+            self.auth.commands = console_commands(self.auth.port)
+        info = {"commands": self.auth.commands, "keys": None if self.auth.enforce else self.auth.open_keys()}
+        return "window.__SCOUTER_AUTH__=" + json.dumps(info).replace("<", "\\u003c") + ";"
+
+    def _signin_get(self):
+        view = self.headers.get("X-Scouter-View")
+        self._send_json({"ok": True, "signed_in": self.auth.can_view(view), "enforced": self.auth.enforce})
+
+    def _signin_post(self, path):
+        """The sign-in routes. True if `path` was one of them."""
+        if path == "/api/signin/code":
+            if not self.auth.is_key(self.headers.get("X-Scouter-Key")):
+                self._drain()
+                self._send_json({"ok": False, "error": "forbidden"}, status=403)
+                return True
+            d = self._read_json() or {}
+            secs = d.get("seconds")
+            self._send_json({"ok": True, "url": console_url(self.auth.port, self.auth.v6_ok), "code": self.auth.new_code(
+                d.get("by"), secs if type(secs) is int else CONSOLE_CODE_SECS)})
+        elif path == "/api/signin":
+            d = self._read_json()
+            got = self.auth.sign_in(d.get("code") if isinstance(d, dict) else "", self.headers.get("X-Scouter-View"))
+            if got:
+                self._send_json(dict(got, ok=True))
+            else:
+                self._send_json({"ok": False, "error": "That code isn't right, or it has expired."}, status=400)
+        elif path == "/api/signout":
+            self.auth.sign_out(self.headers.get("X-Scouter-View"))
+            self._send_json({"ok": True})
+        else:
+            return False
+        return True
+
+
+class ConsoleServer6(ConsoleServer):
+    """The same console on ::1. `localhost` means that address too, and browsers may try it first, so if the agent
+    didn't hold it another program could, and would be sent the sign-in code."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        socketserver.TCPServer.server_bind(self)                   # without HTTPServer's name lookup
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
+def console_server6(port, handler):
+    """(server or None, whether `localhost` is safe to use)."""
+    try:
+        return ConsoleServer6(("::1", int(port)), handler), True
+    except OSError as e:
+        return None, e.errno != errno.EADDRINUSE                   # no IPv6 here: localhost is only 127.0.0.1
+# <<< console sign-in
 
 
 # Commands that require root AND go through macOS Authorization Services, which means invoking them
@@ -17773,7 +18246,7 @@ class ClickFixGuard:
 # The extension reports browser-delivered threats (ClickFix lure pages / clipboard writes,
 # credential-phishing) over the agent's loopback HTTP server and asks for a threat-intel verdict
 # and, on the user's say-so (or when the agent is armed), a reversible block. It authenticates with
-# a PERSISTENT token the user pairs once — separate from the per-launch UI CSRF token (so the
+# a PERSISTENT token the user pairs once — separate from the console's sign-in (so the
 # extension survives restarts) and from the mesh token (so it grants only the /api/ext/* endpoints).
 # ---------------------------------------------------------------------------
 class ExtAuth:
@@ -17787,17 +18260,17 @@ class ExtAuth:
     def _load_or_create(self):
         try:
             with open(self.path) as f:
-                t = (json.load(f) or {}).get("token")
-            if t:
-                return t
-        except (OSError, ValueError):
+                d = json.load(f) or {}
+            if d.get("token") and d.get("v") == 2:        # older ones were on a page any local program could read
+                return d["token"]
+        except (OSError, ValueError, AttributeError):
             pass
         t = secrets.token_urlsafe(32)
+        tmp = "%s.%s" % (self.path, secrets.token_hex(6))
         try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump({"token": t, "created": int(time.time())}, f)
-            os.chmod(tmp, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"token": t, "v": 2, "created": int(time.time())}, f)
             os.replace(tmp, self.path)
         except OSError:
             pass
@@ -17921,26 +18394,6 @@ class BrowserThreats:
 # Loopback-only pairing page: shows the agent URL + the ext-token for the user to paste into the
 # extension's options. A cross-origin web page cannot read this response (same-origin policy), and the
 # loopback Host check kills DNS rebinding, so the token is only ever disclosed to the local user.
-_EXT_PAIR_HTML = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair Scouter Browser Defense</title>
-<style>body{font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;
-max-width:560px;margin:48px auto;padding:0 20px;color:#1f2430}h1{font-size:20px}
-label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:16px 0 4px}
-.row{display:flex;gap:8px}input{flex:1;font:13px ui-monospace,Menlo,Consolas,monospace;padding:9px 11px;
-border:1px solid #d7dce5;border-radius:8px;background:#f8fafc}button{font:inherit;padding:9px 14px;border:0;
-border-radius:8px;background:#2f6fed;color:#fff;cursor:pointer}.note{font-size:12.5px;color:#9a4a00;
-background:#fff8f0;border:1px solid #f1d9bf;border-radius:8px;padding:10px 12px;margin-top:18px}
-.ok{color:#2fa84f;font-size:12px;margin-left:6px}</style></head><body>
-<h1>Pair Scouter Browser Defense</h1>
-<p>Open the Scouter Browser Defense extension&rsquo;s <b>Options</b>, paste these two values, and click Save.</p>
-<label>Agent URL</label><div class="row"><input id="u" readonly value="__BASE__"><button onclick="cp('u',this)">Copy</button></div>
-<label>Pairing token</label><div class="row"><input id="t" readonly value="__TOKEN__"><button onclick="cp('t',this)">Copy</button></div>
-<div class="note"><b>Keep this token private.</b> Anyone who has it can report threats to, and request site
-blocks on, this device. It was generated on this machine and never leaves it except when you paste it above.</div>
-<script>function cp(id,b){var e=document.getElementById(id);e.focus();e.select();
-try{document.execCommand('copy');var s=document.createElement('span');s.className='ok';s.textContent='copied';
-b.after(s);setTimeout(function(){s.remove();},1500);}catch(_){}}</script>
-</body></html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -31223,6 +31676,17 @@ class SnapshotCache:
             return self.history.alert_detail(node_id)
         return None, None, None
 
+    def watch(self, every, stop=None):
+        """Take a snapshot whenever nobody has for `every` seconds, so automatic response, alert history, export and
+        chat alerts work with no console page open and no mesh asking."""
+        stop = stop or threading.Event()
+        while not stop.wait(min(5, every)):
+            if time.time() - self.ts >= every:
+                try:
+                    self.get()
+                except Exception as e:  # noqa: BLE001 - the next pass tries again
+                    print("  ⚠ background check failed: %s" % str(e)[:200])
+
     def get(self, force=False):
         now = time.time()
         with self.lock:
@@ -31808,7 +32272,7 @@ class VelociraptorManager:
 
 # ---------------------------------------------------------------------------
 # AI assist (Phase D1) — optional, provider-agnostic. Advisory for Explain / false-positive
-# checks; as the in-the-loop second stage it can also add or undo a reversible action, gated by
+# checks; as the in-the-loop second stage it can also add a reversible action and suggest an undo, gated by
 # posture (ai_auto: off / dry-run / live) and bounded by the same breaker as deterministic response.
 #
 # Talks to ANY OpenAI-compatible /chat/completions endpoint over stdlib urllib
@@ -32376,11 +32840,11 @@ def ai_messages(kind, payload):
         system = (AI_SYSTEM_GUARD + "\n\nYou are the SECOND stage of an autonomous response loop. A "
                   "deterministic policy has already run and may have applied a REVERSIBLE containment. "
                   "Review this one alert and decide whether to leave things as they are, apply the "
-                  "single proposed reversible action, or UNDO an existing reversible containment if "
-                  "you judge it a false positive. You may ONLY choose one of: \"concur\" (agree with "
+                  "single proposed reversible action, or suggest that the operator UNDO an existing "
+                  "reversible containment if you judge it a false positive. You may ONLY choose one of: \"concur\" (agree with "
                   "the current state, no change), \"act\" (apply the proposed reversible action — only "
-                  "if one is offered and nothing is already contained), \"undo\" (release the existing "
-                  "reversible containment), \"hold\" (take no action). You cannot kill, delete, or do "
+                  "if one is offered and nothing is already contained), \"undo\" (suggest releasing the existing "
+                  "reversible containment; the operator decides), \"hold\" (take no action). You cannot kill, delete, or do "
                   "anything irreversible, and you cannot name any other action or target. Output ONLY "
                   "a JSON object: {\"decision\":\"concur|act|undo|hold\", \"confidence\":\"low|medium|"
                   "high\", \"assessment\":\"<your reasoning, <=60 words>\"}")
@@ -36013,7 +36477,7 @@ class MeshReporter:
             path += ("&" if "?" in path else "?") + "limit=2000"
         url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
         try:
-            req = urllib.request.Request(url, method="GET")   # loopback → no auth needed (local UI parity)
+            req = urllib.request.Request(url, method="GET", headers={"X-Scouter-Token": getattr(self.cache, "mesh_write_token", "")})   # loopback → no auth needed (local UI parity)
             with urllib.request.urlopen(req, timeout=20) as r:
                 raw = r.read(self.VIEW_MAX_BYTES + 1)
             if len(raw) > self.VIEW_MAX_BYTES:
@@ -36029,7 +36493,7 @@ class MeshReporter:
         """Drive ONE whitelisted local POST endpoint over loopback (remote management: triage / incident
         status / config). Gated by the opt-in — the operator must have started this agent with
         --mesh-commands (responder.remote_enabled) — so a host that only reports read-only can't be
-        reconfigured from the mesh. Carries this launch's CSRF token so the loopback POST passes the
+        reconfigured from the mesh. Carries the relay's own token so the loopback POST passes the
         agent's own write guard. `path` may include a query string; `body` is an optional JSON object."""
         resp = getattr(self.cache, "responder", None)
         if not (resp and resp._accepts_remote()):
@@ -36038,7 +36502,7 @@ class MeshReporter:
         base = path.split("?", 1)[0]
         if base not in self.WRITE_WHITELIST:
             return {"ok": False, "error": f"endpoint not permitted for remote management: {base}"}
-        csrf = getattr(self.cache, "mesh_write_token", "") or getattr(self.cache, "csrf_token", "") or ""
+        csrf = getattr(self.cache, "mesh_write_token", "") or ""
         body = self.fleet.local(params.get("body"))
         data = json.dumps(body).encode("utf-8") if body is not None else b""
         url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
@@ -36770,7 +37234,7 @@ class Responder:
                 "ai_auto": self.ai_auto,
                 "ai_available": ai_ok,
                 "ai_can_live": (not self.locked) and self.mode != "scouting" and ai_ok,
-                "ai_policy": "AI reviews each alert after the deterministic stage; reversible add/undo only",
+                "ai_policy": "AI reviews each alert after the deterministic stage; it may add a reversible action and suggest an undo",
                 "auto_breaker": {"recent": recent, "max": self.BREAKER_MAX,
                                  "window_s": self.BREAKER_WINDOW},
                 "auto_log": auto_log}
@@ -36851,7 +37315,7 @@ class Responder:
         DRY-RUN log what we WOULD do; in LIVE actually do it (reversible-only) — bounded by a
         circuit breaker — then notify. STAGE 2 (AI in-the-loop): hand the flagged alerts to the
         AI worker, which reviews each one off the snapshot path and may take ADDITIONAL reversible
-        actions or UNDO stage-1 containments."""
+        actions. It may suggest undoing a stage-1 containment, never do it."""
         if self.ai_auto in ("dry-run", "live"):
             self._ai_enqueue(nodes)                      # stage 2 runs async (slow model calls)
         if self.auto_mode not in ("dry-run", "live"):
@@ -37128,11 +37592,13 @@ class Responder:
             self.counts["ai_parse_error"] = self.counts.get("ai_parse_error", 0) + 1
             decision = "hold (unparsed)"
         # map the validated decision to a concrete, reversible, deterministically-bounded action
-        do_action_id = do_target = undo_token = None
+        do_action_id = do_target = suggest = None
         if decision == "act" and cand_action and not token:
             do_action_id, do_target = cand_action, cand_target
         elif decision == "undo" and token:
-            undo_token = token
+            # Only a suggestion: the alert this was judged from contains text the program it is about can write, so a
+            # release stays the operator's decision, in every mode.
+            suggest, decision = token, "suggests undo"
         elif decision == "act" and not cand_action:
             # Assess-only alert (a correlated finding, or an exited process): the model expressed a
             # view but there is no reversible action to carry out. Record that plainly rather than
@@ -37140,26 +37606,23 @@ class Responder:
             decision = "act (assessment only — no reversible action available)"
 
         executed, result = None, None
-        if (do_action_id or undo_token) and stage[1] == "live":
+        if do_action_id and stage[1] == "live":
             reason = f"AI in-the-loop ({conf} confidence): {assessment}"
-            r = self._auto_act(stage, (lambda: self.act(do_action_id, do_target, confirm=True, node_id=nid,
-                                                        auto=True, reason=reason, stage=stage))
-                               if do_action_id else (lambda: self.undo(undo_token)))
+            r = self._auto_act(stage, lambda: self.act(do_action_id, do_target, confirm=True, node_id=nid,
+                                                       auto=True, reason=reason, stage=stage))
             if r is None:
                 executed = False                         # storm guard → fall back to logging only
             else:
-                if undo_token and r.get("ok") and self.lifecycle:
-                    self.lifecycle.on_action(nid, "undo", r.get("result") or "released", auto=True, reason=reason)
                 executed = bool(r.get("ok"))
                 result = r.get("result") or r.get("error")
                 if r.get("changed"):
                     self._ai_release(nid)                # not carried out: look again if it is switched back on
-        elif do_action_id or undo_token:                 # dry-run: would act, but doesn't
+        elif do_action_id:                               # dry-run: would act, but doesn't
             executed = False
             if self.ai_auto == "live":                   # went live meanwhile: a choice for live is made anew
                 self._ai_release(nid)
 
-        acted_id = do_action_id or ("undo" if undo_token else None)
+        acted_id = do_action_id
         # Record the Preferred model's reasoning + decision to the per-alert audit FIRST (cheap), so
         # it's durable before the slow user notification fires. Then log every OTHER enabled model's
         # advisory opinion alongside it (second opinions for review — they never drive the action).
@@ -37169,22 +37632,25 @@ class Responder:
             for op in (res.get("opinions") or []):
                 self.lifecycle.on_ai_decision(nid, op.get("decision", "?"), op.get("assessment", ""),
                                               auto=True, model=op.get("model"), advisory=True)
-        self._ai_record(n, decision, conf, assessment, acted_id, executed, result)
+        self._ai_record(n, decision, conf, assessment, acted_id, executed, result, suggest)
         self._audit("ai-act" if executed else "ai-review",
                     {"node": nid, "decision": decision, "action": acted_id,
                      "severity": n.get("severity"), "confidence": conf},
-                    (result or "ok") if executed else f"would-{decision}")
+                    (result or "ok") if executed else (decision if suggest else f"would-{decision}"))
+        if suggest and stage[1] == "live":
+            self._notify_ai(n, decision, None, "The AI suggests undoing the containment of %s. Nothing was changed: "
+                                               "that is your decision." % (n.get("label") or "this item"))
         if executed:
             self._notify_ai(n, decision, acted_id or "review", result)
 
-    def _ai_record(self, n, decision, confidence, assessment, action, executed, result):
+    def _ai_record(self, n, decision, confidence, assessment, action, executed, result, suggest=None):
         with self.lock:
             self.auto_log.append({
                 "ts": round(time.time(), 3), "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "node_id": n.get("id"), "label": n.get("label"), "type": n.get("type"),
                 "severity": n.get("severity"), "ai": True, "decision": decision,
                 "confidence": confidence, "assessment": assessment, "action": action,
-                "executed": bool(executed), "result": result})
+                "executed": bool(executed), "result": result, "suggest_undo": suggest})
         # Retain the auto-response verdict as a reusable analysis (a closure can pre-fill from it).
         store = getattr(self, "analyses", None)
         if store and n.get("id") and assessment:
@@ -38615,20 +39081,11 @@ class Responder:
 # ---------------------------------------------------------------------------
 
 def make_handler(cache):
-    # Per-launch CSRF token. Even though we bind to 127.0.0.1 only, a web page the user
-    # visits in the same browser can still POST to us cross-origin (CSRF doesn't need to
-    # read the response — it just needs the side effect), and a DNS-rebinding attack can
-    # point an attacker origin at 127.0.0.1 to *read* our telemetry too. For a tool that can
-    # suppress alerts and (when armed) kill/quarantine, that control plane must be guarded.
-    # Defenses: (1) validate the Host header is a loopback name — kills DNS rebinding, incl.
-    # on the GET that hands out the token; (2) require a per-launch secret token header on
-    # every state-changing POST — kills CSRF, since a cross-origin page can't read the token
-    # (same-origin policy) and can't forge the custom header without a CORS preflight we never
-    # grant. The token is injected into the served index.html and echoed back by the frontend
-    # fetch wrapper. Fresh each launch → never persisted to disk, and a restart re-arms it.
-    CSRF_TOKEN = secrets.token_urlsafe(32)
-    cache.csrf_token = CSRF_TOKEN          # shared with MeshReporter for the loopback write relay
-    # A SECOND token, handed only to MeshReporter. The browser never sees it, so the write guard can
+    # Being local proves nothing: any program here can connect, and so can a web page open in the user's browser, by
+    # cross-origin requests or by DNS rebinding. So every request must name a loopback host, and carry keys that only
+    # somebody with a sign-in code has (ConsoleSignIn), in headers another site's page can't send.
+    cache.console_auth = getattr(cache, "console_auth", None) or ConsoleAuth()
+    # A token handed only to MeshReporter. The browser never sees it, so the write guard can
     # tell a mesh-relayed write from one typed at this machine — which is what makes the local console
     # read-only while the mesh is the authority.
     MESH_WRITE_TOKEN = secrets.token_urlsafe(32)
@@ -38711,7 +39168,9 @@ def make_handler(cache):
                                         "aliases": (g.get("aliases") or [])[:3], "source": g.get("source")}
                                        for g in groups), key=lambda g: str(g["name"]).lower())}
 
-    class Handler(ConsoleLimits, BaseHTTPRequestHandler):
+    class Handler(ConsoleSignIn, ConsoleLimits, BaseHTTPRequestHandler):
+        auth, mesh_token = cache.console_auth, MESH_WRITE_TOKEN
+
         def log_message(self, *args):  # quiet
             pass
 
@@ -38723,9 +39182,7 @@ def make_handler(cache):
             return host in LOOPBACK_HOSTS
 
         def _guard_write(self):
-            # Gate every state-changing request. Returns True if it may proceed; otherwise it
-            # has already sent a 403 and the caller must return. Marks token failures so the
-            # frontend can auto-reload to pick up a fresh token after an out-of-band restart.
+            # The host and origin a change may come from; what it needs to be signed in is checked after this.
             if not self._host_ok():
                 self._send_json({"ok": False, "error": "forbidden: bad Host"}, status=403)
                 return False
@@ -38735,18 +39192,7 @@ def make_handler(cache):
                 if oh not in LOOPBACK_HOSTS:
                     self._send_json({"ok": False, "error": "forbidden: bad Origin"}, status=403)
                     return False
-            tok = self.headers.get("X-Scouter-Token") or ""
-            self._mesh_write = secrets.compare_digest(tok, MESH_WRITE_TOKEN)
-            if not (self._mesh_write or secrets.compare_digest(tok, CSRF_TOKEN)):
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("X-Scouter-Auth", "reload")   # tells the page to fetch a fresh token
-                self.send_header("Cache-Control", "no-store")
-                body = json.dumps({"ok": False, "error": "forbidden: bad token"}).encode("utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return False
+            self._mesh_write = self._relayed()
             return True
 
         # ---- browser extension bridge (/api/ext/*) ----
@@ -38886,22 +39332,12 @@ def make_handler(cache):
             else:
                 self._send_json({"ok": False, "error": "unknown endpoint"}, status=404)
 
-        def _ext_pair_info(self):
+        def _pair_token(self):
             ext = getattr(cache, "ext_auth", None)
             if not ext:
-                self.send_error(404, "browser extension endpoints are disabled")
+                self._send_json({"ok": False, "error": "browser extension endpoints are disabled"}, status=404)
                 return
-            hostraw = self.headers.get("Host") or ""
-            port = re.sub(r"\D", "", hostraw.rsplit(":", 1)[1])[:5] if ":" in hostraw else ""
-            base = "http://127.0.0.1" + (":" + port if port else "")
-            page = _EXT_PAIR_HTML.replace("__BASE__", base).replace("__TOKEN__", ext.token)
-            body = page.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json({"ok": True, "url": "http://127.0.0.1:%d" % self._local_port(), "token": ext.token})
 
         # Read-only-by-nature endpoints: they answer questions (a hunt, a lookup, a rule dry-run) and
         # change nothing on the machine, so they stay available even when the mesh is the authority. Changing
@@ -38919,7 +39355,7 @@ def make_handler(cache):
             return bool(resp and resp._accepts_remote())
 
         def _write_allowed(self, path):
-            if getattr(self, "_mesh_write", False) or path in self.LOCAL_READS:
+            if getattr(self, "_mesh_write", False) or path in self.LOCAL_READS or path == "/api/pair-token":
                 return True
             if not self._managed():
                 return True
@@ -38992,6 +39428,8 @@ def make_handler(cache):
                 self.send_error(403, "forbidden: bad Host")
                 return
             path = self.path.split("?", 1)[0]
+            if self._moved(path) or not self._may_get(path):
+                return
             if path == "/" or path == "/index.html":
                 try:
                     with open(HTML, "rb") as f:
@@ -38999,19 +39437,17 @@ def make_handler(cache):
                 except OSError:
                     self.send_error(404, "index.html not found next to agent.py")
                     return
-                # Hand the frontend this launch's CSRF token so its fetch wrapper can echo it
-                # back on writes. Injected as the last thing before </head>.
-                inject = ("<script>window.__SCOUTER_TOKEN__=" + json.dumps(CSRF_TOKEN)
-                          + ";window.__SCOUTER_MANAGED__=" + ("true" if self._managed() else "false")
+                # What the page needs to sign in. Injected as the last thing before </head>.
+                inject = ("<script>" + self._page_auth()
+                          + "window.__SCOUTER_MANAGED__=" + ("true" if self._managed() else "false")
                           + ";</script></head>").encode("utf-8")
                 if b"</head>" in body:
                     body = body.replace(b"</head>", inject, 1)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                # This page carries a per-process CSRF token and the whole console's JavaScript. A
-                # cached copy means a stale token after a restart and stale code after an upgrade,
-                # both of which look like the console being broken rather than being old.
+                # This page is the whole console's JavaScript. A cached copy means stale code after an
+                # upgrade, which looks like the console being broken rather than being old.
                 self.send_header("Cache-Control", "no-store, must-revalidate")
                 self.end_headers()
                 self.wfile.write(body)
@@ -39036,8 +39472,8 @@ def make_handler(cache):
                                  "privilege": "full" if os.geteuid() == 0 else "user",
                                  "sig_enabled": not cache.no_sig,
                                  "update_state": staged_update_state(HERE)})   # rollback health (#3)
-            elif path == "/api/ext/pair-info":
-                self._ext_pair_info()                    # loopback HTML (Host already checked above)
+            elif path == "/api/signin":
+                self._signin_get()
             elif path == "/api/ext/config":
                 if not self._ext_ok():
                     return
@@ -39626,10 +40062,18 @@ def make_handler(cache):
             # chrome-extension Origin by design), so they are routed BEFORE _guard_write.
             if self.path.split("?", 1)[0].startswith("/api/ext/"):
                 return self._ext_post(urlparse(self.path).path)
-            if not self._guard_write():   # Host + Origin + CSRF-token gate; sends 403 itself
+            if not self._guard_write():   # Host + Origin; sends 403 itself
                 return
             u = urlparse(self.path)
-            if not self._write_allowed(u.path):
+            if self._signin_post(u.path):
+                return
+            if not self._has_view():
+                self._need("view")
+                return
+            if not self._write_allowed(u.path) or not self._may_control(u.path):
+                return
+            if u.path == "/api/pair-token":
+                self._pair_token()
                 return
             if u.path == "/api/restart":
                 # Re-exec the agent in place: re-reads agent.py/index.html (picks up code changes),
@@ -42225,13 +42669,9 @@ def _svc_probe(port, timeout=45):
     """Wait for the service's UI to answer; returns its sensor meta, or None if it never does."""
     deadline = time.time() + timeout
     while True:
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:%d/api/sensors" % int(port), timeout=3) as r:
-                d = json.loads(r.read().decode("utf-8", "replace"))
-                if isinstance(d, dict):
-                    return d.get("meta") or {}
-        except Exception:  # noqa: BLE001 — not up yet
-            pass
+        status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0], timeout=3)
+        if status == 200:
+            return dict(d.get("meta") or {}, partial=d.get("signed_in") is False)
         if time.time() >= deadline:
             return None
         time.sleep(1)
@@ -42240,6 +42680,8 @@ def _svc_probe(port, timeout=45):
 def _svc_gaps(meta):
     """What the running service still cannot see, in plain words."""
     gaps = []
+    if (meta or {}).get("partial"):          # asked without root: it only says that it is running
+        return gaps
     if (meta or {}).get("privilege") != "full":
         gaps.append("not running as root")
     tcc = (meta or {}).get("tcc") or {}
@@ -42665,6 +43107,9 @@ def service_install(args, argv):
         if profile:
             os.chmod(inst.path(SERVICE_PPPC), 0o644)
         say("  • service:  " + inst.write_plist(python, extra, launcher=launcher))
+        command = console_command_install(python, SERVICE_DIR + "/agent.py", inst.port, opener="open",
+                                          path=inst.path(CONSOLE_COMMAND), uid=os.geteuid() if inst.dry else 0)
+        say("  • command:  " + command)
         inst.start()
     except (OSError, RuntimeError, sqlite3.Error) as e:
         say("  ✗ install failed: %s" % e)
@@ -42688,7 +43133,12 @@ def service_install(args, argv):
         gaps = _svc_gaps(meta)
     say("")
     say("✓ Scouter is running as a background service (root) and starts at every boot.")
-    say("  UI:      http://127.0.0.1:%d/" % inst.port)
+    say("  UI:      " + console_url(inst.port))
+    say("  Sign in: " + ("sudo scouter" if command == CONSOLE_COMMAND else "sudo python3 %s --sign-in --port %d" % (
+        shlex.quote(SERVICE_DIR + "/agent.py"), inst.port)))
+    code, where = console_new_code(inst.port, CONSOLE_CODE_MAX_SECS) if sys.stdout.isatty() else ("", "")
+    if code:                                         # never into an unattended installer's log
+        say(console_code_text(code, where, CONSOLE_CODE_MAX_SECS))
     say("  Log:     " + SERVICE_LOG)
     say("  Status:  sudo python3 agent.py --service-status")
     if gaps:
@@ -42710,7 +43160,7 @@ def service_install(args, argv):
     sess = _svc_console_user()
     if sess and not args.yes:
         run(["launchctl", "asuser", str(sess[0]), "sudo", "-n", "-u", sess[1],
-             "open", "http://127.0.0.1:%d/" % inst.port], timeout=10)
+             "open", console_url(inst.port)], timeout=10)
     return 0
 
 
@@ -42754,6 +43204,9 @@ def service_uninstall(args):
     if os.path.exists(plist):
         os.remove(plist)
         say("  • removed " + plist)
+    if console_command_remove(inst.path(CONSOLE_COMMAND)):
+        say("  • removed the scouter command")
+    console_key_clear(inst.path("/var/run/scouter"))
     if not args.purge:
         if os.path.isdir(home):
             say("  • data kept at %s (remove it with --uninstall-service --purge)" % home)
@@ -42812,12 +43265,14 @@ def service_status(args):
     if meta is None:
         say("  UI:      not answering on port %d — logs: %s" % (args.port, SERVICE_LOG))
         return 1
-    say("  UI:      http://127.0.0.1:%d/" % args.port)
+    say("  UI:      " + console_url(args.port))
     gaps = _svc_gaps(meta)
     if gaps:
         say("  limited:")
         for g in gaps:
             say("    - " + g)
+    elif meta.get("partial"):
+        say("  access:  run this with sudo to see what it can't collect")
     else:
         say("  access:  every sensor has what it needs")
     return 0
@@ -42890,6 +43345,9 @@ def main():
     svc.add_argument("--service-root", default="", metavar="DIR", help=argparse.SUPPRESS)
     svc.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--interval", type=int, default=3, help="min seconds between snapshots")
+    ap.add_argument("--watch-interval", type=int, default=30, metavar="SECONDS",
+                    help="check this machine at least this often when no console page is open, so automatic response "
+                         "and alerting keep working (default 30; 0 turns it off)")
     ap.add_argument("--no-open", action="store_true", help="don't auto-open the browser")
     ap.add_argument("--no-update-check", action="store_true",
                     help="don't check GitHub for a newer release on launch (air-gapped / privacy)")
@@ -43090,6 +43548,12 @@ def main():
     ap.add_argument("--vr-datastore", default="<default>", metavar="DIR",
                     help="persistent Velociraptor datastore dir (keeps users/config/data across "
                          "launches; default = vr-data/ next to agent.py; pass '' for a per-run temp dir)")
+    ap.add_argument("--sign-in", action="store_true",
+                    help="show a one-time code for signing in to the console of the Scouter running on this computer "
+                         "(on --port), then exit. Run it with sudo if Scouter runs as root")
+    ap.add_argument("--no-sign-in", action="store_true",
+                    help="let every program on this computer use the console without a code. Ignored when Scouter runs "
+                         "as root, where that would give every program root's powers")
     ap.add_argument("--break-glass", type=int, default=None, metavar="MINUTES",
                     help="arm a time-boxed override of Mesh authority on THIS machine, then exit. Must be "
                          "run as root (that is the admin check). Covers triage and reversible containment "
@@ -43176,6 +43640,8 @@ def main():
                          "for the full host view, or use the keyless InternetDB 'Lite' mode.")
     args = ap.parse_args()
     args.mesh_token = mesh_token_arg(args.mesh_token)
+    if args.sign_in:
+        sys.exit(console_sign_in_main(args.port))
     if args.break_glass is not None:
         # Arm or end a window and exit — this does not start an agent. The running agent notices the
         # grant file on its next write check, so there is nothing to restart.
@@ -43193,6 +43659,8 @@ def main():
         print("  Recorded  : %s (and reported to the mesh when it is reachable)" % BREAKGLASS_AUDIT)
         print("  End early : sudo %s %s --break-glass 0"
               % (sys.executable, os.path.abspath(__file__)))   # absolute: runnable from any directory
+        code, where = console_new_code(args.port)
+        print(console_code_text(code, where) if code else "  No sign-in code: %s" % where)
         sys.exit(0)
     if args.install_service or args.uninstall_service or args.service_status or args.restart_service:
         sys.exit(service_main(args, sys.argv))
@@ -43467,11 +43935,31 @@ def main():
     cache.cyberchef = find_cyberchef(args.cyberchef)   # optional local CyberChef build   # opt out of mesh authority over this console
     mesh.start()
     threading.Thread(target=history.hide_old_secrets, daemon=True).start()
+    if args.watch_interval > 0:
+        threading.Thread(target=cache.watch, args=(args.watch_interval,), daemon=True).start()
     if mesh.enabled and mesh_unprotected(mesh.url, mesh.insecure):
         print("  ⚠ " + mesh_unprotected(mesh.url, mesh.insecure))
-    server = ConsoleServer(("127.0.0.1", args.port), make_handler(cache))
+    cache.console_auth = ConsoleAuth(args.port, enforce=not args.no_sign_in or os.geteuid() == 0, audit=responder._audit,
+                             alert=lambda text: notify_all(PRODUCT + ": Sign-in", text, severity="high"))
+    if args.no_sign_in and cache.console_auth.enforce:
+        print("  ⚠ --no-sign-in is ignored: Scouter is running as root, and any program here could use that")
+    handler = make_handler(cache)
+    server = ConsoleServer(("127.0.0.1", args.port), handler)
     cache.http_server = server         # so a mesh "restart" command can close the socket before re-exec
-    url = f"http://127.0.0.1:{args.port}/"
+    server6, cache.console_auth.v6_ok = console_server6(args.port, handler)
+    if server6:
+        threading.Thread(target=server6.serve_forever, daemon=True).start()
+    url = console_url(args.port, cache.console_auth.v6_ok)
+    if not cache.console_auth.v6_ok:
+        warn = ("Another program is using this port on localhost's IPv6 address, so it could pose as this console. "
+                "Use only %s and find out what it is." % url)
+        print("  ⚠ " + warn)
+        responder._audit("console-address", {"port": args.port}, "alert: ::1 is in use by another program")
+        threading.Thread(target=cache.console_auth.alert, args=(warn,), daemon=True).start()
+    try:
+        console_key_write(args.port, cache.console_auth.key)
+    except OSError as e:
+        print("  ⚠ Could not save the key that asks for sign-in codes (%s), so --sign-in won't work" % e)
     priv = "FULL system visibility (root)" if os.geteuid() == 0 else "user-level (run with sudo for full visibility)"
     if enrich.vt.enabled:
         src = "env VT_API_KEY" if enrich.vt.key_source == "env" else f"GUI ({enrich.vt.key_source})"
@@ -43648,14 +44136,14 @@ def main():
                   + ("  (autonomously containing)" if responder.auto_mode == "live" else " (logging would-be only)"))
         if responder.ai_auto != "off":
             print(f"│  AI-in-loop: AI second stage = {responder.ai_auto.upper()}"
-                  + ("  (AI may add/undo reversible actions)" if responder.ai_auto == "live" else " (AI reasons + logs only)"))
+                  + ("  (AI may add reversible actions)" if responder.ai_auto == "live" else " (AI reasons + logs only)"))
     else:
         print("│  Response:   Scouting Mode (read-only) — arm Defensive / Counter-Offensive in the UI")
         print("│              actions are gated, guardrailed, and logged to response-audit.log")
         if responder.auto_mode == "dry-run":
             print("│  Auto-resp:  DRY-RUN — logging would-be containment (reversible + high-confidence); never acts")
         if responder.ai_auto == "dry-run":
-            print("│  AI-in-loop: DRY-RUN — AI reviews each alert + logs would-be add/undo; never acts")
+            print("│  AI-in-loop: DRY-RUN — AI reviews each alert + logs what it would do; never acts")
     if not responder.locked:
         print("│  On restart: " + ("RESTORE last posture (comes back armed/hot)"
                                     if responder.launch_policy == "restore"
@@ -43673,6 +44161,8 @@ def main():
         if os.path.exists(installer):
             print("   ⓘ Tip: run  ./install.command  to add a 'scouter' command to your PATH")
             print("     (launch from any terminal without cd'ing here). Optional — double-click works too.")
+    if cache.console_auth.enforce and sys.stdout.isatty():        # never into a log file
+        print(console_code_text(cache.console_auth.new_code("startup", CONSOLE_CODE_MAX_SECS), url, CONSOLE_CODE_MAX_SECS))
     sys.stdout.flush()
 
     if not args.no_open:

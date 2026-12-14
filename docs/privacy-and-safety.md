@@ -17,7 +17,7 @@ What Scouter does and doesn't touch, what can leave the host, and how the local 
   and changes nothing. Automatic response is strictly opt-in — write actions never run until you
   deliberately arm Defensive or Counter-Offensive mode in the UI (the default is read-only
   Scouting; `--no-response` hard-locks it). See [Automatic response](response.md#automatic-response-containment--remediation).
-- Localhost UI; raw telemetry stays on the host. The server binds to `127.0.0.1` and
+- Localhost UI; raw telemetry stays on the host. The server only listens on this computer (`127.0.0.1` and `::1`) and
   never serves your telemetry off the machine. The history database and triage state are
   plain local files (`mtv-history.db`, `triage.json`) next to `agent.py`. (Note:
   `codesign`/`spctl` may trigger macOS's *own* Apple signature checks — use `--no-sig` to
@@ -25,15 +25,14 @@ What Scouter does and doesn't touch, what can leave the host, and how the local 
   raw telemetry: the agent sends only a compact snapshot (counts + top alerts + posture)
   periodically, and answers on-demand read-only relay queries; hunts run locally and return only
   matching rows — the authoritative data never leaves the endpoint.
-- The control plane is guarded against your own browser. Binding to `127.0.0.1` keeps
-  *remote* machines out, but a web page you visit in the same browser could otherwise POST to
-  the agent cross-origin (CSRF) or reach it via DNS rebinding — a real risk for a tool that
-  can suppress alerts and (when armed) quarantine/kill. Two always-on defenses close this:
-  every request's `Host` header must be a loopback name (blocks DNS rebinding, including on
-  the page that hands out the token), and every state-changing `POST` must carry a per-launch
-  secret token that's injected only into the served UI — a cross-origin page can't read it
-  (same-origin policy) and can't forge the custom header. The token is fresh each launch (never
-  written to disk) and re-armed on restart; the UI reloads automatically to pick up a new one.
+- The console needs a sign-in. Listening only on this computer keeps *remote* machines out, but any program on it,
+  under any user, could still connect, and so could a web page in your browser (by cross-origin requests or DNS
+  rebinding). So reading needs a key and changing anything needs a second one, and both come from a one-time code
+  that only an administrator can ask the agent for. The keys are sent in headers another site's page can't send, and
+  are never written to disk by the agent; a restart ends every session. Every request must also name a loopback host,
+  and no other site can embed the console. What answers without a sign-in: the empty page, whether the agent is up,
+  which version it is and whether it has full visibility, and the browser extension's routes with the extension's own
+  key. → [Signing in](installation.md#signing-in-to-the-console)
 - Every external call that sends host data is opt-in and off by default — VirusTotal, geo/ASN
   (ipinfo), AI models, alert export (your SIEM/webhook), and reporting to a compatible managing
   server. Some downloads are on by default and send nothing about the host: the threat-intel

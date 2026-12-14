@@ -25,18 +25,22 @@ fi
 # If Scouter is installed as a background service, just open it — never start a second agent that
 # would fight the service for the port. Any arguments (e.g. --service-status) still go to agent.py.
 SERVICE_PLIST="/Library/LaunchDaemons/com.scouter.agent.plist"
+SERVICE_AGENT="/Library/Application Support/Scouter/agent/agent.py"
 if [ $# -eq 0 ] && [ -f "$SERVICE_PLIST" ]; then
   PORT=$(python3 -c 'import plistlib,sys
 a=plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]
 print(a[a.index("--port")+1] if "--port" in a else 8787)' "$SERVICE_PLIST" 2>/dev/null || echo 8787)
-  if curl -fsS -m 3 "http://127.0.0.1:$PORT/api/sensors" >/dev/null 2>&1; then
-    echo "▶ Scouter is running as a background service — opening http://127.0.0.1:$PORT/"
-    open "http://127.0.0.1:$PORT/"
+  if curl -fsS -m 3 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+    # With sudo: show a one-time code for signing in to the console.
+    [ "$(id -u)" -eq 0 ] && exec python3 "$SERVICE_AGENT" --sign-in --port "$PORT"
+    echo "▶ Scouter is running as a background service — opening http://localhost:$PORT/"
+    echo "  If it asks for a code:  sudo python3 \"$SERVICE_AGENT\" --sign-in --port $PORT"
+    open "http://localhost:$PORT/"
     exit 0
   fi
   echo "▶ Scouter's background service is installed but not answering on port $PORT."
   echo "  Restarting it (you may be asked for your password)…"
-  if sudo python3 agent.py --restart-service; then open "http://127.0.0.1:$PORT/"; fi
+  if sudo python3 agent.py --restart-service; then open "http://localhost:$PORT/"; fi
   exit $?
 fi
 

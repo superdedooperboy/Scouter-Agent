@@ -11,8 +11,9 @@ cd scouter
 python3 agent.py
 ```
 
-Your browser opens to `http://127.0.0.1:8787/`. Nothing to install — it uses only
-Python 3 (already on macOS) and your browser.
+Your browser opens to `http://localhost:8787/`, and the terminal shows a one-time code to type there
+(see [Signing in](#signing-in-to-the-console)). Nothing to install — it uses only Python 3 (already on
+macOS) and your browser.
 
 For full system visibility (all users' processes, every socket owner, and system
 LaunchDaemons), run it with `sudo`:
@@ -51,8 +52,9 @@ ever stops. There is no terminal to keep open.
 sudo python3 agent.py --install-service    # or directly; add --port to bake it in
 ```
 
-Then open `http://127.0.0.1:8787/`, or type `scouter` — with the service installed it opens the
-running service instead of starting a second agent.
+Then open `http://localhost:8787/`, or type `scouter`, which opens the running service. The console asks
+for a one-time code: `sudo scouter` shows one, and so does the installer when it finishes.
+→ [Signing in](#signing-in-to-the-console)
 
 What the installer does, and why:
 
@@ -65,6 +67,8 @@ What the installer does, and why:
   a keychain, because a login keychain is locked at boot.
 - **Hands over** from an agent you started by hand, after asking.
 - **Checks that every sensor actually has access** before calling the install done.
+- **Adds a `scouter` command** in `/usr/local/bin` that runs the root-owned copy. It leaves another program of
+  that name alone, and adds nothing if other users could change that folder.
 
 **Full Disk Access.** Real-time Endpoint Security events and the privacy databases need Full Disk
 Access, and macOS lets only you — or an MDM — grant it; no installer can. When it's missing, the
@@ -120,6 +124,48 @@ Uninstalling always lifts host isolation, since it would otherwise outlive the a
 leave other containment actions in place unless you pass `--force`; and never deletes quarantined
 files, which are yours. Logs go to `/Library/Logs/Scouter/agent.log` and rotate automatically.
 
+## Signing in to the console
+
+The console shows what every program and person on the computer does, and once armed it can act as root. Being on the
+same computer isn't proof that you may do that, because any program there can open the same address. So the console
+asks for a one-time code that only an administrator can get:
+
+1. Open `http://localhost:8787/`.
+2. Run the command the page shows in a terminal. With the service installed that is usually:
+
+   ```bash
+   sudo scouter
+   ```
+
+3. Type the code it prints. It works once, for 2 minutes.
+
+| | Viewing | Changes |
+|---|---|---|
+| Covers | Everything you can read in the console, hunts and lookups | Modes, response actions, settings, closing alerts, Velociraptor queries |
+| Lasts | 7 days, in this browser | 15 minutes after your last change, in the open page |
+
+When the 15 minutes are over, the next change asks for a new code and then goes through. **Sign out** in the header
+ends the session, and so does restarting or updating the agent.
+
+- **The long form** works everywhere, also after an update that was pushed to the machine. The page shows it with
+  the right path: `sudo python3 "/Library/Application Support/Scouter/agent/agent.py" --sign-in` on macOS, and
+  `sudo python3 /opt/scouter/agent/agent.py --sign-in` on Linux. Add `--port` if the console isn't on 8787.
+- **An agent you start in a terminal** prints a code there, good for 10 minutes. If you started it without `sudo`,
+  `python3 agent.py --sign-in` needs no `sudo` either.
+- **On a server** you reach through an SSH tunnel (`ssh -L 8787:localhost:8787 server`), run the command on the server.
+- **On a managed machine** you sign in to look. Changes stay with the managing server, unless a break-glass window is
+  open. `--break-glass` prints a code as well.
+- **Use `localhost`, not `127.0.0.1`.** The old address sends you to the new one. If another program on the computer
+  has taken `localhost`'s IPv6 address for this port, the agent warns you and uses `127.0.0.1` instead.
+- **Wrong codes** never lock you out. Five within 10 minutes send a desktop notification, in case a program is
+  guessing. Every sign-in is written to `response-audit.log` with the name of whoever ran the command.
+- **Nothing was set up before an update?** Nothing needs to be. The first visit afterwards asks for a code.
+
+`--no-sign-in` turns this off for an agent that runs as an ordinary user. It is ignored when Scouter runs as root,
+because then every program on the computer could use root's powers through the console.
+
+This doesn't protect against malware that already runs as you and watches your screen or keyboard while you type a code.
+
 ## Linux
 
 The Linux agent lives in [`linux/`](../linux/) and is run the same way. It targets the
@@ -152,6 +198,8 @@ The installer works like the macOS one:
   installer goes into that store, never into the unit file, which anyone can read with `systemctl cat`.
 - **Hands over** from an agent you started by hand, after asking.
 - **Checks that every sensor has access** before calling the install done.
+- **Adds a `scouter` command** in `/usr/local/bin`, as on macOS. `sudo scouter` shows a
+  [sign-in code](#signing-in-to-the-console) for the console.
 - **Prefers a post-quantum-ready Python** when the current one has a classical TLS library, as on
   macOS. `--keep-python` keeps the current one.
 
@@ -180,7 +228,8 @@ You don't have to `cd` into this folder every time:
   its own folder and elevates to root for you, or, if the background service is installed, simply
   opens it. Copy it to your Desktop or drag it
   into the Dock if you like.
-- Add a `scouter` command to your PATH so you can launch the agent from any
+- Installing the background service adds a `scouter` command. Without the service, you can
+  add one to your PATH so you can launch the agent from any
   terminal. Run the optional installer once (double-click it, or `./install.command`);
   it asks before changing anything and falls back to a per-user location if
   `/usr/local/bin` isn't writable:
@@ -208,6 +257,9 @@ web console, and the SIEM/SOAR and chat integration outputs — see
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--port N` | `8787` | Port to serve on (localhost only). |
+| `--sign-in` | — | Show a one-time [sign-in code](#signing-in-to-the-console) for the agent running on `--port`, then exit. |
+| `--no-sign-in` | off | Let every program on this computer use the console without a code. Ignored when running as root. |
+| `--watch-interval N` | `30` | Check the machine at least every N seconds when no console page is open, so automatic response and alerting keep working (`0` = only while a page or a managing server asks). |
 | `--interval N` | `3` | Minimum seconds between recomputed snapshots. |
 | `--no-open` | off | Don't auto-open the browser. |
 | `--version` | — | Print the agent's version (e.g. `Mac Scouter 0.1.0`) and exit. |
@@ -258,7 +310,7 @@ Press Ctrl-C to stop the agent.
 
 ## Versioning & updates
 
-Each agent carries its own semantic version (`agent.py --version` → `Mac Scouter 0.1.0` / `Linux Scouter 0.1.0`), shown as a pill in the header and reported by `GET /api/health`. **Mac and Linux version independently** — a change to one doesn't force a release of the other — and `1.0` is reserved for the first public release.
+Each agent carries its own semantic version (`agent.py --version` → `Mac Scouter 0.1.0` / `Linux Scouter 0.1.0`), shown as a pill in the header and reported by `GET /api/health`, which answers without a sign-in. **Mac and Linux version independently** — a change to one doesn't force a release of the other — and `1.0` is reserved for the first public release.
 
 ### Update check on launch
 

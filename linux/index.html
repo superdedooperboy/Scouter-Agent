@@ -6,30 +6,147 @@
 (function(){try{var t=localStorage.getItem('scouterTheme');
 if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 <script>
-/* CSRF hardening: attach this launch's secret token (injected into the served page as
-   window.__SCOUTER_TOKEN__) to every state-changing request. A cross-origin page can't
-   read the token, so it can't forge a valid write; the agent also validates the Host
-   header (anti DNS-rebinding). Wraps fetch before any app code runs. */
+/* Signing in. Every request to the agent carries a "view" key, and every change also carries a "control" key. Both
+   come from a one-time code that the agent only gives to whoever may run it as administrator. The view key is kept
+   by the browser for 7 days; the control key only lives in this page and ends 15 minutes after the last change.
+   Wraps fetch before any app code runs: a request that needs a key waits until the person has signed in. */
 (function(){
-  var _fetch = window.fetch.bind(window);
+  var _fetch = window.fetch.bind(window), control = '', memView = '', box = null, waiting = null, kind = '';
+  var OPEN = ['/api/health','/api/signin','/api/signout'];
+  function auth(){ return window.__SCOUTER_AUTH__ || {commands:[], keys:null}; }      // injected later in <head>
+  function getView(){
+    if(auth().keys) return auth().keys.view;
+    try{ return localStorage.getItem('scouterView') || memView; }catch(e){ return memView; }
+  }
+  function setView(v){ memView = v; try{ v ? localStorage.setItem('scouterView', v) : localStorage.removeItem('scouterView'); }catch(e){} }
+  function getControl(){ return auth().keys ? auth().keys.control : control; }
   window.fetch = function(input, init){
+    var url;
+    try{ url = new URL((input && input.url) || String(input), location.href); }catch(e){ return _fetch(input, init); }
+    if(url.origin !== location.origin || url.pathname.indexOf('/api/') !== 0) return _fetch(input, init);
     init = init || {};
     var m = (init.method || (input && typeof input==='object' && input.method) || 'GET').toUpperCase();
-    if(m !== 'GET' && m !== 'HEAD'){
+    function go(){
       var h = new Headers(init.headers || (input && typeof input==='object' && input.headers) || {});
-      if(window.__SCOUTER_TOKEN__) h.set('X-Scouter-Token', window.__SCOUTER_TOKEN__);
-      init.headers = h;
+      var v = getView(), c = getControl();
+      if(v) h.set('X-Scouter-View', v);
+      if(m !== 'GET' && m !== 'HEAD' && c) h.set('X-Scouter-Control', c);
+      return _fetch(input, Object.assign({}, init, {headers:h})).then(function(r){
+        var need = r.status === 401 ? r.headers.get('X-Scouter-Auth') : '';
+        if(need !== 'view' && need !== 'control') return r;
+        if(need === 'view' ? getView() !== v : getControl() !== c) return go();        // signed in meanwhile
+        if(need === 'view') setView(''); else control = '';
+        return ask(need).then(function(ok){ return ok ? go() : r; });
+      });
     }
-    return _fetch(input, init).then(function(r){
-      if(r.status===403 && r.headers.get('X-Scouter-Auth')==='reload'){
-        // Token went stale (e.g. the agent restarted out-of-band). Reload once to get a
-        // fresh token; the 10s guard prevents a reload loop if injection is broken.
-        var last = +(sessionStorage.getItem('scouterAuthReload')||0);
-        if(Date.now()-last > 10000){ sessionStorage.setItem('scouterAuthReload', Date.now()); location.reload(); }
-      }
-      return r;
-    });
+    return (getView() || OPEN.indexOf(url.pathname) >= 0) ? go() : ask('view').then(go);
   };
+  function ask(what){
+    if(waiting){ if(what === 'view' && kind !== 'view'){ kind = 'view'; draw(); } return waiting.p; }
+    kind = what; waiting = {};
+    waiting.p = new Promise(function(done){ waiting.done = done; });
+    if(document.readyState !== 'loading') draw(); else document.addEventListener('DOMContentLoaded', draw);
+    return waiting.p;
+  }
+  function finish(ok){
+    var w = waiting; waiting = null; kind = '';
+    if(box){ box.remove(); box = null; rest(false); }
+    if(w) w.done(ok);
+  }
+  function rest(off){                                       // the page behind it can't be used or read out
+    Array.prototype.forEach.call(document.body.children, function(e){ if(e !== box) e.inert = off; });
+  }
+  function draw(){
+    if(!waiting) return;
+    if(box) box.remove();
+    var view = kind === 'view', cmds = auth().commands || [], mono = 'font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;';
+    box = document.createElement('div');
+    box.id = 'signBox';
+    box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-labelledby', 'signTitle');
+    box.style.cssText = 'position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;' +
+      'background:' + (view ? 'var(--bg)' : 'rgba(0,0,0,.55)') + ';color:var(--txt)';
+    box.innerHTML = '<form autocomplete="off" style="box-sizing:border-box;width:100%;max-width:480px;background:var(--panel);border:1px solid var(--line);' +
+      'border-radius:12px;padding:22px 24px;font-size:14px;line-height:1.5">' +
+      '<h2 id="signTitle" style="margin:0 0 6px;font-size:18px;text-transform:none;letter-spacing:0;color:var(--txt)"></h2>' +
+      '<p id="signWhy" style="margin:0 0 14px;color:var(--muted)"></p>' +
+      '<div id="signCmds"></div>' +
+      '<label for="signCode" style="display:block;margin:14px 0 4px">Code</label>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><input id="signCode" maxlength="16" spellcheck="false" autocapitalize="characters" ' +
+      'autocomplete="off" aria-describedby="signErr" style="flex:1 1 160px;min-width:0;' + mono + 'font-size:18px;letter-spacing:2px;padding:8px 10px;' +
+      'background:var(--well);color:var(--txt);border:1px solid var(--line);border-radius:8px">' +
+      '<button class="btn pri" type="submit" style="padding:8px 16px">' + (view ? 'Sign in' : 'Continue') + '</button>' +
+      (view ? '' : '<button class="btn" type="button" id="signCancel" style="padding:8px 14px">Cancel</button>') + '</div>' +
+      '<div id="signErr" role="alert" style="min-height:20px;margin-top:8px;color:var(--hot)"></div></form>';
+    document.body.appendChild(box); rest(true);
+    var q = function(id){ return document.getElementById(id); }, inp = q('signCode');
+    q('signTitle').textContent = view ? 'Sign in to Scouter' : 'Confirm this change';
+    q('signWhy').textContent = view
+      ? 'Scouter shows what every program and person on this computer does, so it first checks that you’re allowed to use it. Run this command in a terminal:'
+      : 'Changes need a new code after the page is opened, or after 15 minutes without a change. Run this command in a terminal:';
+    cmds.forEach(function(c, i){
+      var d = document.createElement('div');
+      d.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0';
+      d.innerHTML = '<code style="flex:1;min-width:0;overflow-wrap:anywhere;' + mono + 'background:var(--well);border:1px solid var(--line);border-radius:8px;padding:8px 10px"></code>' +
+        '<button class="btn" type="button">Copy</button>';
+      d.firstChild.textContent = c;
+      d.lastChild.onclick = function(){ var b = this;
+        navigator.clipboard && navigator.clipboard.writeText(c).then(function(){ b.textContent = 'Copied'; setTimeout(function(){ b.textContent = 'Copy'; }, 1400); }); };
+      if(i){ var o = document.createElement('div'); o.style.color = 'var(--muted)'; o.textContent = 'Or:'; q('signCmds').appendChild(o); }
+      q('signCmds').appendChild(d);
+    });
+    if(q('signCancel')) q('signCancel').onclick = function(){ finish(false); };
+    box.onkeydown = function(e){
+      if(e.key === 'Escape' && kind === 'control') finish(false);
+      if(e.key === 'Tab'){                                  // stay inside the dialog
+        var f = box.querySelectorAll('input,button'), a = f[0], z = f[f.length-1];
+        if(e.shiftKey && document.activeElement === a){ z.focus(); e.preventDefault(); }
+        else if(!e.shiftKey && document.activeElement === z){ a.focus(); e.preventDefault(); }
+      }
+      e.stopPropagation();
+    };
+    box.firstChild.onsubmit = function(e){
+      e.preventDefault();
+      var err = q('signErr'), code = inp.value.trim();
+      if(!code){ err.textContent = 'Type the code the command shows.'; return; }
+      err.textContent = '';
+      _fetch('/api/signin', {method:'POST', headers:{'Content-Type':'application/json','X-Scouter-View':getView()}, body:JSON.stringify({code:code})})
+        .then(function(r){ return r.json(); }).then(function(d){
+          if(!d.ok){ err.textContent = d.error || 'That didn’t work.'; inp.select(); return; }
+          setView(d.view); control = d.control; finish(true);
+        }).catch(function(){ err.textContent = 'Scouter isn’t answering. Is it running?'; });
+    };
+    inp.focus();
+  }
+  window.addEventListener('storage', function(e){           // another tab signed in or out
+    if(e.key !== 'scouterView') return;
+    if(e.newValue && waiting && kind === 'view') finish(true);
+    if(!e.newValue && !auth().keys) location.reload();
+  });
+  window.scouterSignOut = function(){
+    _fetch('/api/signout', {method:'POST', headers:{'X-Scouter-View':getView()}}).catch(function(){}).then(function(){
+      setView(''); control = ''; location.reload(); });
+  };
+  /* Pairing the browser extension: its options page asks for these two values. */
+  function pair(){
+    if(location.hash !== '#pair') return;
+    history.replaceState(null, '', location.pathname + location.search);
+    window.fetch('/api/pair-token', {method:'POST'}).then(function(r){ return r.json(); }).then(function(d){
+      if(!d.ok){ alert(d.error || 'Pairing isn’t available.'); return; }
+      var m = document.createElement('div');
+      m.className = 'modal'; m.setAttribute('role', 'dialog'); m.setAttribute('aria-label', 'Pair Scouter Browser Defense');
+      m.innerHTML = '<div class="modalpanel"><div class="modalhd"><b>Pair Scouter Browser Defense</b><button class="btn" style="margin-left:auto">Close</button></div>' +
+        '<div style="padding:14px 16px;line-height:1.5"><p style="margin:0 0 10px">Open the extension’s <b>Options</b>, paste these two values and save.</p>' +
+        '<label>Agent URL<input readonly id="pairUrl" style="width:100%;box-sizing:border-box;margin:4px 0 12px;padding:8px 10px;font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--well);color:var(--txt);border:1px solid var(--line);border-radius:8px"></label>' +
+        '<label>Pairing token<input readonly id="pairTok" style="width:100%;box-sizing:border-box;margin:4px 0 12px;padding:8px 10px;font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--well);color:var(--txt);border:1px solid var(--line);border-radius:8px"></label>' +
+        '<div class="hint">Keep the token private. Anyone who has it can report threats to this computer and ask it to block sites.</div></div></div>';
+      document.body.appendChild(m);
+      document.getElementById('pairUrl').value = d.url; document.getElementById('pairTok').value = d.token;
+      m.querySelectorAll('input').forEach(function(i){ i.onfocus = function(){ i.select(); }; });
+      m.querySelector('button').onclick = function(){ m.remove(); };
+    }).catch(function(){});
+  }
+  window.addEventListener('hashchange', pair);
+  document.addEventListener('DOMContentLoaded', pair);
 })();
 </script>
 <script>
@@ -125,7 +242,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
     var m = (init.method || (input && typeof input==='object' && input.method) || 'GET').toUpperCase();
     var url = String((input && input.url) || input || '');
     var path = url.split('?')[0].replace(/^https?:\/\/[^/]+/, '');
-    var READS = ['/api/hunt-sql','/api/ti-retrohunt','/api/geo-lookup','/api/rules-test','/api/vt-scan','/api/artifact-status'];
+    var READS = ['/api/hunt-sql','/api/ti-retrohunt','/api/geo-lookup','/api/rules-test','/api/vt-scan','/api/artifact-status','/api/pair-token'];
     if(m !== 'GET' && m !== 'HEAD' && READS.indexOf(path) < 0){
       managedToast();
       return Promise.resolve(new Response(JSON.stringify({ok:false, managed:true,
@@ -1148,6 +1265,7 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
       <span class="pill" id="livePill"><span class="live-dot" id="liveDot"></span><span id="liveTxt">Live</span></span>
       <span class="pill" id="obPill" title="Search everything — processes, IPs, hashes, files, alerts, ATT&CK techniques, threat groups (Ctrl-K)" onclick="obToggle()" style="cursor:pointer">🔍 Search <kbd class="obkbd">Ctrl-K</kbd></span>
       <span class="pill" id="restartPill" title="Restart the agent — reloads the latest code and keeps running at the same address" onclick="restartAgent()" style="cursor:pointer">↻ Restart</span>
+      <span class="pill" id="signOutPill" role="button" tabindex="0" title="End this console session on this browser" onclick="scouterSignOut()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();scouterSignOut();}" style="cursor:pointer">Sign out</span>
       <span class="pill" id="verPill" title="Version" onclick="onVerClick()" style="cursor:pointer">v…</span>
     </div>
     <div class="grow"></div>
@@ -2498,7 +2616,7 @@ function ccLink(text, how){
 }
 function ccOpen(text, how){
   const frag=ccLink(text, how);
-  if(CCHEF.available){ window.open('/cyberchef'+frag, '_blank'); return; }
+  if(CCHEF.available){ window.open('/cyberchef'+frag, '_blank', 'noopener'); return; }
   const msg='No local CyberChef is set up.\n\n'+(CCHEF.hint||'')+
     '\n\nOpen the public one at gchq.github.io instead? Your data rides in the URL fragment, which '+
     'browsers do not send to the server — but you would be running their JavaScript over it.';
@@ -7701,8 +7819,7 @@ function chatRender(){
     (s.sent?('<br>'+s.sent+' alert(s) sent so far.'):'')+'</div>';
 }
 function chatPost(body){
-  return fetch('/api/chat-notify',{method:'POST',headers:{'Content-Type':'application/json',
-    'X-Scouter-Token':(window.__SCOUTER_TOKEN__||'')},body:JSON.stringify(body)})
+  return fetch('/api/chat-notify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     .then(r=>r.json()).then(d=>{ if(d&&d.status){ chatState=Object.assign(chatState||{},d.status); chatRender(); } return d; });
 }
 function chatEnable(on){ chatPost({op:'config', enabled:on}); }
@@ -7760,7 +7877,7 @@ function toggleSection(bodyId, caretId){
   if(caret) caret.textContent = open ? '▾' : '▸';
 }
 // ---- AI assist (optional, provider-agnostic). Advisory for Explain / false-positive checks;
-// as the in-the-loop second stage it can also add or undo a reversible action when armed. ----
+// as the in-the-loop second stage it can also add a reversible action and suggest an undo when armed. ----
 let aiState=null, aiCurrentCtx=null;
 function aiToggleSection(){
   const body=document.getElementById('aiBody'), caret=document.getElementById('aiCaret');
@@ -8407,14 +8524,14 @@ function respRender(s){
         : '<div class="hint">Nothing yet — entries appear as flagged artifacts clear the posture\u2019s confidence floor.</div>';
     }
   }
-  // ---- AI in-the-loop (second stage) — autonomous review that can add or undo reversible actions
+  // ---- AI in-the-loop (second stage) — autonomous review that can add reversible actions and suggest undos
   h+=respAiSectionHTML(s);
   body.innerHTML=h;
 }
 function respAiSectionHTML(s){
   const aa=s.ai_auto||'off', locked=s.locked, avail=s.ai_available, canLive=s.ai_can_live;
   let h='<h2 style="margin-top:14px">AI in-the-loop <span class="hint" style="font-weight:400">(autonomous)</span></h2>';
-  h+=`<div class="hint" style="margin-bottom:6px">After the deterministic stage, your AI reviews each alert and can take <b>additional reversible</b> actions — or <b>undo</b> a deterministic one it judges a false positive. Reversible-only, bounded by the same circuit breaker. Every AI decision + its reasoning is written to each alert's audit log and <code>ai-audit.log</code>.</div>`;
+  h+=`<div class="hint" style="margin-bottom:6px">After the deterministic stage, your AI reviews each alert and can take <b>additional reversible</b> actions. It can also <b>suggest undoing</b> a containment it judges a false positive; undoing is always your decision. Reversible-only, bounded by the same circuit breaker. Every AI decision + its reasoning is written to each alert's audit log and <code>ai-audit.log</code>.</div>`;
   if(locked){ return h+'<div class="hint" style="color:var(--sev-medium)">🔒 disabled — relaunch without <code>--no-response</code></div>'; }
   if(!avail){ return h+'<div class="hint" style="color:var(--sev-medium)">⚠ Configure <b>AI Assist</b> (endpoint + model) in the sidebar to enable this.</div>'; }
   const liveAttr = canLive ? '' : 'disabled title="arm Defensive or Counter-Offensive first"';
@@ -8424,18 +8541,19 @@ function respAiSectionHTML(s){
     `<button class="btn cnt ${aa==='live'?'pri':''}" style="padding:3px 11px;font-size:11px" ${liveAttr} onclick="respSetAiAuto('live')">🤖 Live</button>`+
     `<span class="hint" style="align-self:center">${aa==='live'?'AI ACTING autonomously':(aa==='dry-run'?'AI reviewing (logs only)':'not running')}</span></div>`;
   if(aa==='live'){
-    h+=`<div class="hint" style="margin-bottom:6px;color:var(--sev-high)">🤖 The AI is autonomously taking reversible actions (and may undo deterministic ones). Its reasoning is logged per alert.</div>`;
+    h+=`<div class="hint" style="margin-bottom:6px;color:var(--sev-high)">🤖 The AI is autonomously taking reversible actions. Its reasoning is logged per alert.</div>`;
   }
   const alog=(s.auto_log||[]).filter(e=>e.ai);
   if(aa==='dry-run'||aa==='live'){
     h+= alog.length
       ? `<div class="hint" style="margin-bottom:3px">AI decisions (newest first):</div>`+alog.map(e=>{
           const did=e.executed===true;
-          const col=e.decision==='undo'?'var(--good)':(did?'var(--accent2)':'var(--sev-low)');
+          const col=e.suggest_undo?'var(--good)':(did?'var(--accent2)':'var(--sev-low)');
           const act=e.action?` → ${esc(e.action)}`:'';
           const tag=`🤖 ${esc(e.decision)}${act}${did?'':(e.action?' (would)':'')}`;
           return `<div class="astrow" style="align-items:flex-start"><span class="astbadge" style="color:${col}">${tag}</span>`+
             `<span class="astval" title="${esc(e.label||'')}">${esc(e.label||e.node_id||'')}<div class="hint" style="font-size:9.5px;margin-top:1px">${esc(e.assessment||'')}</div></span>`+
+            (e.suggest_undo&&(s.active||[]).some(a=>a.token===e.suggest_undo)?`<button class="btn def" title="Reverse this containment" onclick="respUndo(${jsq(e.suggest_undo)})">Undo</button>`:'')+
             `<span class="hint" style="font-size:9.5px">${esc(e.iso||'')}</span></div>`; }).join('')
       : '<div class="hint">Nothing yet — the AI reviews flagged alerts as they arrive.</div>';
   }
@@ -8443,7 +8561,7 @@ function respAiSectionHTML(s){
 }
 function respSetAiAuto(mode){
   if(mode==='live'){
-    const typed=prompt('Enable LIVE in-the-loop AI.\n\nYour AI will AUTONOMOUSLY take reversible actions (suspend / block-IP / quarantine / disable) and may UNDO deterministic actions it judges false positives — without asking. Reversible-only; a circuit breaker stops runaway action; every decision is logged per alert.\n\nType LIVE to confirm:');
+    const typed=prompt('Enable LIVE in-the-loop AI.\n\nYour AI will AUTONOMOUSLY take reversible actions (suspend / block-IP / quarantine / disable) without asking. It can suggest undoing a containment, but never does it. Reversible-only; a circuit breaker stops runaway action; every decision is logged per alert.\n\nType LIVE to confirm:');
     if((typed||'').trim().toUpperCase()!=='LIVE') return;
   }
   fetch('/api/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'set-ai-auto',mode})})

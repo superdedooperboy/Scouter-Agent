@@ -69,7 +69,9 @@ Anything that could compromise a host running Scouter or the mesh, for example:
 
 - A way for a reporting agent, a mesh, or an unauthenticated network peer to execute code,
   read files, or escalate privileges beyond what the trust model intends.
-- Bypasses of the write guards (CSRF token / Host validation), the enrollment-token or
+- Bypasses of the console's sign-in: reading or changing anything through it without a one-time code, as another
+  program or user on the same computer, or from a web page.
+- Bypasses of the Host and Origin checks, the enrollment-token or
   admin-token gates, or the read-only hunt/relay boundaries.
 - A path by which attacker-controlled **telemetry** (process names, connection metadata,
   file paths, alert content) causes the agent, the mesh, or a browser client to do

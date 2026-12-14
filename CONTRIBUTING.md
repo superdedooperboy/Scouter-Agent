@@ -73,7 +73,8 @@ in the PR is welcome) rather than assuming — the UIs are the product.
 
 Changes near these get scrutinised harder; call them out explicitly in your PR:
 
-- **The write path** (`/api/*` POST handlers, the CSRF/Host guards, the mesh relay).
+- **The console's sign-in and the write path** (the `console sign-in` block, `/api/*` handlers, the Host and Origin
+  checks, the mesh relay).
 - **The enrollment-token and admin-token gates**, and anything touching the read-only
   boundary of hunts / the API relay.
 - **Response / containment** (reversibility, the auto-response and AI-in-the-loop

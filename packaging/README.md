@@ -107,7 +107,8 @@ sudo launchctl print system/com.scouter.agent | head        # daemon loaded + ru
 sudo python3 "/Library/Application Support/Scouter/agent/agent.py" --service-status
 ```
 
-The service serves its console on `http://127.0.0.1:8787` (loopback only). The **Sensors** tab reports
+The service serves its console on `http://localhost:8787` (this computer only). Whoever opens it signs in with a code
+from `sudo scouter`, so it needs an administrator of that Mac. The **Sensor Health** tab reports
 whether Full Disk Access and Endpoint Security are active — the honest check that the profile worked.
 
 ## Updating and uninstalling

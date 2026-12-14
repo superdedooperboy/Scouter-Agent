@@ -44,6 +44,6 @@ If you run the free, open-source **Scouter agent** on your computer, you can pai
 - confirm a flagged destination against **live malware blocklists**, and
 - **block a malicious site across your whole device** (not just the browser) with one click — reversibly.
 
-To pair: in the agent, open `http://127.0.0.1:<port>/api/ext/pair-info` to see your agent URL and a
-pairing token, then paste both into the extension's **Options** and click **Save** → **Test connection**.
+To pair: in the agent, open `http://127.0.0.1:<port>/api/ext/pair-info`, sign in to the console if it asks, to see
+your agent URL and a pairing token, then paste both into the extension's **Options** and click **Save** → **Test connection**.
 You can unpair any time; the guard keeps working standalone either way.

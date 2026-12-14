@@ -52,6 +52,7 @@ import glob
 import gzip
 import errno
 import hashlib
+import http.client
 import hmac
 import io
 import ipaddress
@@ -1708,19 +1709,61 @@ def find_tool(name):
 # which process a pid means.
 HTTP_SOCKET_TIMEOUT = 30                         # seconds a console connection may stay silent
 HTTP_MAX_BODY = 8 * 1024 * 1024                  # the largest request any console route needs is far smaller
-HTTP_MAX_ACTIVE = 96                             # console requests served at once
+HTTP_MAX_ACTIVE = 96                             # console connections served at once
 
 
 class ConsoleServer(ThreadingHTTPServer):
-    """The console's HTTP server. At most HTTP_MAX_ACTIVE requests run at once; another one is told to come
-    back, so opening connections can't make the agent start threads without end."""
+    """The console's HTTP server. It serves at most HTTP_MAX_ACTIVE connections. Any local program can open more, so
+    when it is full the oldest one that hasn't shown a valid key makes room: otherwise such a program could keep the
+    operator out. The agent itself doesn't depend on this at all, see console_inside."""
+    request_queue_size = 128
 
     def __init__(self, *args, **kwargs):
-        self._slots = threading.BoundedSemaphore(HTTP_MAX_ACTIVE)
+        self._max, self._lock = HTTP_MAX_ACTIVE, threading.Condition()
+        self._open = {}                              # connection: has it shown a valid key? Oldest first
+        self._serving, self._beat = 0, float("-inf")
         super().__init__(*args, **kwargs)
 
+    def service_actions(self):
+        self._beat = time.monotonic()
+
+    def alive(self, within=30):
+        """Whether the loop that accepts connections is running."""
+        return self.fileno() >= 0 and time.monotonic() - self._beat < within
+
+    def keep(self, request):
+        """This connection has shown a valid key, so it doesn't have to make room."""
+        with self._lock:
+            if request in self._open:
+                self._open[request] = True
+
+    def _admit(self, request):
+        """Make room for a connection, or say that there is none."""
+        with self._lock:
+            if len(self._open) >= self._max:
+                old = next((r for r, kept in self._open.items() if not kept), None)
+                if old is None:
+                    return False
+                del self._open[old]
+                try:
+                    old.shutdown(socket.SHUT_RDWR)   # its thread wakes up and ends
+                except OSError:
+                    pass
+            # Threads that were told to end may need a moment. Waiting here also slows down whoever opens so many.
+            if not self._lock.wait_for(lambda: self._serving < 2 * self._max, timeout=1):
+                return False
+            self._open[request] = False
+            self._serving += 1
+            return True
+
+    def _gone(self, request):
+        with self._lock:
+            self._open.pop(request, None)
+            self._serving -= 1
+            self._lock.notify()
+
     def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
+        if not self._admit(request):
             try:
                 request.settimeout(1)
                 request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\n"
@@ -1732,14 +1775,14 @@ class ConsoleServer(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._slots.release()                # no thread was started, so nothing else gives it back
+            self._gone(request)                      # no thread was started, so nothing else gives it back
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._slots.release()
+            self._gone(request)
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
@@ -2036,13 +2079,17 @@ def console_key_clear(folder):
     try:
         for name in os.listdir(folder):
             m = re.fullmatch(r"console-(\d+)\.json", name)
+            if not m:
+                continue
             with open(os.path.join(folder, name)) as f:
-                pid = int((json.load(f) or {}).get("pid") or 0) if m else 0
+                pid = int((json.load(f) or {}).get("pid") or 0)
             try:
                 if pid > 0:
                     os.kill(pid, 0)
             except ProcessLookupError:
                 os.unlink(os.path.join(folder, name))
+                if os.path.lexists(console_socket(m.group(1), folder)):
+                    os.unlink(console_socket(m.group(1), folder))
         os.rmdir(folder)
     except (OSError, ValueError, AttributeError):
         pass                                          # an agent started by hand still uses it
@@ -2063,22 +2110,28 @@ def console_keys(port):
     return [k for k in (console_key_read(port, folder, uid) for folder, uid in places) if k]
 
 
-def console_local(port, path, body=None, key="", timeout=5):
-    """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered."""
-    req = urllib.request.Request("http://127.0.0.1:%d%s" % (int(port), path),
-                                 data=None if body is None else json.dumps(body).encode("utf-8"),
-                                 headers={"X-Scouter-Key": key, "Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # never through a proxy: it carries the key
-    try:
+def console_local(port, path, body=None, key="", timeout=5, folder=None):
+    """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered. Through its own
+    user's private socket if there is one, else through the network port."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    why = ""
+    for private in (True, False):
+        c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)     # never through a proxy
         try:
-            with opener.open(req, timeout=timeout) as r:
-                status, raw = r.status, r.read(8 * 1024 * 1024)
-        except urllib.error.HTTPError as e:
-            status, raw = e.code, e.read(65536)
-        d = json.loads(raw.decode("utf-8", "replace"))
-        return status, d if isinstance(d, dict) else {}
-    except Exception as e:  # noqa: BLE001 - nothing there, or something that isn't Scouter
-        return None, str(e)[:120]
+            if private:
+                c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.sock.settimeout(timeout)
+                c.sock.connect(console_socket(port, folder))
+            c.request("GET" if data is None else "POST", path, data,
+                      {"X-Scouter-Key": key, "Content-Type": "application/json"})
+            r = c.getresponse()
+            d = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", "replace"))
+            return r.status, d if isinstance(d, dict) else {}
+        except Exception as e:  # noqa: BLE001 - nothing there, or something that isn't Scouter
+            why = str(e)[:120]
+        finally:
+            c.close()
+    return None, why
 
 
 def console_new_code(port, seconds=CONSOLE_CODE_SECS):
@@ -2211,8 +2264,8 @@ class ConsoleAuth:
         return code[:4] + "-" + code[4:]
 
     def sign_in(self, text, view=""):
-        """{"view", "control"} for the right code, else None. Wrong codes are answered one at a time and slowly, and
-        never shut out the right one: otherwise any program could keep the operator from signing in."""
+        """{"view", "control"} for the right code, else None. Wrong codes only raise an alert. They don't pause signing
+        in, or any program could keep the operator out; the number of possible codes is what stops guessing."""
         digest = self._digest("".join(ch for ch in str(text or "")[:64].upper() if ch.isalnum()))
         with self.lock:
             code, now = self._code, self.clock()
@@ -2230,7 +2283,6 @@ class ConsoleAuth:
                 self._control[self._digest(control)] = [now, now + CONSOLE_CONTROL_SECS, vd]
                 wrong = None
             else:
-                time.sleep(0.01)
                 self._wrong = [t for t in self._wrong if 0 <= now - t < CONSOLE_WRONG_SECS][-CONSOLE_WRONG_ALERT:] + [now]
                 wrong = len(self._wrong)
                 tell = wrong >= CONSOLE_WRONG_ALERT and not 0 <= now - self._alerted < CONSOLE_WRONG_SECS
@@ -2306,8 +2358,17 @@ class ConsoleSignIn:
         return bool(self.mesh_token) and secrets.compare_digest(
             ConsoleAuth._digest(self.headers.get("X-Scouter-Token")), ConsoleAuth._digest(self.mesh_token))
 
+    def _keep(self, known):
+        """`known`, and if so this connection doesn't have to make room for others."""
+        if known and hasattr(self.server, "keep"):
+            self.server.keep(self.connection)
+        return known
+
     def _has_view(self):
-        return self._relayed() or self.auth.can_view(self.headers.get("X-Scouter-View"))
+        return self._keep(self._relayed() or self.auth.can_view(self.headers.get("X-Scouter-View")))
+
+    def _has_key(self):
+        return self._keep(self.auth.is_key(self.headers.get("X-Scouter-Key")))
 
     def _drain(self):
         """Read the request's body before refusing it: closing with it unread can lose the answer."""
@@ -2338,7 +2399,7 @@ class ConsoleSignIn:
     def _may_get(self, path):
         if path in self.OPEN_GET or path in self.OWN_KEY_GET or path == "/cyberchef" or path.startswith("/cyberchef/"):
             return True
-        if self._has_view() or self.auth.is_key(self.headers.get("X-Scouter-Key")):
+        if self._has_view() or self._has_key():
             return True
         if path in self.STATUS_GET:
             priv = "full" if os.geteuid() == 0 else "user"
@@ -2394,7 +2455,7 @@ class ConsoleSignIn:
     def _signin_post(self, path):
         """The sign-in routes. True if `path` was one of them."""
         if path == "/api/signin/code":
-            if not self.auth.is_key(self.headers.get("X-Scouter-Key")):
+            if not self._has_key():
                 self._drain()
                 self._send_json({"ok": False, "error": "forbidden"}, status=403)
                 return True
@@ -2426,6 +2487,61 @@ class ConsoleServer6(ConsoleServer):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         socketserver.TCPServer.server_bind(self)                   # without HTTPServer's name lookup
         self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
+def console_inside(server, method, path, headers=None, body=None, timeout=20, most=64 * 1024 * 1024):
+    """Ask this agent's own console from inside the agent: (HTTP status, at most `most` + 1 bytes). It runs the same
+    handler over a private pair of sockets, so no other program can take its place, see it or be in the way."""
+    ours, theirs = socket.socketpair()
+
+    def serve():
+        try:
+            server.RequestHandlerClass(theirs, ("127.0.0.1", 0), server)
+        except Exception:  # noqa: BLE001 - as for any other request
+            server.handle_error(theirs, ("127.0.0.1", 0))
+        finally:
+            theirs.close()
+    try:
+        ours.settimeout(timeout)
+        threading.Thread(target=serve, daemon=True).start()
+        c = http.client.HTTPConnection("127.0.0.1", timeout=timeout)
+        c.sock = ours
+        c.request(method, path, body, dict(headers or {}))
+        r = c.getresponse()
+        return r.status, r.read(most + 1)
+    finally:
+        ours.close()
+
+
+class ConsoleServerLocal(ConsoleServer):
+    """The same console on a socket file next to the key that only the agent's own user can reach, so that getting a
+    sign-in code works whatever other users do to the network port."""
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        try:
+            os.unlink(self.server_address)                         # from an agent that didn't stop cleanly
+        except FileNotFoundError:
+            pass
+        self.socket.bind(self.server_address)
+        os.chmod(self.server_address, 0o600)
+        self.server_name, self.server_port = "localhost", 0
+
+    def get_request(self):
+        return self.socket.accept()[0], ("127.0.0.1", 0)
+
+
+def console_socket(port, folder=None):
+    return os.path.join(folder or console_key_dir(), "console-%d.sock" % int(port))
+
+
+def console_server_local(port, handler, folder=None):
+    """The server, or None where it can't be had: --sign-in then uses the network port. After console_key_write, which
+    makes the folder private."""
+    try:
+        return ConsoleServerLocal(console_socket(port, folder), handler)
+    except OSError:
+        return None
 
 
 def console_server6(port, handler):
@@ -36073,7 +36189,7 @@ def make_handler(cache):
             if not ext:
                 self._send_json({"ok": False, "error": "browser extension endpoints are disabled"}, status=403)
                 return False
-            if not ext.ok(self.headers.get("X-Scouter-Ext-Token") or ""):
+            if not self._keep(ext.ok(self.headers.get("X-Scouter-Ext-Token") or "")):
                 self._send_json({"ok": False, "error": "forbidden: pair the browser extension first"}, status=403)
                 return False
             return True
@@ -39545,7 +39661,6 @@ class MeshReporter:
 
     def __init__(self, cache, secrets=None, settings_file=None):
         self.cache = cache
-        self.self_port = 8787                 # this agent's own HTTP port (set from --port in main)
         self.secrets = secrets or SecretStore()
         self.settings_file = settings_file or MESH_SETTINGS_FILE
         self.lock = threading.Lock()
@@ -40959,8 +41074,18 @@ class MeshReporter:
         if hid:
             self._report_hunt_result(hid, res, cap)
 
+    def _ask_console(self, method, path, data=None):
+        """(HTTP status, body) of this agent's own console, with the relay's token. Never over the network: a local
+        program can fill the console's port, and must not be able to keep the mesh from acting on this host."""
+        server = getattr(self.cache, "http_server", None)
+        if server is None:
+            raise OSError("the console isn't ready yet")
+        return console_inside(server, method, self.fleet.local_path(path), {
+            "Content-Type": "application/json", "X-Scouter-Token": getattr(self.cache, "mesh_write_token", "") or ""},
+            data, most=self.VIEW_MAX_BYTES)
+
     def _run_apiget(self, params):
-        """Fetch ONE whitelisted read-only GET endpoint from THIS agent's own HTTP server over loopback
+        """Fetch ONE whitelisted read-only GET endpoint from THIS agent's own console, inside the agent,
         and return its parsed JSON as `view`. Reuses the exact handler the local UI hits, so the mesh
         Full-view sees identical data — but only for GET endpoints in VIEW_WHITELIST (never actions)."""
         path = str(params.get("path") or "").strip()
@@ -40971,17 +41096,14 @@ class MeshReporter:
             # /api/alerts is uncapped for the LOCAL UI; bound the RELAYED copy so a large alert history
             # stays under VIEW_MAX_BYTES (the Full-view mirror shows the most recent slice).
             path += ("&" if "?" in path else "?") + "limit=2000"
-        url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
         try:
-            req = urllib.request.Request(url, method="GET", headers={"X-Scouter-Token": getattr(self.cache, "mesh_write_token", "")})   # loopback → no auth needed (local UI parity)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                raw = r.read(self.VIEW_MAX_BYTES + 1)
+            status, raw = self._ask_console("GET", path)
+            if not 200 <= status < 300:
+                return {"ok": False, "error": f"local endpoint {base} returned HTTP {status}"}
             if len(raw) > self.VIEW_MAX_BYTES:
                 return {"ok": False, "error": "view too large to relay (try a narrower endpoint)"}
             return {"ok": True, "columns": [], "rows": [],
                     "view": self.fleet.relay(base, json.loads(raw.decode("utf-8", "replace")))}
-        except urllib.error.HTTPError as e:
-            return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}"}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"could not read local endpoint: {str(e)[:120]}"}
 
@@ -40999,28 +41121,22 @@ class MeshReporter:
         base = path.split("?", 1)[0]
         if base not in self.WRITE_WHITELIST:
             return {"ok": False, "error": f"endpoint not permitted for remote management: {base}"}
-        csrf = getattr(self.cache, "mesh_write_token", "") or ""
         body = self.fleet.local(params.get("body"))
         data = json.dumps(body).encode("utf-8") if body is not None else b""
-        url = f"http://127.0.0.1:{int(self.self_port)}{self.fleet.local_path(path)}"
         try:
-            req = urllib.request.Request(url, data=data, method="POST",
-                                         headers={"Content-Type": "application/json",
-                                                  "X-Scouter-Token": csrf})   # satisfy the write guard
-            with urllib.request.urlopen(req, timeout=20) as r:
-                raw = r.read(self.VIEW_MAX_BYTES + 1)
+            status, raw = self._ask_console("POST", path, data)
+            if not 200 <= status < 300:
+                self._audit_apipost(base, False)
+                why = ""
+                if base == "/api/mcp-supply-chain":      # a refused or unsaved policy: the mesh shows the reason
+                    try:
+                        why = str(json.loads(raw[:65536].decode("utf-8", "replace")).get("error") or "")[:300]
+                    except (ValueError, AttributeError):
+                        pass
+                return {"ok": False, "error": f"local endpoint {base} returned HTTP {status}" + (why and ": " + why)}
             out = json.loads(raw.decode("utf-8", "replace")) if raw else {"ok": True}
             self._audit_apipost(base, bool(out.get("ok", True)))
             return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": self.fleet.relay(base, out)}
-        except urllib.error.HTTPError as e:
-            self._audit_apipost(base, False)
-            why = ""
-            if base == "/api/mcp-supply-chain":          # a refused or unsaved policy: the mesh shows the reason
-                try:
-                    why = str(json.loads(e.read(65536).decode("utf-8", "replace")).get("error") or "")[:300]
-                except (OSError, ValueError, AttributeError):
-                    pass
-            return {"ok": False, "error": f"local endpoint {base} returned HTTP {e.code}" + (why and ": " + why)}
         except Exception as e:  # noqa: BLE001
             self._audit_apipost(base, False)
             return {"ok": False, "error": f"could not reach local endpoint: {str(e)[:120]}"}
@@ -41225,17 +41341,18 @@ def _release_verify_commit(d, commit, signers_path, allow_unverified=False):
                    "(%s)" % ((err or out or "").strip()[:160]))
 
 
-def _update_health_probe(port, expect_version=None, timeout=5):
-    """A real health signal for a staged update: the agent's own HTTP server answers /api/health and
-    (optionally) reports the version we expect to be running. Confirms the new code actually came up and
-    is SERVING — not merely that the process survived a 90-second timer. Returns True/False, never
-    raises."""
+def _update_health_probe(server, expect_version=None, timeout=5):
+    """A real health signal for a staged update: the agent's own console accepts connections, answers /api/health
+    and (optionally) reports the version we expect to be running. Confirms the new code actually came up and
+    is SERVING — not merely that the process survived a 90-second timer. It asks inside the agent, because any
+    local program can fill the network port, and would then make a good update look broken and roll it back.
+    Returns True/False, never raises."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % int(port), timeout=timeout) as r:
-            d = json.loads((r.read().decode("utf-8", "replace") or "{}"))
+        status, raw = console_inside(server, "GET", "/api/health", timeout=timeout)
+        d = json.loads(raw.decode("utf-8", "replace") or "{}")
+        if status != 200 or not d.get("ok") or not server.alive():
+            return False
     except Exception:  # noqa: BLE001
-        return False
-    if not d.get("ok"):
         return False
     if expect_version and str(d.get("version") or "") != str(expect_version):
         return False
@@ -43629,7 +43746,6 @@ def main():
     cache.browser_threats = None if args.no_browser_ext else BrowserThreats()
     updater.start()                      # background, cached 24h; no-op with --no-update-check
     mesh = MeshReporter(cache, secrets=secrets)          # Scouter Mesh: optional fleet reporting (off unless --mesh-url)
-    mesh.self_port = args.port
     mesh.apply_cli(url=args.mesh_url, token=args.mesh_token, interval=args.mesh_interval,
                    name=args.mesh_name, insecure=args.mesh_insecure)
     cache.mesh = mesh
@@ -43705,6 +43821,9 @@ def main():
         threading.Thread(target=cache.console_auth.alert, args=(warn,), daemon=True).start()
     try:
         console_key_write(args.port, cache.console_auth.key)
+        local = console_server_local(args.port, handler)
+        if local:
+            threading.Thread(target=local.serve_forever, daemon=True).start()
     except OSError as e:
         print("  ⚠ Could not save the key that asks for sign-in codes (%s), so --sign-in won't work" % e)
     priv = "FULL system visibility (root)" if os.geteuid() == 0 else "user-level (run with sudo for full visibility)"
@@ -43901,7 +44020,7 @@ def main():
     # the marker survives, the boot count climbs, and a persistently-broken update is rolled back instead.
     if _staged and _staged.get("action") == "watching":   # probation only — never after a failed rollback
         _exp_sha = _staged.get("new_sha")
-        _hc = (lambda: _update_health_probe(args.port, __version__))
+        _hc = (lambda: _update_health_probe(server, __version__))
         def _reexec_restored():
             py = sys.executable or "python3"
             try:

@@ -11,7 +11,6 @@ folders.
 No network, no real home folder, no real Keychain. Pure stdlib.
     python3 -m unittest discover -s tests -v
 """
-import io
 import json
 import os
 import sys
@@ -168,7 +167,7 @@ class Boundary(unittest.TestCase):
             def __getattr__(self, name):
                 return None
         m = agent.MeshReporter.__new__(agent.MeshReporter)
-        m.cache, m.fleet, m.host_id, m.host_label, m.self_port = Cache(), agent.FleetView(homes=self.homes), "id", "h", 1
+        m.cache, m.fleet, m.host_id, m.host_label = Cache(), agent.FleetView(homes=self.homes), "id", "h"
         m.counts = {}
         return m
 
@@ -180,15 +179,7 @@ class Boundary(unittest.TestCase):
 
     def relay(self, m, base, body):
         """What _run_apiget sends when the local view answers `body`."""
-        raw = json.dumps(body).encode()
-
-        class R(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-        with mock.patch.object(agent.urllib.request, "urlopen", lambda req, timeout=20: R(raw)):
+        with mock.patch.object(m, "_ask_console", lambda method, path, data=None: (200, json.dumps(body).encode())):
             res = m._run_apiget({"path": base})
         self.assertTrue(res["ok"], res)
         return res["view"]

@@ -129,23 +129,57 @@ class Console(Temp):
             self.assertIn(" %d " % code, self.raw(head % extra), extra)
         self.assertIn(" 401 ", self.raw(head % "Content-Length: 0"))                 # reached the sign-in check
 
-    def test_connections_are_limited_and_given_back(self):
-        with mock.patch.object(agent, "HTTP_MAX_ACTIVE", 4):
+    def limited(self, most):
+        with mock.patch.object(agent, "HTTP_MAX_ACTIVE", most):
             srv = agent.ConsoleServer(("127.0.0.1", 0), agent.make_handler(self.cache))
         threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         self.port = srv.server_address[1]
+        return srv
+
+    def test_connections_are_limited_and_the_oldest_makes_room(self):
+        srv = self.limited(4)
         before = threading.active_count()
         held = [socket.create_connection(srv.server_address, timeout=10) for _ in range(40)]
-        self.assertTrue(until(lambda: srv._slots._value == 0))
+        self.assertTrue(until(lambda: len(srv._open) == 4 and srv._serving == 4))
         self.assertLessEqual(threading.active_count() - before, 4)
-        with socket.create_connection(srv.server_address, timeout=10) as s:
-            self.assertIn(b" 503 ", s.recv(100))
+        self.assertEqual([s.recv(1) for s in held[:36]], [b""] * 36)       # told to go, oldest first
+        self.assertEqual(self.ask("GET", "/api/health")[0], 200)           # a new one gets its answer
         for s in held:
             s.close()
-        self.assertTrue(until(lambda: srv._slots._value == 4))
-        self.assertEqual(self.ask("GET", "/api/health")[0], 200)
+        self.assertTrue(until(lambda: not srv._open and not srv._serving))
+
+    def test_a_connection_with_a_valid_key_keeps_its_place(self):
+        srv, go, asked = self.limited(3), threading.Event(), threading.Semaphore(0)
+
+        def slow(*a, **k):
+            asked.release()
+            go.wait(10)
+            return {"nodes": [], "edges": []}
+        self.cache.get = slow
+        auth = self.cache.console_auth
+        key = {"X-Scouter-View": auth.sign_in(auth.new_code())["view"]}
+        got = []
+        ts = [threading.Thread(target=lambda: got.append(self.ask("GET", "/api/snapshot", headers=key)[0])) for _ in range(2)]
+        for t in ts:
+            t.start()
+        self.assertTrue(all(asked.acquire(timeout=10) for _ in ts))
+        for _ in range(30):                                                # these only push each other out
+            socket.create_connection(srv.server_address, timeout=10).close()
+        idle = [socket.create_connection(srv.server_address, timeout=10) for _ in range(5)]
+        self.assertTrue(until(lambda: sorted(srv._open.values()) == [False, True, True]))
+        third = threading.Thread(target=lambda: got.append(self.ask("GET", "/api/snapshot", headers=key)[0]))
+        third.start()
+        self.assertTrue(asked.acquire(timeout=10))
+        with socket.create_connection(srv.server_address, timeout=10) as s:
+            self.assertIn(b" 503 ", s.recv(100))                           # only keys inside: nobody has to go
+        go.set()
+        for t in ts + [third]:
+            t.join(10)
+        self.assertEqual(got, [200] * 3)
+        for s in idle:
+            s.close()
 
     def test_a_silent_connection_is_closed(self):
         self.assertEqual(self.srv.RequestHandlerClass.timeout, agent.HTTP_SOCKET_TIMEOUT)

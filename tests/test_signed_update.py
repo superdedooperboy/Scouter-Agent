@@ -1615,9 +1615,9 @@ class HealthGatedConfirmTests(unittest.TestCase):
         agent.staged_update_mark_healthy(self.tmp, expected_sha="NEWSHA", health_ok=lambda: True)
         self.assertEqual(agent.staged_update_state(self.tmp)["state"], "healthy")   # terminal outcome retained (round 5)
 
-    def test_health_probe_false_when_nothing_listening(self):
-        # No server on this port → probe returns False rather than raising.
-        self.assertFalse(agent._update_health_probe(1, expect_version="9.9.9", timeout=1))
+    def test_the_health_probe_wants_a_console_that_serves_this_version(self):
+        # The flood and the real answers are in test_console_sign_in.py.
+        self.assertFalse(agent._update_health_probe(None, expect_version="9.9.9", timeout=1))
 
 
 if __name__ == "__main__":

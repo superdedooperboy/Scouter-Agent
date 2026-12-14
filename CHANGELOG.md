@@ -40,7 +40,8 @@ agents, versioned independently.
 - **Security: The Linux console answered requests made under another name.** A web page could use DNS rebinding to
   read the console's data. Changes were already refused. macOS was not affected.
 - **Security: Any local program could exhaust the agent.** Both agents. Console requests now have a size limit, a time
-  limit and a limit on how many run at once. The syslog listener limits how many TCP senders are connected.
+  limit and a limit on how many run at once. A program that fills them can't keep you or the managing server out.
+  The syslog listener limits how many TCP senders are connected.
 - **Security: The mesh token appeared in recorded command lines.** Both agents. Anyone who could open the console could
   read it there. It is now hidden in the process list, history, events and shell history, and older rows are
   cleaned once after the upgrade.

@@ -2,13 +2,16 @@
 """Who may use the console: One-time codes, the view and control keys, and that every route asks for them. Real
 servers and files; the same file runs in both agents' test folders.
 """
+import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -279,7 +282,141 @@ class Routes(test_local_safety.Console):
         self.assertEqual(self.ask("GET", "/api/snapshot")[0], 401)       # another site's page still can't
 
 
+class Flood(test_local_safety.Console):
+    """A local program fills the console's port for as long as it likes. Console's own tests run here again too."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth = self.cache.console_auth
+        self.cache.http_server, self.cache.invalidate = self.srv, lambda: None
+        self.stop = threading.Event()
+        self.addCleanup(self.stop.set)
+
+    def flood(self, first, threads=40):
+        """Open connections, send `first`, hold on to them, and open new ones as soon as they are closed."""
+        def one():
+            while not self.stop.is_set():
+                try:
+                    with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+                        s.sendall(first)
+                        s.settimeout(0.2)
+                        while not self.stop.is_set():
+                            try:
+                                if not s.recv(65536):
+                                    break
+                            except socket.timeout:
+                                pass
+                except OSError:
+                    time.sleep(0.01)
+        with mock.patch.object(agent, "HTTP_MAX_ACTIVE", 24):
+            self.srv = self.cache.http_server = agent.ConsoleServer(("127.0.0.1", 0), agent.make_handler(self.cache))
+        self.auth = self.cache.console_auth
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        ts = [threading.Thread(target=one, daemon=True) for _ in range(threads)]
+        for t in ts:
+            t.start()
+        self.addCleanup(lambda: [t.join(10) for t in ts])
+        self.addCleanup(self.stop.set)
+        return ts
+
+    def relay(self):
+        m = agent.MeshReporter.__new__(agent.MeshReporter)
+        m.cache, m.fleet, m.counts = self.cache, types.SimpleNamespace(
+            local_path=lambda p: p, local=lambda b: b, relay=lambda base, v: v), {}
+        self.resp.remote_enabled = True
+        return m
+
+    def test_the_mesh_still_acts_while_the_port_is_full(self):
+        m, self.resp.mode = self.relay(), "scouting"
+        self.assertIn("isn't ready", agent.MeshReporter._run_apiget(
+            types.SimpleNamespace(cache=types.SimpleNamespace(), VIEW_WHITELIST={"/api/respond"}, fleet=m.fleet,
+                                  VIEW_MAX_BYTES=1, _ask_console=lambda *a: agent.MeshReporter._ask_console(
+                                      types.SimpleNamespace(cache=types.SimpleNamespace()), *a)),
+            {"path": "/api/respond"})["error"])
+        self.flood(b"GET / HTTP/1.1\r\n")
+        self.assertTrue(test_local_safety.until(lambda: len(self.srv._open) == 24))
+        for _ in range(5):
+            out = m._run_apipost({"path": "/api/respond", "body": {"op": "set-mode", "mode": "defensive"}})
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(self.resp.mode, "defensive")
+            self.assertTrue(m._run_apiget({"path": "/api/respond"})["ok"])
+            self.resp.mode = "scouting"
+        self.assertTrue(agent._update_health_probe(self.srv, agent.__version__))
+
+    def test_the_relay_reports_what_the_console_answered(self):
+        m = self.relay()
+        self.cache.mesh_write_token = "not it"
+        for out in (m._run_apiget({"path": "/api/respond"}), m._run_apipost({"path": "/api/respond", "body": {}})):
+            self.assertEqual((out["ok"], out["error"]), (False, "local endpoint /api/respond returned HTTP 401"))
+        with mock.patch.object(agent.MeshReporter, "VIEW_MAX_BYTES", 10):
+            self.cache.mesh_write_token = self.srv.RequestHandlerClass.mesh_token
+            self.assertIn("too large", m._run_apiget({"path": "/api/respond"})["error"])
+
+    def test_signing_in_works_while_the_port_is_full(self):
+        for first in (b"GET / HTTP/1.1\r\n", b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                      b"POST /api/signin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{\"code\":\"AAAA-AAAA\"}",
+                      b"POST /api/signin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 900\r\n\r\n{"):
+            with self.subTest(first[:60]):
+                self.stop = threading.Event()
+                ts = self.flood(first)
+                time.sleep(0.3)
+                done = 0
+                for _ in range(10):
+                    try:
+                        st, raw = self.ask("POST", "/api/signin", {"code": self.auth.new_code()})
+                        view = json.loads(raw)["view"]
+                        done += self.ask("GET", "/api/respond", headers={"X-Scouter-View": view})[0] == 200
+                    except (OSError, http.client.HTTPException, ValueError, KeyError):
+                        pass                                             # had to make room: the operator tries again
+                self.stop.set()
+                for t in ts:
+                    t.join(10)
+                self.assertGreaterEqual(done, 5)
+
+    def test_an_update_is_only_healthy_if_the_console_serves_it(self):
+        probe = agent._update_health_probe
+        self.assertTrue(test_local_safety.until(lambda: self.srv.alive()))
+        self.assertTrue(probe(self.srv))
+        self.assertTrue(probe(self.srv, agent.__version__))
+        self.assertFalse(probe(self.srv, "9.9.9"))
+        with mock.patch.object(self.srv.RequestHandlerClass, "do_GET", lambda h: 1 / 0), mock.patch("sys.stderr"):
+            self.assertFalse(probe(self.srv))
+        self.srv._beat -= 60
+        with mock.patch.object(self.srv, "service_actions", lambda: None):
+            self.assertFalse(probe(self.srv))                            # nothing accepts connections any more
+        idle = agent.ConsoleServer(("127.0.0.1", 0), self.srv.RequestHandlerClass)
+        self.assertFalse(probe(idle))                                    # nor here yet
+        idle.server_close()
+        self.assertFalse(probe(idle))
+
+
 class Files(test_local_safety.Temp):
+    def test_the_private_socket(self):
+        folder = tempfile.mkdtemp(prefix="sc", dir="/tmp")               # a socket's path has to be short
+        self.addCleanup(shutil.rmtree, folder, True)
+        cache = types.SimpleNamespace(responder=None, ext_auth=None, get=lambda: {"meta": {}})
+        handler = agent.make_handler(cache)
+        path = agent.console_key_write(1, "k", folder)
+        for _ in range(2):                                               # the second one finds the first one's file
+            srv = agent.console_server_local(1, handler, folder)
+            self.assertEqual(stat.S_IMODE(os.stat(agent.console_socket(1, folder)).st_mode), 0o600)
+            threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+            st, d = agent.console_local(1, "/api/signin/code", {"by": "ana"}, cache.console_auth.key, folder=folder)
+            self.assertEqual(st, 200)                                    # nothing listens on port 1
+            self.assertIsNotNone(cache.console_auth.sign_in(d["code"]))
+            self.assertEqual(agent.console_local(1, "/api/signin/code", {}, "wrong", folder=folder)[0], 403)
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(agent.console_local(1, "/api/health", folder=folder)[0], None)
+        with open(path, "w") as f:
+            json.dump({"key": "k", "pid": 2 ** 22 + 7}, f)               # no such process
+        agent.console_key_clear(folder)
+        self.assertFalse(os.path.exists(folder))
+        self.assertIsNone(agent.console_server_local(1, handler, os.path.join(self.tmp, "x" * 120)))
+
     def test_the_key_that_asks_for_codes(self):
         folder = os.path.join(self.tmp, "a", "run")
         path = agent.console_key_write(8787, "k1", folder)

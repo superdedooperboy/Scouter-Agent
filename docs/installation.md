@@ -157,14 +157,18 @@ ends the session, and so does restarting or updating the agent.
   open. `--break-glass` prints a code as well.
 - **Use `localhost`, not `127.0.0.1`.** The old address sends you to the new one. If another program on the computer
   has taken `localhost`'s IPv6 address for this port, the agent warns you and uses `127.0.0.1` instead.
-- **Wrong codes** never lock you out. Five within 10 minutes send a desktop notification, in case a program is
-  guessing. Every sign-in is written to `response-audit.log` with the name of whoever ran the command.
+- **Wrong codes** don't pause signing in, so a program can't use them to keep you out. Five within 10 minutes send a
+  desktop notification, in case one is guessing. If a program floods the console with connections, a page or a code may
+  need a second try. The managing server and `sudo scouter` don't use that port, so they keep working. Every
+  sign-in is written to `response-audit.log` with the name of whoever ran the command.
 - **Nothing was set up before an update?** Nothing needs to be. The first visit afterwards asks for a code.
 
 `--no-sign-in` turns this off for an agent that runs as an ordinary user. It is ignored when Scouter runs as root,
 because then every program on the computer could use root's powers through the console.
 
-This doesn't protect against malware that already runs as you and watches your screen or keyboard while you type a code.
+This doesn't protect against malware that already runs as you. It could watch your screen or keyboard while you type a
+code, or take the viewing key out of your browser's own files and read the console until it expires. **Sign out** ends it
+earlier. The key for changes is never stored.
 
 ## Linux
 

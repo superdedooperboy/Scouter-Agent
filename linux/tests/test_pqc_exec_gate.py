@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,6 +58,16 @@ class Gate(unittest.TestCase):
 
     def test_user_owned_binary_is_controlled_by_its_owner(self):
         self.assertEqual(agent.pqc_exec_controller(self.mine), os.getuid())
+
+    @unittest.skipIf(os.getuid() == 0, "the tool has to belong to a normal user")
+    def test_further_arguments_are_passed_on_but_never_checked(self):
+        rec = Recorder()
+        with mock.patch.object(agent, "pqc_exec_controller", lambda p: asked.append(p)):
+            asked = []
+            agent.pqc_run_tool(["/bin/echo"], 5, rec, euid=0, args=["-title", "/tmp/x"])
+        self.assertEqual((asked, rec.calls), (["/bin/echo"], [["/bin/echo", "-title", "/tmp/x"]]))
+        agent.pqc_run_tool([self.mine], 5, rec, euid=0, args=["-V"])
+        self.assertEqual(self.demoted.calls, [([self.mine, "-V"], os.getuid())])
 
     def test_missing_binary_cannot_be_inspected(self):
         self.assertEqual(agent.pqc_exec_controller(os.path.join(self.tmp, "nope")), -1)
@@ -363,6 +374,29 @@ class ServedCertificate(unittest.TestCase):
             return agent.pqc_fetch_served_cert("127.0.0.1", port)
         except Exception as e:  # noqa: BLE001
             return e
+
+
+@unittest.skipUnless(hasattr(agent, "_terminal_notifier"), "macOS agent")
+class ClickableBanner(unittest.TestCase):
+    TEXT = ["-title", "T", "-message", "M", "-open", "http://127.0.0.1:8787/", "-subtitle", "S"]
+
+    def banner(self, wrap):
+        ran, tool = [], []
+        with mock.patch.object(agent, "_terminal_notifier", lambda: "/x/tn"), \
+                mock.patch.object(agent, "_as_gui_user", wrap), \
+                mock.patch.object(agent, "run", lambda c, timeout: ran.append(c) or (0, "", "")), \
+                mock.patch.object(agent, "pqc_run_tool", lambda c, t, args: tool.append(c + args) or (0, "", "")):
+            ok = agent.notify_macos("T", "M", "S", url="http://127.0.0.1:8787/")
+        return ok, ran, tool
+
+    def test_by_hand_it_runs_as_the_tools_owner(self):
+        self.assertEqual(self.banner(lambda c: c), (True, [], [["/x/tn"] + self.TEXT]))
+
+    def test_the_service_runs_it_as_the_logged_in_user(self):
+        self.assertEqual(self.banner(lambda c: ["as", "dev"] + c), (True, [["as", "dev", "/x/tn"] + self.TEXT], []))
+
+    def test_nobody_logged_in(self):
+        self.assertEqual(self.banner(lambda c: None), (False, [], []))
 
 
 if __name__ == "__main__":

@@ -21314,18 +21314,19 @@ def _pqc_run_demoted(cmd, uid, timeout):
         return 1, "", str(e)
 
 
-def pqc_run_tool(cmd, timeout=8, run_cmd=None, euid=None):
+def pqc_run_tool(cmd, timeout=8, run_cmd=None, euid=None, args=()):
     """Run a host binary (cmd[0]) to read its version. As root, a binary another user controls runs as
-    that user instead, so at worst it lies about its own version; one that can't be inspected is skipped."""
-    run_cmd = run_cmd or run
+    that user instead, so at worst it lies about its own version; one that can't be inspected is skipped.
+    `args`: further arguments, kept apart from the program that is checked."""
+    run_cmd, tool, cmd = run_cmd or run, cmd[0], list(cmd) + list(args)
     euid = os.geteuid() if euid is None else euid
     if euid != 0:
         return run_cmd(cmd, timeout=timeout)
-    uid = pqc_exec_controller(cmd[0])
+    uid = pqc_exec_controller(tool)
     if uid is None:
         return run_cmd(cmd, timeout=timeout)
     if uid < 0:
-        return 127, "", "skipped: cannot inspect %s" % cmd[0]
+        return 127, "", "skipped: cannot inspect %s" % tool
     return _pqc_run_demoted(cmd, uid, timeout)
 
 

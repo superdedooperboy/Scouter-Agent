@@ -451,7 +451,7 @@ class LinuxClientStack(unittest.TestCase):
                         "7f04-7f05 r-xp 00000000 08:01 3 %s\n" % (libdir, crypto))
             os.makedirs(os.path.join(root, "43"))
             with open(os.path.join(root, "43", "maps"), "w") as f:
-                f.write("7f02-7f03 r-xp 00000000 08:01 2 /usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1\n")
+                f.write("7f02-7f03 r-xp 00000000 08:01 2 %s/libgnutls.so.30.37.1\n" % libdir)   # not on disk
             with mock.patch.object(agent, "PQC_PROC_ROOT", root):
                 self.assertEqual([s for s, _p in agent.pqc_mapped_tls_libs(42)], ["openssl", "openssl"])
                 r = agent.pqc_platform_client_stack("/usr/bin/app", 42)

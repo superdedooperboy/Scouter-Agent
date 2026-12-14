@@ -4,6 +4,23 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.18.1] — 2026-12-14
+
+### Fixed
+
+- **Security: CyberChef pages could show files outside the CyberChef folder.** Both agents; since the option was
+  introduced. With `--cyberchef`, the console followed links in that folder to anywhere on the disk. If Scouter ran
+  as root and the folder belonged to a regular user, that user, or a program running as them, could use a link to
+  read files that only root may read. The option is off by default. Links out of the folder are now refused, and an
+  agent running as root serves only what the folder's owner could read themselves.
+- **Two pages ran off the right edge on a phone.** Both agents. PQC Coverage cut off its buttons and deadlines, and
+  Adversary Overlap cut off long technique names.
+
+### Changed
+
+- **The code scan covers the agents, not their tests.** The tests create unsafe files and weak hashes on purpose,
+  which buried the scan's findings about Scouter itself.
+
 ## [1.18.0] — 2026-12-13
 
 ### Before you upgrade

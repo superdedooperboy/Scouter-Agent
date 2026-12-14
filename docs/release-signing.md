@@ -192,7 +192,7 @@ Releases from 1.17.3 on carry the source tarball, its SHA-256 checksum, and a Si
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.4 or later):
 
 ```bash
-TAG=mac-v1.18.0
+TAG=mac-v1.18.1
 F=scouter-agent-$TAG.tar.gz
 shasum -a 256 -c "$F.sha256"
 cosign verify-blob --new-bundle-format --bundle "$F.sigstore.json" \

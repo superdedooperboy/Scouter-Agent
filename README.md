@@ -7,16 +7,19 @@
 <p align="center"><em>Size Up Your Threats</em></p>
 
 <p align="center">
+  <a href="https://github.com/superdedooperboy/Scouter-Agent/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/superdedooperboy/Scouter-Agent?display_name=release&amp;style=flat-square&amp;label=latest&amp;color=ff3b3b"></a>
   <img alt="Platforms: macOS and Linux" src="https://img.shields.io/badge/platform-macOS_%7C_Linux-2b2f3a?style=flat-square">
-  <img alt="Python 3, standard library only" src="https://img.shields.io/badge/python-3_stdlib_only-3776ab?style=flat-square">
-  <img alt="Read-only sensor" src="https://img.shields.io/badge/sensor-read--only-3fb950?style=flat-square">
+  <img alt="Dependencies: none, Python standard library only" src="https://img.shields.io/badge/dependencies-0_(Python_stdlib_only)-3776ab?style=flat-square">
+  <a href="docs/detection.md"><img alt="MITRE ATT&amp;CK: 80+ techniques" src="https://img.shields.io/badge/MITRE_ATT%26CK-80%2B_techniques-c8102e?style=flat-square"></a>
   <img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ff3b3b?style=flat-square">
 </p>
 
 <p align="center">
+  <a href="https://github.com/superdedooperboy/Scouter-Agent/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/superdedooperboy/Scouter-Agent/ci.yml?branch=main&amp;style=flat-square&amp;label=tests"></a>
   <a href="https://github.com/superdedooperboy/Scouter-Agent/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://github.com/superdedooperboy/Scouter-Agent/actions/workflows/codeql.yml/badge.svg"></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/superdedooperboy/Scouter-Agent"><img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/superdedooperboy/Scouter-Agent/badge"></a>
   <a href="https://www.bestpractices.dev/projects/17083"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/17083/badge"></a>
+  <img alt="Power level: over 9000" src="https://img.shields.io/badge/power_level-over_9000-f5a623?style=flat-square">
 
 Assess threats to your machine like a true Saiyan. How else will you know when you're facing a power level that's OVER 9000?!
 

@@ -66,6 +66,7 @@ agents, versioned independently.
   On macOS the admin group stays a warning: that is how python.org installs Python.
 - **`--mesh-token -` asks for the token**, so it never shows in `ps` or in your shell history.
 - **The agent warns when the connection to the managing server is not encrypted**, or its certificate is not checked.
+- **`--service-status` also says when a browser gets no answer** although the agent is running.
 - **The workflows use newer GitHub Actions**, still pinned by commit.
 
 ## [1.18.1] — 2026-12-14

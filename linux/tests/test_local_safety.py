@@ -181,6 +181,25 @@ class Console(Temp):
         for s in idle:
             s.close()
 
+    def test_the_extension_only_keeps_some_of_the_places(self):
+        srv = self.limited(8)
+        held = []
+        for key in ["ext-token"] * 5 + ["view"] * 2:
+            s = socket.create_connection(srv.server_address, timeout=10)
+            held.append(s)
+            self.assertTrue(until(lambda: len(srv._open) == len(held)))
+            srv.keep(list(srv._open)[-1], ext=key == "ext-token")
+        self.assertEqual(list(srv._open.values()), ["ext", "ext", False, False, False, True, True])
+        first = list(srv._open)[0]
+        srv.keep(first, ext=True)                                          # asking again takes no second place
+        srv.keep(first)
+        self.assertEqual(srv._open[first], True)                           # it also showed the console's key
+        for s in held:
+            s.close()
+        self.assertTrue(until(lambda: not srv._open))
+        got = self.ask("GET", "/api/ext/config", headers={"X-Scouter-Ext-Token": "ext-token", "X-Scouter-Extension": "1"})
+        self.assertEqual(got[0], 200, got[1])                              # and it still works
+
     def test_a_silent_connection_is_closed(self):
         self.assertEqual(self.srv.RequestHandlerClass.timeout, agent.HTTP_SOCKET_TIMEOUT)
         with mock.patch.object(self.srv.RequestHandlerClass, "timeout", 0.3):

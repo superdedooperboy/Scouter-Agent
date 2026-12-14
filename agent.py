@@ -1845,7 +1845,7 @@ class ConsoleServer(ThreadingHTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._max, self._lock = HTTP_MAX_ACTIVE, threading.Condition()
-        self._open = {}                              # connection: has it shown a valid key? Oldest first
+        self._open = {}                              # connection: False, or True or "ext" once it has shown a valid key
         self._serving, self._beat = 0, float("-inf")
         super().__init__(*args, **kwargs)
 
@@ -1856,11 +1856,16 @@ class ConsoleServer(ThreadingHTTPServer):
         """Whether the loop that accepts connections is running."""
         return self.fileno() >= 0 and time.monotonic() - self._beat < within
 
-    def keep(self, request):
-        """This connection has shown a valid key, so it doesn't have to make room."""
+    def keep(self, request, ext=False):
+        """This connection has shown a valid key, so it doesn't have to make room. The browser extension's token only
+        gets a quarter of the places: whoever has it can't fill them all and keep the operator out."""
         with self._lock:
-            if request in self._open:
+            if request not in self._open:
+                return
+            if not ext:
                 self._open[request] = True
+            elif not self._open[request] and list(self._open.values()).count("ext") < max(1, self._max // 4):
+                self._open[request] = "ext"
 
     def _admit(self, request):
         """Make room for a connection, or say that there is none."""
@@ -2235,12 +2240,12 @@ def console_keys(port):
     return [k for k in (console_key_read(port, folder, uid) for folder, uid in places) if k]
 
 
-def console_local(port, path, body=None, key="", timeout=5, folder=None):
+def console_local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False)):
     """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered. Through its own
-    user's private socket if there is one, else through the network port."""
+    user's private socket if there is one, else through the network port. `ways` picks one: True is the socket."""
     data = None if body is None else json.dumps(body).encode("utf-8")
     why = ""
-    for private in (True, False):
+    for private in ways:
         c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)     # never through a proxy
         try:
             if private:
@@ -2262,15 +2267,22 @@ def console_local(port, path, body=None, key="", timeout=5, folder=None):
 def console_new_code(port, seconds=CONSOLE_CODE_SECS):
     """(code, the address to type it at) from the running agent, or ("", why not)."""
     who = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+    missed = False
     for key in console_keys(port):
         status, d = console_local(port, "/api/signin/code", {"by": who, "seconds": seconds}, key)
+        if status is None:                                                     # `d` says why
+            missed = True
+        if status != 200:
+            continue
         code, url = str(d.get("code")), str(d.get("url"))
-        if status == 200 and re.fullmatch("[%s-]{9}" % CONSOLE_CODE_CHARS, code) and url in (
+        if re.fullmatch("[%s-]{9}" % CONSOLE_CODE_CHARS, code) and url in (
                 console_url(port), console_url(port, False)):                  # it ends up in a root terminal
             return code, url
     status, d = console_local(port, "/api/health")
     if status is None:
         return "", "Scouter isn't answering on port %d. Is it running?" % int(port)
+    if missed:
+        return "", "Scouter on port %d didn't answer in time. It may be starting or busy. Try again." % int(port)
     if os.geteuid() != 0:
         return "", "Scouter runs as another user here, so this needs administrator rights:  sudo %s" % (
             _console_command_line(port))
@@ -2483,10 +2495,10 @@ class ConsoleSignIn:
         return bool(self.mesh_token) and secrets.compare_digest(
             ConsoleAuth._digest(self.headers.get("X-Scouter-Token")), ConsoleAuth._digest(self.mesh_token))
 
-    def _keep(self, known):
+    def _keep(self, known, ext=False):
         """`known`, and if so this connection doesn't have to make room for others."""
         if known and hasattr(self.server, "keep"):
-            self.server.keep(self.connection)
+            self.server.keep(self.connection, ext)
         return known
 
     def _has_view(self):
@@ -31799,21 +31811,24 @@ class SnapshotCache:
         while not stop.wait(min(5, every)):
             if time.time() - self.ts >= every:
                 try:
-                    self.get()
+                    self.get(max_age=every)
                 except Exception as e:  # noqa: BLE001 - the next pass tries again
                     print("  ⚠ background check failed: %s" % str(e)[:200])
 
-    def get(self, force=False):
+    def get(self, force=False, max_age=None):
+        """The latest snapshot if it is recent enough, else a new one. `max_age` can ask for a more recent one than
+        --interval does, but not for an older one."""
+        keep = self.interval if max_age is None else min(self.interval, max_age)
         now = time.time()
         with self.lock:
-            fresh = self.data is not None and (now - self.ts) < self.interval
+            fresh = self.data is not None and (now - self.ts) < keep
             if fresh and not force:
                 return self.data
         # Compute outside the data lock; serialize concurrent recomputes.
         with self.computing:
             now = time.time()
             with self.lock:
-                if self.data is not None and (now - self.ts) < self.interval and not force:
+                if self.data is not None and (now - self.ts) < keep and not force:
                     return self.data
             data = build_graph(no_sig=self.no_sig, sig_checker=self.sig,
                                enrich=self.enrich, triage=self.triage, downloads=self.downloads,
@@ -39338,7 +39353,7 @@ def make_handler(cache):
             if not ext:
                 self._send_json({"ok": False, "error": "browser extension endpoints are disabled"}, status=403)
                 return False
-            if not self._keep(ext.ok(self.headers.get("X-Scouter-Ext-Token") or "")):
+            if not self._keep(ext.ok(self.headers.get("X-Scouter-Ext-Token") or ""), ext=True):
                 self._send_json({"ok": False, "error": "forbidden: pair the browser extension first"}, status=403)
                 return False
             return True
@@ -43383,6 +43398,8 @@ def service_status(args):
         say("  UI:      not answering on port %d — logs: %s" % (args.port, SERVICE_LOG))
         return 1
     say("  UI:      " + console_url(args.port))
+    if console_local(args.port, "/api/health", timeout=3, ways=(False,))[0] != 200:      # only its private socket did
+        say("           ⚠ the agent is running, but a browser gets no answer there right now")
     gaps = _svc_gaps(meta)
     if gaps:
         say("  limited:")

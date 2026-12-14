@@ -32,6 +32,31 @@ def read(*parts):
         return f.read()
 
 
+def javascript():
+    """A command that runs a script file, or None: Node, or the engine that comes with macOS."""
+    jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+    return shutil.which("node") or (jsc if os.access(jsc, os.X_OK) else None)
+
+
+# Just enough of a browser for the page's own sign-in script and map loader. `answers` has what the agent says.
+BROWSER = r"""
+var say = typeof print === 'function' ? print : console.log, window = {addEventListener: function(){}}, asked = [], store = {scouterView: VIEW};
+var location = {origin: 'http://localhost:8787', href: 'http://localhost:8787/'};
+var localStorage = {getItem: function(k){ return store[k] || null; }, setItem: function(k, v){ store[k] = v; },
+                    removeItem: function(k){ delete store[k]; }};
+var document = {readyState: 'loading', addEventListener: function(){}};
+function URL(u){ var m = /^(https?:\/\/[^\/]+)?([^?#]*)/.exec(u); this.origin = m[1] || location.origin; this.pathname = m[2]; }
+function Headers(h){ this.h = Object.assign({}, h); }
+Headers.prototype.set = function(k, v){ this.h[k] = v; };
+window.fetch = function(url, init){
+  var a = answers.shift() || {status: 200, body: {}}, h = init && init.headers;
+  asked.push([String(url), (h && h.h) || h || {}]);
+  return Promise.resolve({status: a.status, ok: a.status === 200, headers: {get: function(){ return null; }},
+                          json: function(){ return Promise.resolve(a.body); }});
+};
+"""
+
+
 def routes():
     """The (GET, POST) paths the agent's own source compares a request with."""
     src = read(AGENT_DIR, "agent.py")
@@ -263,6 +288,51 @@ class Routes(test_local_safety.Console):
             got = self.head(path)[1]
             self.assertEqual((got["X-Frame-Options"], got["Content-Security-Policy"]), ("DENY", "frame-ancestors 'none'"))
 
+    def test_the_page_gets_everything_it_asks_for(self):
+        """What the page's own script sends for each address, sent to the real server."""
+        if not javascript():
+            self.skipTest("nothing here runs JavaScript")
+        page = read(AGENT_DIR, "index.html")
+        view = self.auth.sign_in(self.auth.new_code())["view"]
+        paths = sorted(set(re.findall(r"""fetch\(['"`](/[^'"`?$]*)""", page)))
+        own = [p for p in paths if not p.startswith("/api/")]
+        self.assertEqual(own, ["/worldmap.json"])                        # a new one needs the key as well
+        i = page.index("<script>\n/* Signing in.") + 8
+        script = "var VIEW = %s, answers = [];\n%s%s\nvar paths = %s.concat(['https://other.example/x']);\n" % (
+            json.dumps(view), BROWSER, page[i:page.index("</script>", i)], json.dumps(own + ["/api/respond"]))
+        script += ("Promise.all(paths.map(function(p){ return window.fetch(p); }))"
+                   ".then(function(){ say(JSON.stringify(asked)); });")
+        asked = dict(self.run_js(script))
+        self.assertEqual(asked.pop("https://other.example/x"), {})       # the key never leaves for another site
+        self.assertEqual(sorted(asked), sorted(own + ["/api/respond"]))
+        for path, headers in asked.items():
+            st, raw = self.ask("GET", path, headers=headers)
+            self.assertEqual(st, 200, (path, raw[:80]))
+        self.assertGreater(len(json.loads(self.ask("GET", "/worldmap.json", headers=asked["/worldmap.json"])[1])["path"]), 1000)
+        self.assertEqual(self.ask("GET", "/worldmap.json")[0], 401)
+
+    def test_a_refused_map_is_not_kept(self):
+        if not javascript():
+            self.skipTest("nothing here runs JavaScript")
+        page = read(AGENT_DIR, "index.html")
+        i = page.index("function authLoadWorld(){")
+        world = {"w": 10, "h": 5, "path": "M0 0", "centroids": {}}
+        bad = [{"status": 401, "body": {"ok": False, "signin": "view"}}, {"status": 200, "body": {"ok": False}},
+               {"status": 200, "body": None}]
+        script = "var VIEW = 'x', answers = %s;\n%s\nvar fetch = window.fetch, authWorld = null, out = [];\n%s\n" % (
+            json.dumps(bad + [{"status": 200, "body": world}]), BROWSER, page[i:page.index("\n}\n", i) + 3])
+        script += """function next(n){ if(!n){ say(JSON.stringify(out)); return; }
+            function seen(){ out.push(authWorld); next(n-1); } authLoadWorld().then(seen, seen); } next(4);"""
+        self.assertEqual(self.run_js(script), [None, None, None, world])
+
+    def run_js(self, script):
+        path = os.path.join(self.tmp, "page.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(script)
+        r = subprocess.run([javascript(), path], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
     def test_without_sign_in(self):
         cache = types.SimpleNamespace(**dict(vars(self.cache), console_auth=agent.ConsoleAuth(enforce=False)))
         srv = agent.ConsoleServer(("127.0.0.1", 0), agent.make_handler(cache))
@@ -487,6 +557,46 @@ class Files(test_local_safety.Temp):
             s.bind(("127.0.0.1", 0))
             self.assertIn("isn't answering", agent.console_new_code(s.getsockname()[1])[1])
 
+    def test_asking_while_the_agent_is_stopped_or_busy(self):
+        cache = types.SimpleNamespace(responder=None, ext_auth=None, get=lambda: {"meta": {"privilege": "full"}})
+        srv = agent.ConsoleServer(("127.0.0.1", 0), agent.make_handler(cache))
+        port = cache.console_auth.port = srv.server_address[1]
+        self.addCleanup(srv.server_close)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            gone = s.getsockname()[1]
+        good, real = cache.console_auth.key, agent.console_local
+        with mock.patch.object(agent, "console_keys", lambda p: ["saved-key", good]), mock.patch("builtins.print") as out:
+            self.assertEqual(agent.console_sign_in_main(gone), 1)                  # a key file is there, the agent isn't
+            self.assertIn("isn't answering on port %d" % gone, out.call_args[0][0])
+            self.assertIsNone(agent._svc_probe(gone, timeout=0))
+            threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            self.assertEqual(agent.console_sign_in_main(port), 0)                  # the first key is an old one
+
+            def flaky(port, path, body=None, key="", **k):
+                return (None, "timed out") if key in lost else real(port, path, body, key, **k)
+            with mock.patch.object(agent, "console_local", flaky):
+                lost = ["saved-key"]
+                self.assertEqual(agent.console_sign_in_main(port), 0)              # the first one got no answer at all
+                lost = ["saved-key", good]
+                self.assertEqual(agent.console_sign_in_main(port), 1)
+                self.assertIn("Try again", out.call_args[0][0])                    # it runs: no advice to restart it
+
+    def test_the_status_says_when_a_browser_gets_no_answer(self):
+        def status(web):
+            def local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False)):
+                return (200, {"meta": {"privilege": "full"}}) if web or True in ways else (None, "timed out")
+            said = []
+            with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: []), \
+                    mock.patch.object(agent.ServiceInstaller, "say", lambda s, *a: said.append(" ".join(a))), \
+                    mock.patch.object(agent.os.path, "exists", lambda p: True), \
+                    mock.patch.object(agent, "run", lambda *a, **k: (0, "", "")):
+                rc = agent.service_status(types.SimpleNamespace(service_root="", port=8787))
+            return rc, "\n".join(said)
+        self.assertEqual((status(True)[0], "browser" in status(True)[1]), (0, False))
+        self.assertEqual((status(False)[0], "a browser gets no answer" in status(False)[1]), (0, True))
+
     def test_localhost_is_not_used_if_another_program_holds_it(self):
         if not socket.has_ipv6:
             self.skipTest("no IPv6")
@@ -574,7 +684,7 @@ class Watch(unittest.TestCase):
         cache, stop, calls = agent.SnapshotCache.__new__(agent.SnapshotCache), threading.Event(), []
         cache.ts = time.time()
 
-        def get():
+        def get(max_age):
             calls.append(time.time())
             if len(calls) == 1:
                 raise RuntimeError("once")                               # one failure doesn't end it
@@ -593,6 +703,67 @@ class Watch(unittest.TestCase):
             stop.set()
             t.join(5)
         self.assertFalse(t.is_alive())
+
+    def cache(self, interval, seconds=0):
+        """A real cache on a clock of its own. Only building the graph is replaced."""
+        cache, clock = agent.SnapshotCache(interval, True), Clock()
+        cache.built = []
+
+        def build(**k):
+            cache.built.append(clock())
+            clock.now += seconds
+            return {"meta": {}, "nodes": [], "edges": []}
+        for m in (mock.patch.object(agent, "build_graph", build), mock.patch.object(agent.time, "time", clock)):
+            m.start()
+            self.addCleanup(m.stop)
+        cache.get()
+        return cache, clock
+
+    def passes(self, cache, clock, every, step, count):
+        """`count` rounds of the real watch(), `step` seconds apart. How many new snapshots they took."""
+        left, before = [count], len(cache.built)
+
+        def wait(_):
+            clock.now += step
+            left[0] -= 1
+            return left[0] < 0
+        cache.watch(every, types.SimpleNamespace(wait=wait))
+        return len(cache.built) - before
+
+    def test_a_long_interval_does_not_hold_up_the_watcher(self):
+        cache, clock = self.cache(120)
+        self.assertEqual(self.passes(cache, clock, 30, 31, 1), 1)          # the auditor's case: 31 seconds old
+        self.assertEqual(self.passes(cache, clock, 30, 5, 24), 4)          # 2 minutes: every 30 seconds
+        clock.now += 60
+        n = len(cache.built)
+        cache.get()
+        self.assertEqual(len(cache.built), n)                              # a page still gets what --interval allows
+        cache.get(max_age=600)
+        self.assertEqual(len(cache.built), n)
+        clock.now += 60
+        cache.get(max_age=600)
+        self.assertEqual(len(cache.built), n + 1)                          # and never an older one
+
+    def test_the_watcher_with_default_settings(self):
+        cache, clock = self.cache(3)
+        self.assertEqual(self.passes(cache, clock, 30, 5, 24), 4)
+
+    def test_the_watcher_uses_a_snapshot_that_was_being_taken(self):
+        cache, clock = self.cache(120)
+        clock.now += 31
+        with cache.computing:                                              # a page's request is building one
+            t = threading.Thread(target=cache.get, kwargs={"max_age": 30}, daemon=True)
+            t.start()
+            time.sleep(0.2)
+            with cache.lock:
+                cache.data, cache.ts = {"meta": {}, "nodes": [], "edges": []}, clock()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(cache.built), 1)
+
+    def test_the_watcher_can_be_turned_off(self):
+        self.assertRegex(read(AGENT_DIR, "agent.py"),
+                         r"if args\.watch_interval > 0:\n        threading\.Thread\(target=cache\.watch")
 
 
 if __name__ == "__main__":

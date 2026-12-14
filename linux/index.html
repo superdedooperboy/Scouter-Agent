@@ -12,7 +12,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
    Wraps fetch before any app code runs: a request that needs a key waits until the person has signed in. */
 (function(){
   var _fetch = window.fetch.bind(window), control = '', memView = '', box = null, waiting = null, kind = '';
-  var OPEN = ['/api/health','/api/signin','/api/signout'];
+  var OPEN = ['/api/health','/api/signin','/api/signout'], KEYED = ['/worldmap.json'];
   function auth(){ return window.__SCOUTER_AUTH__ || {commands:[], keys:null}; }      // injected later in <head>
   function getView(){
     if(auth().keys) return auth().keys.view;
@@ -23,7 +23,8 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   window.fetch = function(input, init){
     var url;
     try{ url = new URL((input && input.url) || String(input), location.href); }catch(e){ return _fetch(input, init); }
-    if(url.origin !== location.origin || url.pathname.indexOf('/api/') !== 0) return _fetch(input, init);
+    if(url.origin !== location.origin || (url.pathname.indexOf('/api/') !== 0 && KEYED.indexOf(url.pathname) < 0))
+      return _fetch(input, init);
     init = init || {};
     var m = (init.method || (input && typeof input==='object' && input.method) || 'GET').toUpperCase();
     function go(){
@@ -4610,9 +4611,14 @@ function renderAuthMap(){
   const box=document.getElementById('auth'); if(!box) return;
   if(!authWorld){
     box.innerHTML='<div class="hint">Loading map…</div>';
-    fetch('/worldmap.json').then(r=>r.json()).then(w=>{ authWorld=w; authFetch(); })
-      .catch(e=>{ box.innerHTML='<div class="empty-big">Could not load the base map: '+esc(''+e)+'</div>'; });
+    authLoadWorld().then(authFetch).catch(e=>{ box.innerHTML='<div class="empty-big">Could not load the base map: '+
+      esc(e.message||''+e)+'<br><button class="btn" style="margin-top:10px" onclick="renderAuthMap()">Try again</button></div>'; });
   } else authFetch();
+}
+function authLoadWorld(){                              // only a real map is kept, so a failed load can be repeated
+  return fetch('/worldmap.json').then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }).then(w=>{
+    if(!w || !(w.w>0) || !(w.h>0) || typeof w.path!=='string' || !w.path || !w.centroids) throw new Error('not a map');
+    authWorld=w; });
 }
 function authFetch(){
   fetch('/api/auth-map?days='+authDays).then(r=>r.json()).then(d=>{ authData=d; authDraw(); })

@@ -1827,6 +1827,268 @@ def find_tool(name):
 # <<< root exec path
 
 
+# >>> local safety (shared: byte-identical in both agents, tests/test_local_safety.py enforces it)
+# Limits on what one local program can make the agent do, secrets kept out of recorded command lines, and
+# which process a pid means.
+HTTP_SOCKET_TIMEOUT = 30                         # seconds a console connection may stay silent
+HTTP_MAX_BODY = 8 * 1024 * 1024                  # the largest request any console route needs is far smaller
+HTTP_MAX_ACTIVE = 96                             # console requests served at once
+
+
+class ConsoleServer(ThreadingHTTPServer):
+    """The console's HTTP server. At most HTTP_MAX_ACTIVE requests run at once; another one is told to come
+    back, so opening connections can't make the agent start threads without end."""
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(HTTP_MAX_ACTIVE)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()                # no thread was started, so nothing else gives it back
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
+            super().handle_error(request, client_address)
+
+
+class ConsoleLimits:
+    """Goes in front of BaseHTTPRequestHandler: refuses a request body before any route reads it."""
+    timeout = HTTP_SOCKET_TIMEOUT
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.headers.get("Transfer-Encoding"):
+            self.send_error(411, "send a Content-Length")
+            return False
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        if len(set(lengths)) != 1 or not re.fullmatch(r"[0-9]{1,18}", lengths[0].strip()):
+            self.send_error(400, "bad Content-Length")
+            return False
+        if int(lengths[0]) > HTTP_MAX_BODY:
+            self.send_error(413, "request too large")
+            return False
+        return True
+
+
+# A command line is recorded, shown in the console and sent to the mesh, so a secret passed on one is
+# replaced where command lines are read. `ps` still shows it to other users: --mesh-token - asks for it.
+SECRET_HIDDEN = "<hidden>"
+# argparse takes any unambiguous start of a flag, so --mesh-t is --mesh-token too
+_SECRET_FLAG = r"--mesh-t(?:o(?:k(?:en?)?)?)?"
+_SECRET_MESH_FLAG = r"--(?:admin-t|t)o(?:k(?:en?)?)?"
+_SECRET_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
+_SECRET_ENV_RE = re.compile(r"\b((?:SCOUTER_MESH_TOKEN|SCOUTER_MESH_ADMIN_TOKEN|VT_API_KEY)=)" + _SECRET_VALUE)
+_SECRET_FLAG_RE = re.compile(r"(?<![\w-])(" + _SECRET_FLAG + r"[\"']?)(=|\s+)(?!-(?:\s|$))" + _SECRET_VALUE)
+_SECRET_MESH_RE = re.compile(r"(?<!\S)(" + _SECRET_MESH_FLAG + r")(=|\s+)" + _SECRET_VALUE)
+_SECRET_SITE_RE = re.compile(r"(?<!\S)(--site(?:=|\s+)[\"']?[^\s=\"']+=)[^\s\"']+")
+
+
+def hide_secrets(text):
+    """`text` (a command line or a log line holding one) with Scouter's own secrets replaced."""
+    if not isinstance(text, str) or not ("--mesh-t" in text or "SCOUTER_MESH_" in text or "VT_API_KEY" in text
+                                         or "mesh.py" in text):
+        return text
+    text = _SECRET_ENV_RE.sub(lambda m: m.group(1) + SECRET_HIDDEN, text)
+    text = _SECRET_FLAG_RE.sub(lambda m: m.group(1) + m.group(2) + SECRET_HIDDEN, text)
+    if "mesh.py" in text:
+        text = _SECRET_MESH_RE.sub(lambda m: m.group(1) + m.group(2) + SECRET_HIDDEN, text)
+        text = _SECRET_SITE_RE.sub(lambda m: m.group(1) + SECRET_HIDDEN, text)
+    return text
+
+
+def hide_argv_secrets(argv):
+    """The same for an argument list, where a flag and its value are separate items."""
+    argv = list(argv or [])
+    mesh = any(isinstance(a, str) and a.endswith("mesh.py") for a in argv)
+    flag = re.compile("(?:%s%s)" % (_SECRET_FLAG, "|" + _SECRET_MESH_FLAG if mesh else ""))
+    out, prev = [], ""
+    for a in argv:
+        if not isinstance(a, str):
+            out.append(a)
+        elif flag.fullmatch(prev) and a != "-":
+            out.append(SECRET_HIDDEN)
+        elif mesh and prev == "--site" and "=" in a:
+            out.append(a.partition("=")[0] + "=" + SECRET_HIDDEN)
+        elif mesh and flag.fullmatch(a.partition("=")[0]) and "=" in a:
+            out.append(a.partition("=")[0] + "=" + SECRET_HIDDEN)
+        else:
+            out.append(hide_secrets(a))
+        prev = a if isinstance(a, str) else ""
+    return out
+
+
+def hide_secrets_in(value):
+    """The same for decoded JSON, however deeply nested."""
+    if isinstance(value, str):
+        return hide_secrets(value)
+    if isinstance(value, dict):
+        return {k: hide_secrets_in(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return hide_argv_secrets(value) if all(isinstance(v, str) for v in value) else [hide_secrets_in(v) for v in value]
+    return value
+
+
+_PS_MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+_PS_ENV = {"LC_ALL": "C", "TZ": "UTC0", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+
+def ps_start_epoch(words):
+    """Epoch seconds from the five words `ps -o lstart=` prints in the C locale and UTC, or None."""
+    try:
+        _, mon, day, clock, year = words
+        h, m, s = (int(x) for x in clock.split(":"))
+        return calendar.timegm((int(year), _PS_MONTHS[mon], int(day), h, m, s))
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+_BOOT_ID = None
+
+
+def _linux_started(ticks):
+    """One process instance on Linux: which boot, and the kernel's start time in clock ticks."""
+    global _BOOT_ID
+    if _BOOT_ID is None:
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as fh:
+                _BOOT_ID = fh.read().strip()[:8]
+        except OSError:
+            _BOOT_ID = ""
+    return "%s:%d" % (_BOOT_ID, ticks)
+
+
+def proc_identity(pid):
+    """{"started", "epoch"} of the process that has `pid` now, or None when there is none. The system gives
+    a pid to a new process once the old one is gone; `started` is what tells the two apart."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as fh:
+                ticks = int(fh.read().rsplit(b")", 1)[1].split()[19])
+            with open("/proc/uptime") as fh:
+                uptime = float(fh.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+        return {"started": _linux_started(ticks), "epoch": time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")}
+    rc, out, _ = run(["ps", "-p", str(pid), "-o", "lstart="], timeout=5, env=_PS_ENV)
+    epoch = ps_start_epoch(out.split()) if rc == 0 else None
+    return None if epoch is None else {"started": str(epoch), "epoch": epoch}
+
+
+def other_process(target, ident):
+    """Why the process behind `ident` is not the one `target` was made for, or "". A target from an alert names
+    the start time; one from a stored record only knows when that process was seen (`seen_at`)."""
+    if target.get("started"):
+        return "" if str(target["started"]) == ident["started"] else "that pid now belongs to a different process"
+    try:
+        seen = float(target["seen_at"])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    return "that pid now belongs to a process started after this record" if ident["epoch"] > seen + 2 else ""
+
+
+def signal_process(pid, sig, started):
+    """Signal `pid` only while it is still the process that began at `started`. False when it is not. On Linux
+    a pidfd holds on to the process between the check and the signal; macOS has nothing like it, so the check
+    comes right before the signal."""
+    fd = None
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            fd = None                            # an older kernel, or a sandbox that refuses it
+    try:
+        ident = proc_identity(pid)
+        if ident is None or ident["started"] != started:
+            return False
+        if fd is None:
+            os.kill(pid, sig)
+        else:
+            signal.pidfd_send_signal(fd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+def group_writers(gid):
+    """Accounts other than root that belong to this group, as far as this machine's own lists say."""
+    try:
+        names = set(grp.getgrgid(gid).gr_mem)
+    except (KeyError, OSError):
+        names = set()
+    try:
+        names |= {p.pw_name for p in pwd.getpwall() if p.pw_gid == gid}
+    except (KeyError, OSError):
+        pass
+    return sorted(names - {"root"})
+
+
+def mesh_token_arg(value):
+    """What --mesh-token was given. "-" asks for it (or reads one line when there is no terminal), so the
+    token never appears in `ps` or in shell history. It then travels in the environment, and the flag leaves
+    sys.argv: the agent starts itself again with the same arguments after an update."""
+    if value != "-":
+        return value
+    token = (getpass.getpass("Mesh enrollment token (not shown): ") if sys.stdin and sys.stdin.isatty()
+             else (sys.stdin.readline() if sys.stdin else "")).strip()
+    argv, skip = [], False
+    for a in sys.argv:
+        if skip:
+            skip = False
+        elif re.fullmatch(_SECRET_FLAG, a):
+            skip = True
+        elif not re.fullmatch(_SECRET_FLAG + "=-", a):
+            argv.append(a)
+    sys.argv[:] = argv
+    if token:
+        os.environ["SCOUTER_MESH_TOKEN"] = token
+    return token
+
+
+def mesh_unprotected(url, insecure=False):
+    """Why this mesh connection could be read or changed on the way, or ""."""
+    p = urllib.parse.urlparse(url or "")
+    if not p.netloc or (p.hostname or "") in ("localhost", "127.0.0.1", "::1"):
+        return ""
+    if p.scheme == "http":
+        return ("The connection to the mesh is not encrypted. Anyone on the network path can read this host's "
+                "data and its credentials, and can send it commands. Use an https:// address.")
+    if insecure:
+        return ("The mesh's certificate is not checked, so another machine on the network path could pose as the "
+                "mesh. Turn off Skip TLS Verification once the mesh has a certificate this host trusts.")
+    return ""
+# <<< local safety
+
+
 # Commands that require root AND go through macOS Authorization Services, which means invoking them
 # as a normal user puts a CREDENTIAL DIALOG in front of whoever is logged in — repeatedly, on the
 # collector's own schedule, with no explanation the user can connect to anything they did.
@@ -1969,29 +2231,31 @@ def collect_processes():
         if len(parts) < 9:
             continue
         pid, ppid, uid, user, cpu, mem, stat, etime, cmd = parts
+        cmd = hide_secrets(cmd)
         try:
             pid_i, ppid_i = int(pid), int(ppid)
         except ValueError:
             continue
         procs[pid_i] = {
             "pid": pid_i, "ppid": ppid_i, "uid": uid, "user": user,
-            "cpu": cpu, "mem": mem, "state": stat, "elapsed": etime,
+            "cpu": cpu, "mem": mem, "state": stat, "elapsed": etime, "started": "",
             "cmdline": cmd, "exe": "", "argv": [],
         }
 
     # Executable path without args (handles spaces in paths reliably).
-    rc, out, _ = run(["ps", "-axww", "-o", "pid=,comm="])
+    rc, out, _ = run(["ps", "-axww", "-o", "pid=,lstart=,comm="], env=_PS_ENV)
     if rc == 0:
         for line in out.splitlines():
-            sp = line.split(None, 1)
-            if len(sp) != 2:
+            sp = line.split(None, 6)
+            if len(sp) != 7:
                 continue
             try:
                 pid_i = int(sp[0])
             except ValueError:
                 continue
             if pid_i in procs:
-                procs[pid_i]["exe"] = sp[1].strip()
+                procs[pid_i]["exe"] = sp[6].strip()
+                procs[pid_i]["started"] = str(ps_start_epoch(sp[1:6]) or "")
 
     for p in procs.values():
         exe, cmd = p["exe"], p["cmdline"]
@@ -3250,6 +3514,16 @@ class IOCFeeds:
                     if h["feed"] not in seen:
                         seen.add(h["feed"]); out.append(h)
         return out
+
+    def auto_block_targets(self, domain, ip, url):
+        """(domain, ip) a verdict may block without asking. Only what a feed lists itself: one bad file on a
+        site says nothing about the rest of the site. An address that serves a listed URL counts as listed."""
+        host = host_from_url(url or "")
+        with self.lock:
+            bad_domain = bool(domain) and not ioc_shared_host(domain) and bool(self.idx["domain"].get(domain.lower()))
+            bad_url = bool(url) and bool(self.idx["url"].get(url.lower()))
+        bad_ip = bool(ip) and (bool(self.match_ip(ip)) or (bad_url and host == ip))
+        return (domain if bad_domain else None), (ip if bad_ip else None)
 
     # ---- status / control (API) ----
     def status(self):
@@ -7612,6 +7886,7 @@ class AuthCollector:
     def _classify_log(self, proc, msg, tstamp):
         ts = self._iso_ts(tstamp)
         low = msg.lower()
+        msg = hide_secrets(msg)                          # sudo logs the whole command line
         if proc == "sudo":
             if "authentication failure" in low or "incorrect password" in low or "auth fail" in low:
                 user = msg.split(" : ")[0].split()[-1] if " : " in msg else "?"
@@ -16265,7 +16540,7 @@ class ShellHistoryCollector:
                 scanned += 1
                 hit = match_shell_rule(cmd)
                 if hit:
-                    node = self._node(user, cmd, hit[0], hit[1], hit[2], os.path.basename(path))
+                    node = self._node(user, hide_secrets(cmd), hit[0], hit[1], hit[2], os.path.basename(path))
                     found[f"cmd|{user}|{node['id']}"] = node
         return found, scanned
 
@@ -16957,7 +17232,7 @@ class ESFCollector:
         pid = self._first(target or {}, ("audit_token", "pid"), ("pid",))
         ppid = self._first(target or {}, ("ppid",), ("original_ppid",))
         args = x.get("args")
-        cmdline = " ".join(a for a in args if isinstance(a, str)) if isinstance(args, list) and args else exe
+        cmdline = hide_secrets(" ".join(a for a in args if isinstance(a, str))) if isinstance(args, list) and args else exe
         uid = self._first(target or {}, ("audit_token", "euid"), ("audit_token", "ruid"))
         signing_id = self._first(target or {}, ("signing_id",))
         platform_bin = bool(self._dig(target or {}, "is_platform_binary"))
@@ -17228,6 +17503,7 @@ class ClickFixGuard:
     def on_suspect(self, evt, sig):
         if not self.enabled:
             return
+        evt = dict(evt, ident=proc_identity(evt.get("pid")))     # the pid may be another's once a person answers
         threading.Thread(target=self._handle, args=(evt, sig), daemon=True).start()
 
     def _handle(self, evt, sig):
@@ -17342,11 +17618,14 @@ class ClickFixGuard:
         return None
 
     # -- containment: kill the pasted process group -----------------------
-    def _kill(self, pid):
+    def _kill(self, pid, ident=None):
         """SIGKILL the pasted command's process group — stops a `curl | bash` pipeline mid-download.
         Best-effort and bounded: never touches pid<=1 or the agent's own group."""
         if not pid or pid <= 1:
             return False
+        now = proc_identity(pid) if ident else None
+        if ident and (now is None or now["started"] != ident["started"]):
+            return False                             # it already ended
         killed = False
         try:
             pgid = os.getpgid(pid)
@@ -17387,8 +17666,9 @@ class ClickFixGuard:
         armed = self._armed()
         acted = {"killed": False, "blocked": []}
         if armed and intel:                         # automatic containment (armed posture only)
-            acted["killed"] = bool(self.kill and self._kill(pid))
-            acted["blocked"] = self._block(dom, ip, auto=True)
+            acted["killed"] = bool(self.kill and self._kill(pid, evt.get("ident")))
+            acted["blocked"] = self._block(*self.ioc.auto_block_targets(
+                dom, ip, intel["value"] if intel["kind"] == "url" else ""), auto=True)
 
         # Backups that survive a too-fast dismissal: Notification Center banner + ntfy push.
         notify_macos("Scouter: possible ClickFix scam",
@@ -17404,7 +17684,8 @@ class ClickFixGuard:
             except Exception:  # noqa: BLE001
                 pass
 
-        act_label = "Stop it + block the site" if where else "Stop it now"
+        may_block = bool(where) and not getattr(self.responder, "locked", False)
+        act_label = "Stop it + block the site" if may_block else "Stop it now"
         if acted["killed"] or acted["blocked"]:     # armed + intel: we already acted → informational
             title = "⚠️  STOP — a scam was blocked (Scouter)"
             did = []
@@ -17440,7 +17721,7 @@ class ClickFixGuard:
         choice = warn_macos_modal(title, body, buttons=buttons, default=default)
         if choice in (act_label,):                  # user-initiated → acts in any posture
             if not acted["killed"]:
-                acted["killed"] = bool(self._kill(pid))
+                acted["killed"] = bool(self._kill(pid, evt.get("ident")))
             if choice == "Stop it + block the site" and not acted["blocked"]:
                 acted["blocked"] = self._block(dom, ip, auto=False)
         return acted
@@ -19547,7 +19828,7 @@ def node_match_fields(node):
 
 # Fields that are unstable or over-specific identifiers — never auto-add them to a suggested
 # suppression (a pid changes every run; cpu/mem are noise). The analyst can still add them by hand.
-_SUPPRESS_VOLATILE_FIELDS = {"pid", "ppid", "cpu", "mem", "score", "size", "uid", "owner_pid"}
+_SUPPRESS_VOLATILE_FIELDS = {"pid", "ppid", "started", "cpu", "mem", "score", "size", "uid", "owner_pid"}
 
 FIDELITY_ACCEPTED_FILE = os.path.join(HERE, "fidelity-accepted.json")
 
@@ -25822,6 +26103,65 @@ class HistoryDB:
             alerts[i] = a[:6] + (json.dumps(merged, default=str),) + a[7:]
         return alerts
 
+    _SECRET_COLUMNS = (("processes", ("cmdline",)), ("exec_events", ("cmdline",)), ("jobs", ("program", "argv")),
+                       ("auth_events", ("message", "reasons")), ("alerts", ("label", "reasons", "detail")))
+
+    def hide_old_secrets(self):
+        """One-time repair: rows recorded before command lines were cleaned can hold the mesh token. Works
+        through the tables in small steps so recording never waits long. Returns the rows changed."""
+        if not self.enabled or self.meta_get("secrets_hidden") == "1":
+            return 0
+        changed = 0
+        for table, cols in self._SECRET_COLUMNS:
+            last = 0
+            while last is not None:
+                with self.lock:
+                    try:
+                        last, n = self._hide_secret_rows(table, cols, last)
+                    except sqlite3.Error:
+                        return changed                   # not marked as done: tried again at the next start
+                changed += n
+                time.sleep(0.01)
+        with self.lock:
+            try:
+                if changed:
+                    self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        self.meta_set("secrets_hidden", "1")
+        return changed
+
+    def _hide_secret_rows(self, table, cols, after, step=5000):
+        top = self.conn.execute("SELECT MAX(rowid) FROM (SELECT rowid FROM %s WHERE rowid > ? ORDER BY rowid "
+                                "LIMIT %d)" % (table, step), (after,)).fetchone()[0]
+        if top is None:
+            return None, 0
+        like = " OR ".join("%s LIKE ?" % c for c in cols for _ in range(4))
+        pats = ("%--mesh-t%", "%SCOUTER_MESH_%", "%VT_API_KEY%", "%mesh.py%") * len(cols)
+        rows = self.conn.execute("SELECT rowid, %s FROM %s WHERE rowid > ? AND rowid <= ? AND (%s)"
+                                 % (", ".join(cols), table, like), (after, top) + pats).fetchall()
+        n = 0
+        for row in rows:
+            new = tuple(self._without_secrets(v) for v in row[1:])
+            if new != tuple(row[1:]):
+                if not n:
+                    self.conn.execute("PRAGMA secure_delete=ON")   # overwrite the old text, not only unlink it
+                self.conn.execute("UPDATE %s SET %s WHERE rowid=?" % (table, ", ".join(c + "=?" for c in cols)),
+                                  new + (row[0],))
+                n += 1
+        if n:
+            self.conn.commit()
+        return top, n
+
+    @staticmethod
+    def _without_secrets(text):
+        if isinstance(text, str) and text[:1] in ("{", "["):
+            try:
+                return json.dumps(hide_secrets_in(json.loads(text)), default=str)
+            except ValueError:
+                pass
+        return hide_secrets(text)
+
     def _rebudget_alert_details(self):
         """One-time repair: evidence stored before the merged object was capped can exceed the cap;
         bring any such row back under it. Cheap — only oversized rows are read."""
@@ -27951,7 +28291,7 @@ def recommend_response(n):
                 "reversible": True}
 
     if t == "process" and d.get("pid") is not None:
-        return rec("suspend", {"pid": d["pid"]},
+        return rec("suspend", process_target(d),
                    "Freeze the process now (reversible, preserves evidence) before deciding whether to kill it.")
     if t == "remote" and d.get("public") and d.get("raddr"):
         return rec("block_ip", {"ip": d["raddr"]},
@@ -28006,6 +28346,11 @@ def _mcp_node_target(d, prefix=""):
     return out
 
 
+def process_target(d):
+    """What to act on for a process finding: its pid, and when it started, so a reused pid is refused."""
+    return {"pid": d["pid"], "started": d["started"]} if d.get("started") else {"pid": d["pid"]}
+
+
 def derive_action_target(action_id, node, registry):
     """Compute the concrete target for a registry action against a node, or None if the action
     doesn't apply to this node type / the node lacks an actionable indicator."""
@@ -28016,7 +28361,7 @@ def derive_action_target(action_id, node, registry):
     if t not in spec.get("applies", []):
         return None
     if t == "process" and d.get("pid") is not None:
-        return {"pid": d["pid"]}
+        return process_target(d)
     if t == "remote" and d.get("public") and d.get("raddr"):
         return {"ip": d["raddr"]}
     if t in ("file", "download", "ai-context") and d.get("path"):
@@ -30197,7 +30542,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
     t0 = time.time()
     procs = collect_processes()
     net = collect_network()
-    jobs = collect_persistence()
+    jobs = hide_secrets_in(collect_persistence())
     if downloads:
         downloads.scan()
 
@@ -30278,6 +30623,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 "pid": pid, "ppid": p["ppid"], "user": p["user"], "uid": p["uid"],
                 "exe": p["exe"], "cmdline": p["cmdline"], "argv": p["argv"],
                 "cpu": p["cpu"], "mem": p["mem"], "state": p["state"], "elapsed": p["elapsed"],
+                "started": p.get("started"),
                 "signature": sig, "hashes": hash_info, "vt": vt, "ioc": ioc_hits,
             },
         })
@@ -32201,6 +32547,7 @@ class AIClient:
 
     KEY_ENV = "AI_API_KEY"
     MULTI_KINDS = ("explain", "fp")                      # compared across all enabled profiles
+    redactor = None                                      # the responder's, set in main
     LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
     def __init__(self, secrets=None, settings_file=None):
@@ -32470,6 +32817,8 @@ class AIClient:
         """explain/fp → run across ALL enabled profiles, return {ok, multi:True, results:[...]}.
         hunt/detection (single kind) → one model: the caller-chosen profile_id if usable, else the
         Preferred profile. Returns {ok, text, model_id, model_label}."""
+        if self.redactor and kind in self.MULTI_KINDS:   # the others are the operator's own question
+            payload = self.redactor.value(payload)
         system, user = ai_messages(kind, payload)
         if kind in self.MULTI_KINDS:
             profs = self.enabled_profiles()
@@ -33508,6 +33857,8 @@ SYSLOG_FLUSH_SECS = 15
 SYSLOG_FLUSH_MAX = 500                 # events per forward batch (the mesh caps at its own LOG_MAX_BATCH)
 SYSLOG_QUEUE_MAX = 20000               # bound memory if the mesh is unreachable
 SYSLOG_MAX_DATAGRAM = 16 * 1024
+SYSLOG_TCP_MAX = 128             # TCP senders connected at once, and from one address
+SYSLOG_TCP_PER_PEER = 16
 # Keep these normalized event types by default; drop the rest (routine allows, chatter). This is the
 # main cost lever — most of a firewall's volume is routine allows we never store.
 SYSLOG_KEEP_DEFAULT = {"firewall_deny", "dhcp_lease", "wifi_assoc", "auth_fail", "config_change", "ids_alert"}
@@ -33746,10 +34097,12 @@ class SyslogCollector:
         self.role = None               # set by the mesh election: designated / backup / standby (None = forward)
         self.lock = threading.Lock()
         self.queue = []
-        self.counts = {"received": 0, "kept": 0, "dropped": 0, "sent": 0, "forward_err": 0}
+        self.counts = {"received": 0, "kept": 0, "dropped": 0, "sent": 0, "forward_err": 0,
+                       "refused": 0}
         self.last_error = None
         self._udp = None
         self._tcp = None
+        self._tcp_peers = collections.Counter()      # sender address -> its open TCP connections
         if enabled:
             self.start()
 
@@ -33789,10 +34142,39 @@ class SyslogCollector:
     def _tcp_loop(self):
         while True:
             try:
-                conn, _ = self._tcp.accept()
+                conn, addr = self._tcp.accept()
             except OSError:
                 return
-            threading.Thread(target=self._tcp_conn, args=(conn,), daemon=True).start()
+            peer = addr[0]
+            with self.lock:
+                full = (sum(self._tcp_peers.values()) >= SYSLOG_TCP_MAX
+                        or self._tcp_peers[peer] >= SYSLOG_TCP_PER_PEER)
+                if full:
+                    self.counts["refused"] += 1
+                    if not self._tcp_peers[peer]:
+                        del self._tcp_peers[peer]
+                else:
+                    self._tcp_peers[peer] += 1
+            if full:
+                conn.close()
+                continue
+            try:
+                threading.Thread(target=self._tcp_peer, args=(conn, peer), daemon=True).start()
+            except RuntimeError:                     # the system is out of threads
+                conn.close()
+                self._tcp_left(peer)
+
+    def _tcp_left(self, peer):
+        with self.lock:
+            self._tcp_peers[peer] -= 1
+            if self._tcp_peers[peer] <= 0:
+                del self._tcp_peers[peer]
+
+    def _tcp_peer(self, conn, peer):
+        try:
+            self._tcp_conn(conn)
+        finally:
+            self._tcp_left(peer)
 
     def _tcp_conn(self, conn):
         buf = b""
@@ -34375,6 +34757,7 @@ class MeshReporter:
         return {"enabled": self.enabled, "url": self.url, "interval": self.interval,
                 "name": self.host_label, "insecure": self.insecure,
                 "is_https": self.url.lower().startswith("https"),
+                "unprotected": mesh_unprotected(self.url, self.insecure),
                 "configured": self.configured(), "has_token": self.has_token(),
                 "token_source": self.secrets.backend_for(self.SECRET_ID) if self.has_token() else None,
                 "secret_backend": "keychain" if self.secrets.keychain else "file",
@@ -35994,16 +36377,16 @@ def notify_all(title, body, subtitle=None, severity=None):
 # ---------------------------------------------------------------------------
 
 
-# --- AI prompt minimisation -------------------------------------------------------------------
+# >>> ai prompt minimization (shared: byte-identical in both agents, tests/test_ai_redaction.py enforces it)
 # The customer chooses the model provider; this software chooses the PAYLOAD. "They picked the
-# endpoint" is only a partial defence if we assembled a prompt full of usernames, hostnames and
+# endpoint" is only a partial defense if we assembled a prompt full of usernames, hostnames and
 # internal addresses, so the payload is constrained here rather than left to whatever a detection
 # happened to carry. Two controls, both on by default:
 #
-#   1. A field ALLOWLIST — only the keys below may ever appear in a prompt.
-#   2. Identity REDACTION — the local user, the hostname and internal addresses are replaced before
-#      transmission. Public addresses, ports, process names and command STRUCTURE survive, because
-#      those are what the model needs to judge a threat and they are not personal data.
+#   1. A field ALLOWLIST — only the keys below may ever appear in an unattended prompt.
+#   2. Identity REDACTION — this machine's users, its hostname and internal addresses are replaced
+#      before transmission. Public addresses, ports, process names and command STRUCTURE survive,
+#      because those are what the model needs to judge a threat and they are not personal data.
 #
 # Disable with --ai-no-redact if a customer's own policy prefers raw context.
 AI_PROMPT_FIELDS = (
@@ -36018,6 +36401,33 @@ _PRIVATE_IP_RE = re.compile(
     r"|169\.254\.\d{1,3}\.\d{1,3}"
     r"|fe80:[0-9a-fA-F:]+)\b")
 
+# account names that are also ordinary words in a path or a command: replaced inside a home path only
+_PLAIN_WORDS = frozenset("admin apps bin build data dev docker etc git guest home lib local log node root run "
+                         "server service shared src sudo system test tmp user users usr var web www".split())
+
+
+def _people():
+    """Names of the accounts people sign in to on this machine. The service runs as root, so the name of
+    whoever started the agent says nothing about whose machine it is."""
+    names = {os.environ.get("SUDO_USER") or ""}
+    try:
+        names.add(getpass.getuser())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for p in pwd.getpwall():
+            if p.pw_dir.startswith(("/Users/", "/home/")) or (p.pw_uid >= 1000 and p.pw_uid < 65000):
+                names.add(p.pw_name)
+                names.add(os.path.basename(p.pw_dir.rstrip("/")))
+    except Exception:  # noqa: BLE001
+        pass
+    for base in ("/Users", "/home"):                 # directory accounts may not be listed above
+        try:
+            names.update(n for n in os.listdir(base) if not n.startswith("."))
+        except OSError:
+            pass
+    return {n for n in names if len(n) > 2 and not n.startswith("_") and n.lower() not in _PLAIN_WORDS}
+
 
 class PromptRedactor:
     """Strips identity from AI prompt payloads. Cheap, deterministic, and applied to every string
@@ -36025,18 +36435,13 @@ class PromptRedactor:
 
     def __init__(self, enabled=True):
         self.enabled = bool(enabled)
-        try:
-            user = getpass.getuser()
-        except Exception:  # noqa: BLE001
-            user = os.environ.get("USER") or ""
         host = socket.gethostname() or ""
-        self._subs = []
-        if user:
-            # longest first, so /Users/alice/ is rewritten before the bare name
-            self._subs.append((re.compile(r"/(Users|home)/" + re.escape(user) + r"\b"), r"/\1/<user>"))
-            self._subs.append((re.compile(r"\b" + re.escape(user) + r"\b"), "<user>"))
-        for h in {host, host.split(".")[0]}:
-            if h and len(h) > 2:
+        # home paths first, so /Users/alice/ is rewritten before the bare name
+        self._subs = [(re.compile(r"/(Users|home)/(?!Shared\b)[^/\s\"'<]+"), r"/\1/<user>")]
+        for name in sorted(_people(), key=len, reverse=True):
+            self._subs.append((re.compile(r"(?<![\w])" + re.escape(name) + r"(?![\w])"), "<user>"))
+        for h in sorted({host, host.split(".")[0]}, key=len, reverse=True):
+            if len(h) > 2 and h.lower() not in _PLAIN_WORDS | {"localhost"}:
                 self._subs.append((re.compile(r"\b" + re.escape(h) + r"\b", re.I), "<host>"))
 
     def text(self, s):
@@ -36060,6 +36465,8 @@ class PromptRedactor:
         dropped entirely rather than redacted, so a new detection field cannot leak by default."""
         out = {k: d.get(k) for k in AI_PROMPT_FIELDS if k in d}
         return self.value(out) if self.enabled else out
+# <<< ai prompt minimization
+
 
 class Responder:
     MODES = ("scouting", "defensive", "counter")     # rank = escalation order
@@ -36323,7 +36730,7 @@ class Responder:
         with self.lock:
             # process containments end when the pid dies; others persist until undone
             dead = [t for t, e in self.ledger.items()
-                    if e.get("kind") == "process" and not self._pid_alive(e.get("match", -1))]
+                    if e.get("kind") == "process" and not self._contained_alive(e)]
             for t in dead:
                 self.ledger.pop(t, None)
             if dead:
@@ -36597,7 +37004,7 @@ class Responder:
     REVERSIBLE_FOR_TYPE = {
         # An ephemeral/exited exec node still has a pid, but suspending a dead process does nothing
         # (and would report a confusing success) — offer no action for one that has already exited.
-        "process": ("suspend", lambda d: ({"pid": d["pid"]}
+        "process": ("suspend", lambda d: (process_target(d)
                                           if d.get("pid") is not None and not d.get("exited") else None)),
         "remote": ("block_ip", lambda d: {"ip": d["raddr"]} if (d.get("public") and d.get("raddr")) else None),
         "file": ("quarantine", lambda d: {"path": d["path"]} if d.get("path") else None),
@@ -36631,6 +37038,9 @@ class Responder:
         with self.lock:
             for tok, e in self.ledger.items():
                 if e.get("kind") == kind and str(e.get("match")) == str(match):
+                    was = (e.get("target") or {}).get("started") if kind == "process" else None
+                    if was and d.get("started") and was != d["started"]:
+                        continue                         # the pid was contained for an earlier process
                     return tok
         return None
 
@@ -37052,6 +37462,13 @@ class Responder:
             pid = int(target.get("pid"))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid or missing pid"}
+        ident = proc_identity(pid)                # which process this is, fixed before anything is decided about it
+        if ident is None:
+            return {"ok": False, "error": f"process {pid} not found"}
+        other = other_process(target, ident)
+        if other:
+            self._audit(action_id, {"pid": pid}, "blocked:pid reused")
+            return {"ok": False, "error": f"refused — {other}"}
         reason = self._protected_reason(pid)
         if reason:
             self._audit(action_id, {"pid": pid}, "blocked:" + reason)
@@ -37064,11 +37481,11 @@ class Responder:
         if sig is None:
             return {"ok": False, "error": "unsupported process action"}
         try:
-            os.kill(pid, sig)
+            if not signal_process(pid, sig, ident["started"]):
+                return {"ok": False, "error": f"process {pid} not found"}
             if action_id == "kill":
                 time.sleep(0.4)
-                if self._pid_alive(pid):
-                    os.kill(pid, signal.SIGKILL)  # escalate if it ignored SIGTERM
+                signal_process(pid, signal.SIGKILL, ident["started"])  # escalate if it ignored SIGTERM
         except ProcessLookupError:
             return {"ok": False, "error": f"process {pid} not found"}
         except PermissionError:
@@ -37080,7 +37497,8 @@ class Responder:
             return {"ok": False, "error": str(e)}
         token = None
         if spec["reversible"]:
-            token = self._ledger_add(action_id, spec, {"pid": pid}, ev.get("name") or "process", pid)
+            token = self._ledger_add(action_id, spec, {"pid": pid, "started": ident["started"]},
+                                     ev.get("name") or "process", pid)
         else:
             self._ledger_remove_match("process", pid)   # resume/kill clears any prior containment
         self._audit(action_id, ev, "ok")
@@ -37211,8 +37629,13 @@ class Responder:
         """Blackhole an IP and/or /etc/hosts-block a domain, reversibly (ledgered). Called by the
         ClickFix guard once it has decided — by armed posture or an explicit click — to act, so this
         intentionally bypasses the mode gate (the decision was already made upstream). Returns a list
-        of {kind, value, ok, undo_token, error}."""
+        of {kind, value, ok, undo_token, error}.
+        --no-response is the one thing it never bypasses."""
         out = []
+        if self.locked:
+            return [{"kind": k, "value": v, "ok": False, "undo_token": None,
+                     "error": "response actions are turned off on this machine (--no-response)"}
+                    for k, v in (("domain", domain), ("ip", ip)) if v]
         for kind, val, aid in (("domain", domain, "block_domain"), ("ip", ip, "block_ip")):
             if not val:
                 continue
@@ -37934,6 +38357,10 @@ class Responder:
             pid = int(target.get("pid"))
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid or missing pid"}
+        ident = proc_identity(pid)
+        other = other_process(target, ident) if ident else ""
+        if other:
+            return {"ok": False, "error": f"refused — {other}"}
         vql = spec["vql"].format(pid=pid)         # only int pid is interpolated
         try:
             r = subprocess.run([binary, "query", "--format=jsonl", vql],
@@ -37989,6 +38416,14 @@ class Responder:
         if len(parts) < 4:
             return None
         return {"pid": int(parts[0]), "ppid": int(parts[1]), "user": parts[2], "name": parts[3]}
+
+    def _contained_alive(self, entry):
+        """Whether the process a containment record is about still exists (its pid may be another's by now)."""
+        pid, started = entry.get("match", -1), (entry.get("target") or {}).get("started")
+        if not self._pid_alive(pid):
+            return False
+        ident = proc_identity(pid) if started else None
+        return ident is None or ident["started"] == started
 
     @staticmethod
     def _pid_alive(pid):
@@ -38140,6 +38575,9 @@ class Responder:
                 pid = int(item.get("pid"))
             except (TypeError, ValueError):
                 return {"state": "unknown", "label": "—"}
+            ident = proc_identity(pid)
+            if ident and other_process(item, ident):
+                return {"state": "gone", "label": "not running"}
             if self._ledger_has("process", pid):
                 return {"state": "suspended", "label": "suspended by Mac Scouter"}
             return ({"state": "running", "label": "running"} if self._pid_alive(pid)
@@ -38273,7 +38711,7 @@ def make_handler(cache):
                                         "aliases": (g.get("aliases") or [])[:3], "source": g.get("source")}
                                        for g in groups), key=lambda g: str(g["name"]).lower())}
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(ConsoleLimits, BaseHTTPRequestHandler):
         def log_message(self, *args):  # quiet
             pass
 
@@ -38389,8 +38827,8 @@ def make_handler(cache):
             blocked = []
             if malicious and armed and resp and (domain or ip):
                 try:
-                    blocked = [b for b in resp.block_target(domain=domain or None, ip=ip or None, auto=True)
-                               if b.get("ok")]
+                    bad_domain, bad_ip = ioc.auto_block_targets(domain, ip, url)
+                    blocked = [b for b in resp.block_target(domain=bad_domain, ip=bad_ip, auto=True) if b.get("ok")]
                 except Exception:  # noqa: BLE001
                     blocked = []
             rec = {"ts": int(time.time() * 1000), "kind": kind, "domain": domain, "ip": ip,
@@ -38407,13 +38845,26 @@ def make_handler(cache):
                 except Exception:  # noqa: BLE001
                     pass
             return {"ok": True, "verdict": rec["verdict"], "feed": feed, "blocked": blocked,
-                    "can_block": bool(domain or ip), "armed": armed,
+                    "can_block": bool(domain or ip) and not self._ext_block_refused(), "armed": armed,
                     "target": {"domain": domain, "ip": ip}}
+
+        def _ext_block_refused(self):
+            """Why the extension's own block button may not act here, or "". The extension answers to the same
+            authority as the console: --no-response, and the mesh that manages this machine."""
+            resp = getattr(cache, "responder", None)
+            if not resp:
+                return "response engine unavailable"
+            if getattr(resp, "locked", False):
+                return "response actions are turned off on this machine (--no-response)"
+            if self._managed() and not breakglass_grant():
+                return "This machine is managed by your security provider. Ask them to block the site."
+            return ""
 
         def _ext_block(self, body):
             resp = getattr(cache, "responder", None)
-            if not resp:
-                return {"ok": False, "error": "response engine unavailable"}
+            refused = self._ext_block_refused()
+            if refused:
+                return {"ok": False, "error": refused}
             domain, ip, _ = self._ext_targets(body)
             if not (domain or ip):
                 return {"ok": False, "error": "nothing to block"}
@@ -38453,9 +38904,10 @@ def make_handler(cache):
             self.wfile.write(body)
 
         # Read-only-by-nature endpoints: they answer questions (a hunt, a lookup, a rule dry-run) and
-        # change nothing on the machine, so they stay available even when the mesh is the authority.
+        # change nothing on the machine, so they stay available even when the mesh is the authority. Changing
+        # the VirusTotal queue (/api/vt-queue, POST) is not one: it can cancel lookups the mesh relies on.
         LOCAL_READS = {"/api/hunt-sql", "/api/ti-retrohunt", "/api/geo-lookup", "/api/rules-test", "/api/vt-scan",
-                       "/api/vt-queue", "/api/artifact-status"}
+                       "/api/artifact-status"}
 
         def _managed(self):
             """Is a mesh the authority for this machine? Then the local console is read-only: The service
@@ -41845,8 +42297,9 @@ class ServiceInstaller:
     # --- preflight ------------------------------------------------------------------------------
     def check_interpreter(self, python, base_prefix=None):
         """(problems, cautions) for running this interpreter as root. A path a non-root user owns or
-        anyone can write is a problem — root would run their code. A group-writable path is a caution:
-        python.org installs are writable by the admin group, which is normal but worth knowing."""
+        anyone can write is a problem — root would run their code — and so is one a group with members can
+        write. The admin group is a caution: python.org installs are writable by it, and its members can
+        become root with their own password."""
         problems, cautions, seen = [], [], set()
         candidates = [python, os.path.join(_svc_python_app(python, base_prefix), "Contents", "MacOS", "Python")]
         for start in candidates:
@@ -41863,7 +42316,10 @@ class ServiceInstaller:
                         group = grp.getgrgid(st.st_gid).gr_name
                     except KeyError:
                         group = str(st.st_gid)
-                    if group != "wheel":
+                    members = [] if group in ("wheel", "admin") else group_writers(st.st_gid)
+                    if members:
+                        problems.append("%s is writable by the '%s' group (%s)" % (cur, group, ", ".join(members[:3])))
+                    elif group != "wheel":
                         cautions.append((cur, group))
                 parent = os.path.dirname(cur)
                 if parent == cur:
@@ -42171,9 +42627,12 @@ def service_install(args, argv):
         return 1
     if cautions:
         inst.warnings.append("Python is writable by the '%s' group (e.g. %s), so an admin-group process "
-                             "could change what the service runs. That is python.org's default layout."
+                             "could change what the service runs. That is python.org's default layout; a "
+                             "Python only root can change avoids it."
                              % (cautions[0][1], cautions[0][0]))
     extra, flag_secrets = service_extra_args(argv[1:])
+    if args.mesh_token and args.mesh_url:
+        flag_secrets.setdefault("mesh-token", args.mesh_token)   # asked for, or from the environment
     if not inst.clear_port():
         return 1
     launcher, tcc_app = None, _svc_python_app(python, base_prefix)
@@ -42663,7 +43122,8 @@ def main():
                     help="report to a Scouter Mesh aggregator at this base URL (e.g. http://host:8788). "
                          "Off unless set. Pushes a compact snapshot (counts + top alerts + posture) periodically.")
     ap.add_argument("--mesh-token", default=os.environ.get("SCOUTER_MESH_TOKEN", ""), metavar="TOKEN",
-                    help="enrollment token for the mesh (must match the aggregator; default: env SCOUTER_MESH_TOKEN)")
+                    help="enrollment token for the mesh (must match the aggregator; default: env SCOUTER_MESH_TOKEN). "
+                         "Pass - to be asked for it: a token written here shows in `ps` to every user")
     ap.add_argument("--mesh-interval", type=int, default=30, help="seconds between mesh reports (default 30)")
     ap.add_argument("--mesh-name", default="", metavar="NAME",
                     help="override the hostname shown in the mesh roster (default: this host's name)")
@@ -42715,6 +43175,7 @@ def main():
                          "Off until enabled in the GUI; set your Shodan API key there (or $SHODAN_API_KEY) "
                          "for the full host view, or use the keyless InternetDB 'Lite' mode.")
     args = ap.parse_args()
+    args.mesh_token = mesh_token_arg(args.mesh_token)
     if args.break_glass is not None:
         # Arm or end a window and exit — this does not start an agent. The running agent notices the
         # grant file on its next write check, so there is nothing to restart.
@@ -42910,6 +43371,7 @@ def main():
     responder = Responder(locked=args.no_response, vr=vr, triage=triage, lifecycle=lifecycle, ai=ai,
                           ai_redact=not args.ai_no_redact,
                           launch_policy=args.launch_policy)
+    ai.redactor = responder.redactor
     supply.is_isolated = lambda: bool((getattr(responder, "isolation", None) or {}).get("active"))
     responder.analyses = analyses      # so auto-response AI verdicts are retained for closure reuse
     if not args.no_response and args.auto_response is not None:   # explicit CLI override only
@@ -43004,7 +43466,10 @@ def main():
     cache.chat = chat                      # chat alerting (unmanaged hosts only)
     cache.cyberchef = find_cyberchef(args.cyberchef)   # optional local CyberChef build   # opt out of mesh authority over this console
     mesh.start()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(cache))
+    threading.Thread(target=history.hide_old_secrets, daemon=True).start()
+    if mesh.enabled and mesh_unprotected(mesh.url, mesh.insecure):
+        print("  ⚠ " + mesh_unprotected(mesh.url, mesh.insecure))
+    server = ConsoleServer(("127.0.0.1", args.port), make_handler(cache))
     cache.http_server = server         # so a mesh "restart" command can close the socket before re-exec
     url = f"http://127.0.0.1:{args.port}/"
     priv = "FULL system visibility (root)" if os.geteuid() == 0 else "user-level (run with sudo for full visibility)"

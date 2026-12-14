@@ -313,8 +313,12 @@ run `python3 agent.py` (Python 3 ships with macOS / the Xcode Command Line Tools
 Scouter can also report to a compatible managing server you run, if you have one:
 
 ```bash
-sudo python3 agent.py --mesh-url http://<server>:<port> --mesh-token <enrollment-token>
+sudo python3 agent.py --mesh-url https://<server>:<port> --mesh-token -
 ```
+
+The `-` makes Scouter ask for the enrollment token. A token written on the command line shows in `ps` to every
+user of the machine while the agent runs, and stays in your shell history. Use an `https://` address: over plain
+`http://` anyone on the network path can read the host's data and credentials and send it commands.
 
 Nothing about the managing server lives on the endpoint.
 

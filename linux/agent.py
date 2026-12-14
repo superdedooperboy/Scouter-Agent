@@ -17867,15 +17867,48 @@ def find_cyberchef(explicit=None):
     return None
 
 
+def _path_controllers(path):
+    """Every user but root who can change where `path` leads: the owners of the folders and links on the way,
+    and nobody's uid for a folder of root's that others may write to. One user's link can lead into another
+    user's folder, so the first of them isn't enough."""
+    cur, todo, links, uids = "/", os.path.abspath(path).split("/")[::-1], 0, set()
+    while todo:
+        name = todo.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur)
+            continue
+        st = os.stat(cur)
+        if st.st_uid == 0 and not st.st_mode & stat.S_ISVTX and \
+                (st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid not in PQC_EXEC_SAFE_GIDS)):
+            uids.add(_pqc_nobody()[0])
+        uids.add(st.st_uid)
+        here = os.path.join(cur, name)
+        st = os.lstat(here)
+        if not stat.S_ISLNK(st.st_mode):
+            cur = here
+            continue
+        uids.add(st.st_uid)
+        links += 1
+        if links > 40:
+            raise OSError("too many links")
+        target = os.readlink(here)
+        cur = "/" if target.startswith("/") else cur
+        todo += target.split("/")[::-1]
+    return uids - {0}
+
+
 def cyberchef_file(entry, rel=""):
     """(path, contents) of one file of the operator's CyberChef build, or None.
 
     The console answers every account on this computer, so nothing outside the build's folder is served, also
-    not through a link in it. A root agent can read everything: when another user controls the folder, it serves
-    only what that user could read themselves (a hard link, or a link in place of the folder, gets no further)."""
+    not through a link in it. A root agent can read everything: when other users control the way to the
+    file, it serves only what each of them could read (a hard link, or a link as the folder, gets no further)."""
     folder = os.path.dirname(os.path.abspath(entry))
     base = os.path.realpath(folder)
-    real = os.path.realpath(os.path.join(base, rel or os.path.basename(entry)))
+    name = rel or os.path.basename(entry)
+    real = os.path.realpath(os.path.join(base, name))
     if not real.startswith(base + os.sep):
         return None
     try:
@@ -17885,9 +17918,8 @@ def cyberchef_file(entry, rel=""):
             if not stat.S_ISREG(st.st_mode):
                 return None
             if os.geteuid() == 0:
-                for owner in {pqc_exec_controller(folder), pqc_exec_controller(os.path.dirname(real))} - {None}:
-                    if owner < 0 or home_hides(real, st, uid=owner):
-                        return None
+                if any(home_hides(real, st, uid=u) for u in _path_controllers(os.path.join(folder, name))):
+                    return None
             return real, f.read()
     except (OSError, ValueError):
         return None

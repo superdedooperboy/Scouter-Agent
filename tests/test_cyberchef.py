@@ -97,6 +97,18 @@ class CyberChef(unittest.TestCase):
             with self.as_root(), mock.patch.object(agent, "home_hides", lambda *a, **k: k["uid"] == hidden_from):
                 self.assertEqual(agent.cyberchef_file(self.tmp + "/chef2/x.html", name) is not None, served)
 
+    def test_everyone_on_the_way_counts(self):
+        """A link into a folder that a third user controls: both that user and the link's owner are asked."""
+        os.symlink(self.chef, self.tmp + "/chef3")
+        real, chef = os.stat, os.stat(self.chef)
+
+        def other(path, **kw):                                             # the folder belongs to someone else
+            st = real(path, **kw)
+            return st if st.st_ino != chef.st_ino else os.stat_result((st[0], st[1], st[2], st[3], 54321) + st[5:])
+        with mock.patch.object(agent.os, "stat", other):
+            self.assertEqual(agent._path_controllers(self.tmp + "/chef3/assets") if REAL_EUID else {ME, 54321},
+                             {ME, 54321})
+
     def a_file(self, folder):
         for root, _dirs, files in os.walk(folder):
             for n in files:
@@ -122,6 +134,14 @@ class CyberChef(unittest.TestCase):
         os.chown(self.tmp, uid, uid)
         write(self.tmp + "/rootonly/open.txt", "SECRET", 0o644)            # readable, but in a closed folder
         self.assertIsNone(self.get("open.txt", self.tmp + "/swapped/key"))
+        ann = os.path.dirname(write(self.tmp + "/ann/key", "SECRET", 0o600))
+        write(ann + "/open.txt", "open")
+        for p in (ann, ann + "/key", ann + "/open.txt"):
+            os.chown(p, uid + 1, uid + 1)
+        os.symlink(ann, self.tmp + "/to-ann")
+        os.lchown(self.tmp + "/to-ann", uid, uid)
+        self.assertIsNone(self.get("key", self.tmp + "/to-ann/x.html"))
+        self.assertEqual(self.get("open.txt", self.tmp + "/to-ann/x.html"), "open")
 
 
 if __name__ == "__main__":

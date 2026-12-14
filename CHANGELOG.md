@@ -11,8 +11,8 @@ agents, versioned independently.
 - **Security: CyberChef pages could show files outside the CyberChef folder.** Both agents; since the option was
   introduced. With `--cyberchef`, the console followed links in that folder to anywhere on the disk. If Scouter ran
   as root and the folder belonged to a regular user, that user, or a program running as them, could use a link to
-  read files that only root may read. The option is off by default. Links out of the folder are now refused, and an
-  agent running as root serves only what the folder's owner could read themselves.
+  read files that only root, or another user, may read. The option is off by default. Links out of the folder are
+  now refused, and an agent running as root serves only what everyone who controls the folder could read themselves.
 - **Two pages ran off the right edge on a phone.** Both agents. PQC Coverage cut off its buttons and deadlines, and
   Adversary Overlap cut off long technique names.
 

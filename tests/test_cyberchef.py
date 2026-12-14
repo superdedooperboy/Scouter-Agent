@@ -92,10 +92,10 @@ class CyberChef(unittest.TestCase):
     def test_root_is_not_sent_elsewhere_by_the_folder_being_a_link(self):
         """The user's link can name a folder of root's, so the link's owner counts, not only the folder's."""
         os.symlink("/usr/share", self.tmp + "/chef2")
-        seen = []
-        with self.as_root(), mock.patch.object(agent, "home_hides", lambda *a, **k: seen.append(k["uid"]) or True):
-            self.assertIsNone(agent.cyberchef_file(self.tmp + "/chef2/x.html", self.a_file("/usr/share")))
-        self.assertEqual(seen, [ME])
+        name = self.a_file("/usr/share")
+        for hidden_from, served in ((None, True), (ME, False)):            # other owners may be asked about as well
+            with self.as_root(), mock.patch.object(agent, "home_hides", lambda *a, **k: k["uid"] == hidden_from):
+                self.assertEqual(agent.cyberchef_file(self.tmp + "/chef2/x.html", name) is not None, served)
 
     def a_file(self, folder):
         for root, _dirs, files in os.walk(folder):

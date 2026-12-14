@@ -10326,7 +10326,7 @@ def _user_may(uid, st, bit, path=None):
     return bool(st.st_mode & bit << (6 if owner else 3 if st.st_gid in _user_groups(uid) else 0))
 
 
-def home_hides(path, st, runs=False):
+def home_hides(path, st, runs=False, uid=None):
     """True for a file (its `st`) reached through another user's home folder that this user could not read
     themselves: not theirs to read, or behind a folder they can't enter, also when the file is their own. Every
     folder on the way counts, the ones that links lead through too.
@@ -10334,8 +10334,9 @@ def home_hides(path, st, runs=False):
     files and folders they own don't count there, whatever kind of file it is: a program with mode 0111 runs without
     being readable, and malware could hide by taking permissions away. The user could put them back, so nothing of
     anyone else shows: folders and files owned by others are checked as always. Every collector that uses it says so
-    where it calls."""
-    uid = home_of(path)[1]
+    where it calls.
+    `uid`: judge by this user's permissions wherever the file is, not by whose home folder it is in."""
+    uid = home_of(path)[1] if uid is None else uid
     if uid is None:
         return False
 
@@ -17864,6 +17865,32 @@ def find_cyberchef(explicit=None):
         if os.path.isfile(os.path.join(HERE, name)):
             return os.path.join(HERE, name)
     return None
+
+
+def cyberchef_file(entry, rel=""):
+    """(path, contents) of one file of the operator's CyberChef build, or None.
+
+    The console answers every account on this computer, so nothing outside the build's folder is served, also
+    not through a link in it. A root agent can read everything: when another user controls the folder, it serves
+    only what that user could read themselves (a hard link, or a link in place of the folder, gets no further)."""
+    folder = os.path.dirname(os.path.abspath(entry))
+    base = os.path.realpath(folder)
+    real = os.path.realpath(os.path.join(base, rel or os.path.basename(entry)))
+    if not real.startswith(base + os.sep):
+        return None
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if os.geteuid() == 0:
+                for owner in {pqc_exec_controller(folder), pqc_exec_controller(os.path.dirname(real))} - {None}:
+                    if owner < 0 or home_hides(real, st, uid=owner):
+                        return None
+            return real, f.read()
+    except (OSError, ValueError):
+        return None
 
 
 CYBERCHEF_MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
@@ -35247,24 +35274,17 @@ def make_handler(cache):
             return False
 
         def _serve_cyberchef(self, path):
-            """Serve the operator's own CyberChef build. Paths are resolved inside its folder and
-            nowhere else, so this can't become a file server for the rest of the disk."""
+            """Serve the operator's own CyberChef build. cyberchef_file() keeps this from becoming a file
+            server for the rest of the disk."""
             entry = getattr(cache, "cyberchef", None)
             if not entry:
                 self._send_json({"ok": False, "error": "no local CyberChef is configured"}, status=404)
                 return
-            base = os.path.dirname(os.path.abspath(entry))
-            rel = path[len("/cyberchef"):].lstrip("/")
-            target = os.path.abspath(entry if not rel else os.path.join(base, rel))
-            if os.path.commonpath([base, target]) != base or not os.path.isfile(target):
+            found = cyberchef_file(entry, path[len("/cyberchef"):].lstrip("/"))
+            if found is None:
                 self._send_json({"ok": False, "error": "not found"}, status=404)
                 return
-            try:
-                with open(target, "rb") as f:
-                    blob = f.read()
-            except OSError:
-                self._send_json({"ok": False, "error": "could not read that file"}, status=404)
-                return
+            target, blob = found
             ctype = CYBERCHEF_MIME.get(os.path.splitext(target)[1].lower(), "application/octet-stream")
             self.send_response(200)
             self.send_header("Content-Type", ctype)

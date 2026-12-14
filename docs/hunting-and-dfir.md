@@ -117,6 +117,9 @@ or drop it at `vendor/cyberchef/` next to `agent.py` and it is found automatical
 then carries a **CyberChef ↗** link that opens your local copy with the original blob loaded and the
 matching recipe pre-filled (`From_Base64`, `From_Hex`, `URL_Decode`, `Gunzip`, …).
 
+Give it a folder of its own. The console answers every account on this computer, so the other files in that
+folder can be opened through it too. Links that lead out of the folder are refused.
+
 With no local copy, the link offers the public instance at `gchq.github.io` instead, behind a confirm
 that says plainly what that means: the input rides in the URL fragment, which browsers do not send to
 the server, but you are running someone else's JavaScript over your customer's data. Serving it locally

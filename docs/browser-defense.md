@@ -57,7 +57,11 @@ one-click, reversible block that protects the whole machine rather than just the
 2. Paste both into the extension's **Options**, click **Save**, then **Test connection**.
 
 The bridge accepts only loopback requests carrying the extension's own token, which a web page can't
-read or forge. `--no-browser-ext` turns the bridge off.
+read or forge. `--no-browser-ext` turns the bridge off. The block button follows the same rules as the
+console: it does nothing with `--no-response`, or while a managing server is in charge of the machine.
+
+A verdict blocks on its own only when the agent is armed and a feed lists that site or address itself. One
+listed file never blocks the whole site it was on.
 
 Threats the extension reports become real alerts on the agent: ClickFix is high, and a lure or
 phishing page is medium, one level higher when a feed confirms the destination (T1204.004 / T1566.002).

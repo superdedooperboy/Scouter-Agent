@@ -4,6 +4,44 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.18.2] — unreleased
+
+### Before you upgrade
+
+- **If you started Scouter with `--mesh-token <token>`, replace that token on the managing server.** It was visible
+  to every user of that computer while the agent ran. An installed service keeps the token in a protected file
+  instead, but the command that installed it may still be in shell history and in the system's `sudo` log.
+- **Update the managing server first.** It has to pass on when a process started, so the agent can be sure it acts
+  on the right one.
+
+### Fixed
+
+- **Security: The Linux console answered requests made under another name.** A web page could use DNS rebinding to
+  read the console's data. Changes were already refused. macOS was not affected.
+- **Security: Any local program could exhaust the agent.** Both agents. Console requests now have a size limit, a time
+  limit and a limit on how many run at once. The syslog listener limits how many TCP senders are connected.
+- **Security: The mesh token appeared in recorded command lines.** Both agents. Anyone who could open the console could
+  read it there. It is now hidden in the process list, history, events and shell history, and older rows are
+  cleaned once after the upgrade.
+- **Security: The browser extension could block a site although response was off.** Both agents. Its block button now
+  follows `--no-response` and the managing server.
+- **A process action could reach the wrong process.** Both agents. The system gives a process number to a new process
+  once the old one ends. Suspend, resume and kill now check that it is still the process the finding was about.
+- **One listed file could block a whole site.** Both agents. Automatic blocking now needs the site or address itself
+  to be listed, and never blocks shared hosting such as GitHub's file servers.
+- **A managed console could still change the VirusTotal queue.** Both agents.
+- **AI prompts could name the people using the computer.** On Linux they were not redacted at all. On macOS an agent
+  running as a service only knew the name `root`, and **Explain** sent the alert as it was. Both agents now hide every
+  user of the machine, its name and its internal addresses. `--ai-no-redact` turns this off, now on Linux too.
+
+### Changed
+
+- **The Linux installer refuses a Python that a group with members can change**, because the service runs it as root.
+  On macOS the admin group stays a warning: that is how python.org installs Python.
+- **`--mesh-token -` asks for the token**, so it never shows in `ps` or in your shell history.
+- **The agent warns when the connection to the managing server is not encrypted**, or its certificate is not checked.
+- **The workflows use newer GitHub Actions**, still pinned by commit.
+
 ## [1.18.1] — 2026-12-14
 
 ### Fixed

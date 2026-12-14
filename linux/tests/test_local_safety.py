@@ -7,7 +7,6 @@ import grp
 import http.client
 import json
 import os
-import pwd
 import shutil
 import signal
 import socket
@@ -421,7 +420,7 @@ class Syslog(Temp):
 class Interpreter(unittest.TestCase):
     def test_a_group_with_members_can_change_what_root_runs(self):
         inst = agent.ServiceInstaller.__new__(agent.ServiceInstaller)
-        me = pwd.getpwuid(os.getuid()).pw_name
+        me = "alice"
 
         def check(members, group="devs"):
             st = types.SimpleNamespace(st_uid=0, st_gid=4242, st_mode=0o100775)

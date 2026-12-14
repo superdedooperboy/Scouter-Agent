@@ -59,5 +59,13 @@ class PhoneLayout(unittest.TestCase):
         self.assertTrue('data-sev="${esc(i.effSev||i.sev||\'\')}"' in self.page)
 
 
+    def test_long_lines_wrap_on_a_phone(self):
+        """They ran off the right edge on PQC Coverage (with the Rescan button) and Adversary Overlap."""
+        self.assertIn('<div class="pqcact" ', self.page)
+        self.assertIn('class="hint pqcdl"', self.page)
+        self.assertIn("html.phone .pqcact{flex-wrap:wrap}", self.page)
+        self.assertRegex(self.page, r"html\.phone \.pqcdl,html\.phone \.titech\{white-space:normal")
+
+
 if __name__ == "__main__":
     unittest.main()

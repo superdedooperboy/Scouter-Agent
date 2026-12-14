@@ -1071,6 +1071,9 @@ html.phone input[type=checkbox],html.phone input[type=radio]{width:20px;height:2
 html.phone input[type=text],html.phone input[type=search],html.phone input[type=number],html.phone input[type=email],
 html.phone input[type=password],html.phone input[type=url],html.phone select,html.phone textarea,html.phone #obInput{font-size:16px}
 html.phone .btn{min-height:38px}
+html.phone .pqcact{flex-wrap:wrap}
+html.phone .pqcact>.hint{flex-basis:100%;text-align:left!important;white-space:normal!important}
+html.phone .pqcdl,html.phone .titech{white-space:normal!important}
 html.phone .trow{padding:8px 6px}
 html.phone .drule{flex-wrap:wrap;padding:10px 12px}
 html.phone .drule .dact{margin-left:0;width:100%;justify-content:flex-end}
@@ -4331,7 +4334,7 @@ function pqcFinding(f){
   return '<div style="border:1px solid var(--line);border-left:3px solid '+col+';border-radius:8px;background:var(--panel);padding:9px 12px;margin-bottom:8px">'+
     '<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">'+aiChip(f.severity,col)+
     '<b style="flex:1;min-width:240px">'+esc(f.title)+'</b>'+
-    (dl?'<span class="hint" style="white-space:nowrap" title="'+esc(dl.label||'')+'">by <b style="font-variant-numeric:tabular-nums">'+esc(dl.date||'')+'</b> · '+esc(dl.label||'')+'</span>':'')+'</div>'+
+    (dl?'<span class="hint pqcdl" style="white-space:nowrap" title="'+esc(dl.label||'')+'">by <b style="font-variant-numeric:tabular-nums">'+esc(dl.date||'')+'</b> · '+esc(dl.label||'')+'</span>':'')+'</div>'+
     (f.detail?'<div class="hint" style="margin-top:4px">'+esc(f.detail)+'</div>':'')+
     (f.remediation?'<div style="margin-top:5px;font-size:12px"><b>Fix:</b> '+esc(f.remediation).replace(/`([^`]+)`/g,'<code>$1</code>')+'</div>':'')+'</div>';
 }
@@ -4351,7 +4354,7 @@ function pqcDraw(){
   h+='<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px">';
   h+='<div><div style="font-size:15px;font-weight:700">PQC Coverage</div>'+
      '<div class="hint" style="margin-top:2px;max-width:720px">Which connections from this host can agree a post-quantum (ML-KEM) key exchange today. Traffic recorded now under classical key exchange can be decrypted later by a quantum computer (“harvest now, decrypt later”). These are posture findings; only a downgrade raises an alert.</div></div>';
-  h+='<div style="display:flex;gap:10px;align-items:center"><span class="hint" style="text-align:right;white-space:nowrap">Inventory '+esc(vAgo(st.inventory_at))+
+  h+='<div class="pqcact" style="display:flex;gap:10px;align-items:center"><span class="hint" style="text-align:right;white-space:nowrap">Inventory '+esc(vAgo(st.inventory_at))+
      ' · traffic map '+esc(vAgo(st.exposure_at))+'<br>Catalog '+esc(st.catalog_version||'—')+(st.isolated?' · outbound probes paused (host isolated)':st.probe_enabled===false?(st.probe_forced_off?' · outbound probes off (--no-pqc-probe)':' · outbound probes off'):'')+(st.probe_unsaved?' · <span title="The setting couldn’t be saved to the history database, so it reverts when the agent restarts" style="color:var(--sev-medium)">not saved, reverts on restart</span>':'')+'</span>'+
      (st.probe_forced_off?'':'<button class="btn" onclick="pqcProbeToggle('+(st.probe_enabled===false?'true':'false')+')" title="Outbound PQC activity: probes of the servers this host talks to, certificate name lookups, and DNS lookups for the traffic map. Probes of this host’s own listeners always run.">'+(st.probe_enabled===false?'Resume probes':'Pause probes')+'</button>')+
      '<button class="btn" onclick="pqcCbomOpen()"'+(st.inventory_at?' title="Download a CycloneDX 1.6 crypto bill of materials"':' disabled title="Available after the first inventory"')+'>Export CBOM</button>'+

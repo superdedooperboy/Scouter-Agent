@@ -597,6 +597,14 @@ class Files(test_local_safety.Temp):
         self.assertEqual((status(True)[0], "browser" in status(True)[1]), (0, False))
         self.assertEqual((status(False)[0], "a browser gets no answer" in status(False)[1]), (0, True))
 
+    def test_after_a_restart_the_status_waits_for_the_service(self):
+        waited = []
+        with mock.patch.object(agent, "service_status", lambda args, wait=3: waited.append(wait) or 0), \
+                mock.patch.object(agent.ServiceInstaller, "sh", lambda *a, **k: (0, "", "")), \
+                mock.patch.object(agent.os, "geteuid", lambda: 0), mock.patch.object(agent.os.path, "exists", lambda p: True):
+            self.assertEqual(agent.service_restart(types.SimpleNamespace(service_root="", port=8787)), 0)
+        self.assertEqual(waited, [45])                                     # it takes longer than 3 seconds to start
+
     def test_localhost_is_not_used_if_another_program_holds_it(self):
         if not socket.has_ipv6:
             self.skipTest("no IPv6")

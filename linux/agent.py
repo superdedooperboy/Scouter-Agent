@@ -43141,7 +43141,7 @@ def service_uninstall(args):
     return 0
 
 
-def service_status(args):
+def service_status(args, wait=3):
     inst = ServiceInstaller(root=args.service_root, port=args.port)
     say = inst.say
     say("%s background service" % PRODUCT)
@@ -43154,7 +43154,7 @@ def service_status(args):
     say("  state:   %s/%s (pid %s)" % (props.get("ActiveState", "?"), props.get("SubState", "?"), props.get("MainPID", "?")))
     if props.get("NRestarts") not in (None, "0"):
         say("  restarts: %s (last exit status %s)" % (props.get("NRestarts"), props.get("ExecMainStatus", "?")))
-    meta = _svc_probe(args.port, timeout=3)
+    meta = _svc_probe(args.port, timeout=wait)     # after a restart: as long as an install waits
     if meta is None:
         say("  UI:      not answering on port %d — logs: journalctl -u %s -n 50" % (args.port, SERVICE_NAME))
         return 1
@@ -43183,7 +43183,7 @@ def service_restart(args):
         inst.say("  not installed — sudo python3 agent.py --install-service")
         return 3
     inst.sh(["systemctl", "restart", SERVICE_UNIT_NAME], timeout=60)
-    return 0 if inst.dry else service_status(args)
+    return 0 if inst.dry else service_status(args, wait=45)
 
 
 def service_main(args, argv):

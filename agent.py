@@ -43369,7 +43369,7 @@ def service_uninstall(args):
     return 0
 
 
-def service_status(args):
+def service_status(args, wait=3):
     inst = ServiceInstaller(root=args.service_root, port=args.port)
     say = inst.say
     say("%s background service" % PRODUCT)
@@ -43393,7 +43393,7 @@ def service_status(args):
         say("  state:   %s%s" % (st.group(1) if st else "unknown", (" (pid %s)" % pid.group(1)) if pid else ""))
         if last:
             say("  last exit: " + last.group(1).strip())
-    meta = _svc_probe(args.port, timeout=3)
+    meta = _svc_probe(args.port, timeout=wait)     # after a restart: as long as an install waits
     if meta is None:
         say("  UI:      not answering on port %d — logs: %s" % (args.port, SERVICE_LOG))
         return 1
@@ -43425,7 +43425,7 @@ def service_restart(args):
         inst.sh(["launchctl", "bootstrap", "system", SERVICE_PLIST], timeout=30)
     if inst.dry:
         return 0
-    return service_status(args)
+    return service_status(args, wait=45)
 
 
 def service_main(args, argv):

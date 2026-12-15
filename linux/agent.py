@@ -2115,17 +2115,24 @@ def console_keys(port):
     return [k for k in (console_key_read(port, folder, uid) for folder, uid in places) if k]
 
 
-def console_local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False)):
+def console_local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False), deadline=None,
+                  clock=time.monotonic):
     """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered. Through its own
-    user's private socket if there is one, else through the network port. `ways` picks one: True is the socket."""
+    user's private socket if there is one, else through the network port. `ways` picks one: True is the socket.
+    `deadline` (on `clock`) bounds both ways together: each gets `timeout` or what is left, whichever is less."""
     data = None if body is None else json.dumps(body).encode("utf-8")
     why = ""
     for private in ways:
-        c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)     # never through a proxy
+        t = timeout
+        if deadline is not None:
+            t = min(timeout, deadline - clock())
+            if t <= 0:
+                return None, why or "timed out"
+        c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=t)           # never through a proxy
         try:
             if private:
                 c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                c.sock.settimeout(timeout)
+                c.sock.settimeout(t)
                 c.sock.connect(console_socket(port, folder))
             c.request("GET" if data is None else "POST", path, data,
                       {"X-Scouter-Key": key, "Content-Type": "application/json"})
@@ -22302,17 +22309,21 @@ def pqc_probe_python(exe, run_cmd=None, catalog=None):
 
 
 def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet=None, min_python=(3, 9)):
-    """(chosen, considered) for the background service. The current interpreter stays unless its TLS
-    library is not post-quantum ready and a candidate is: one that runs, is at least `min_python`, and
-    passes `vet(path)` (a list of problems, checked before the candidate is ever run). Among
-    those, pq-default beats pq-capable, then the newest Python wins. `chosen` is the probe dict of the
-    pick (the current interpreter's when nothing better is found, or None if even that didn't run);
-    `considered` lists every probed candidate with a `skip` reason where it was passed over."""
+    """(chosen, considered) for the background service. The current interpreter stays when its TLS library
+    is post-quantum ready and it has certificates to check HTTPS with. Otherwise a candidate may replace it:
+    one that runs, has certificates, is at least `min_python`, passes `vet(path)` (a list of problems,
+    checked before the candidate is ever run), and is post-quantum ready. When the current interpreter has
+    no certificates, a candidate that has them qualifies even without post-quantum TLS: HTTPS that works
+    comes first. Among those, pq-default beats pq-capable, then the newest Python wins. `chosen` is the
+    probe dict of the pick (the current interpreter's when nothing better is found, or None if even that
+    didn't run; its `trusts` may then be False, which the caller must report); `considered` lists every
+    probed candidate with a `skip` reason where it was passed over."""
     rank = {"pq-default": 2, "pq-capable": 1}
     cur = pqc_probe_python(current, run_cmd, catalog)
     considered, best, seen = [], None, {os.path.realpath(current)}
-    if cur and cur["status"] in PQC_PY_READY:
+    if cur and cur["status"] in PQC_PY_READY and cur["trusts"]:
         return cur, considered
+    need_pq = not cur or cur["trusts"]          # a current one without certificates takes any that has them
     for exe in candidates:
         if not PQC_PY_NAME_RE.search(os.path.basename(exe)):
             continue
@@ -22330,7 +22341,7 @@ def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet
         if not p:
             continue
         considered.append(p)
-        if p["status"] not in PQC_PY_READY:
+        if need_pq and p["status"] not in PQC_PY_READY:
             p["skip"] = "TLS library is %s" % p["status"]
             continue
         if not p["trusts"]:
@@ -22341,9 +22352,11 @@ def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet
         if pqc_version_key(p["python"]) < pqc_version_key(".".join(str(x) for x in min_python)):
             p["skip"] = "Python %s is older than %s" % (p["python"], ".".join(str(x) for x in min_python))
             continue
-        key = (rank[p["status"]], pqc_version_key(p["python"]))
+        key = (rank.get(p["status"], 0), pqc_version_key(p["python"]))
         if best is None or key > best[0]:
             best = (key, p)
+    if best and cur and not cur["trusts"]:
+        best[1]["replaces"] = "no-certificates"           # why it moves, for the installer to say
     return (best[1] if best else cur), considered
 
 
@@ -42652,22 +42665,47 @@ def service_extra_args(argv):
     return out, found
 
 
-def _svc_probe(port, timeout=45):
-    """Wait for the service's UI to answer; returns its sensor meta, or None if it never does. With a key the
-    answer needs a snapshot, which can take a while right after a start: then it is {"busy": True} once the
-    service at least answers that it runs."""
-    deadline = time.time() + timeout
+def _svc_probe(port, timeout=45, retry_partial=None, clock=time.monotonic, nap=time.sleep):
+    """Wait up to `timeout` seconds for the service's UI to answer; returns its sensor meta, or None if it never
+    does. `partial` in it means the answer lacks the sensor details. With a key the answer needs a snapshot,
+    which can take a while right after a start, and as root (`retry_partial`) a partial answer means its key
+    wasn't ready yet: both are asked again. If the details never come, it is {"busy": True, "partial": True}
+    once the service at least answers that it runs. The last 3 seconds are kept for that question. A zero
+    wait still asks once, in at most 6 seconds."""
+    if retry_partial is None:
+        retry_partial = os.geteuid() == 0
+    start = clock()
+    sensors_by = start + max(timeout - 3, 3)
+    seen = None
     while True:
-        left = deadline - time.time()
-        status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0],
-                                  timeout=max(3, min(30, left)))
+        status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0], timeout=30,
+                                  deadline=sensors_by, clock=clock)
         if status == 200:
-            return dict(d.get("meta") or {}, partial=d.get("signed_in") is False)
-        if time.time() >= deadline:
-            if console_local(port, "/api/health", timeout=3)[0] == 200:
-                return {"busy": True, "partial": True}
-            return None
-        time.sleep(1)
+            meta = dict(d.get("meta") or {}, partial=d.get("signed_in") is False)
+            if not (meta["partial"] and retry_partial):
+                return meta
+            seen = meta
+        if clock() + 1 >= sensors_by:
+            break
+        nap(1)
+    if seen is not None:
+        return dict(seen, busy=True)
+    if console_local(port, "/api/health", timeout=3, deadline=sensors_by + 3, clock=clock)[0] == 200:
+        return {"busy": True, "partial": True}
+    return None
+
+
+def _svc_access_lines(meta, gaps):
+    """The installer's last word on what the sensors can reach. Only a complete answer is an all-clear."""
+    if gaps:
+        out = ["  Still limited:"] + ["    - " + g for g in gaps]
+        if any("Full Disk Access" in g for g in gaps):
+            out.append("  After granting Full Disk Access:  sudo python3 agent.py --restart-service")
+        return out
+    if (meta or {}).get("partial"):          # running, but it hasn't said what its sensors can reach
+        return ["  Sensors: still starting, so their access isn't known yet. In a minute:",
+                "           sudo python3 agent.py --service-status"]
+    return ["  Every sensor has the access it needs."]
 
 
 def _svc_gaps(meta):
@@ -42996,15 +43034,33 @@ def svc_python_candidates():
     return out
 
 
+def svc_no_certificates(python):
+    """Installer warning: the service is left on a Python that cannot check HTTPS certificates."""
+    return ("⚠ %s has no certificates to check HTTPS with, so feeds, VirusTotal, phone alerts and update checks "
+            "will fail. Install your system's CA certificates (the ca-certificates package), then install again"
+            % python)
+
+
+def svc_switch_reason(pick, current):
+    """Installer note when the service moves to another Python, and why."""
+    why = ("%s has no certificates to check HTTPS with" % current if pick.get("replaces") == "no-certificates"
+           else "its TLS library is post-quantum ready")
+    return ("using %s (Python %s, %s) — %s; pass --keep-python to keep %s"
+            % (pick["path"], pick["python"], pick["library"], why, current))
+
+
 def svc_choose_python(current, inst, keep=False, candidates=None, run_cmd=None):
     """(python, message) for the service. Keeps `current` when asked to, when its own TLS library is
     post-quantum ready, or when no root-owned Python that is turns up."""
     if keep:
-        return current, None
+        mine = pqc_probe_python(current, run_cmd)
+        return current, (svc_no_certificates(current) if mine and not mine["trusts"] else None)
     pick, considered = pqc_pick_service_python(
         current, svc_python_candidates() if candidates is None else candidates, run_cmd=run_cmd,
         vet=lambda p: inst.check_interpreter(p)[0])
     if not pick or os.path.realpath(pick["path"]) == os.path.realpath(current):
+        if pick and not pick["trusts"]:
+            return current, svc_no_certificates(current)
         if pick and pick["status"] not in PQC_PY_READY:
             bare = [c["path"] for c in considered if c.get("trusts") is False and c.get("status") in PQC_PY_READY]
             if bare:
@@ -43014,8 +43070,7 @@ def svc_choose_python(current, inst, keep=False, candidates=None, run_cmd=None):
             return current, ("%s (%s) has no post-quantum key exchange and no root-owned Python with "
                              "OpenSSL 3.5+ was found; the service keeps it" % (current, pick.get("library") or "?"))
         return current, None
-    return (pick["path"], "using %s (Python %s, %s) — its TLS library is post-quantum ready; pass "
-                          "--keep-python to keep %s" % (pick["path"], pick["python"], pick["library"], current))
+    return pick["path"], svc_switch_reason(pick, current)
 
 
 def service_install(args, argv):
@@ -43091,15 +43146,8 @@ def service_install(args, argv):
         say(console_code_text(code, where, CONSOLE_CODE_MAX_SECS))
     say("  Logs:    journalctl -u %s -f" % SERVICE_NAME)
     say("  Status:  sudo python3 agent.py --service-status")
-    if gaps:
-        say("  Still limited:")
-        for g in gaps:
-            say("    - " + g)
-    elif meta.get("busy"):
-        say("  Sensors: still starting, so their access isn't known yet. In a minute:")
-        say("           sudo python3 agent.py --service-status")
-    else:
-        say("  Every sensor has the access it needs.")
+    for line in _svc_access_lines(meta, gaps):
+        say(line)
     for w in inst.warnings:
         say("  ! " + w)
     return 0

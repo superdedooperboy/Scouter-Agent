@@ -96,6 +96,43 @@ class Picker(Base):
         self.assertIn(bare, r[-1])
         self.assertIn("certificates", r[-1])
 
+    def test_a_ready_current_python_without_certificates_is_replaced(self):
+        """The auditor's case: the installer itself runs on python.org's 3.14 before "Install Certificates"."""
+        cur, good = self.exe("python3.14"), self.exe("python3.13")
+        rc = FakeRun({cur: ("pq", "3.14.6", 0), good: ("pq", "3.13.9", 1)})
+        pick, _ = agent.pqc_pick_service_python(cur, [good], run_cmd=rc)
+        self.assertEqual((pick["path"], rc.ran), (good, [cur, good]))
+        r = agent.svc_choose_python(cur, FakeInst(), candidates=[good], run_cmd=rc)
+        self.assertEqual(r[0], good)
+        self.assertIn("%s has no certificates" % cur, r[-1])
+        self.assertIn("--keep-python", r[-1])
+
+    def test_working_https_beats_post_quantum_tls(self):
+        cur, classic = self.exe("python3.14"), self.exe("python3.12")
+        rc = FakeRun({cur: ("pq", "3.14.6", 0), classic: ("classical", "3.12.9", 1)})
+        r = agent.svc_choose_python(cur, FakeInst(), candidates=[classic], run_cmd=rc)
+        self.assertEqual(r[0], classic)
+        self.assertIn("no certificates", r[-1])
+        rc = FakeRun({cur: ("classical", "3.12.9", 1), classic: ("classical", "3.11.9", 1)})
+        self.assertEqual(agent.svc_choose_python(cur, FakeInst(), candidates=[classic], run_cmd=rc)[0], cur)
+
+    def test_kept_without_certificates_the_installer_warns(self):
+        cur, bare, unsafe = self.exe("python3.14"), self.exe("python3.13"), self.exe("python3.12")
+        for table, cands, inst in (({cur: ("pq", "3.14.6", 0)}, [], FakeInst()),                          # none other
+                                   ({cur: ("pq", "3.14.6", 0), bare: ("pq", "3.13.9", 0)}, [bare], FakeInst()),
+                                   ({cur: ("classical", "3.12.9", 0), unsafe: ("pq", "3.13.9", 1)}, [unsafe],
+                                    FakeInst(unsafe=[unsafe]))):
+            r = agent.svc_choose_python(cur, inst, candidates=cands, run_cmd=FakeRun(table))
+            self.assertEqual(r[0], cur)
+            self.assertIn("⚠ %s has no certificates" % cur, r[-1])
+            self.assertIn("then install again", r[-1])
+        rc = FakeRun({cur: ("pq", "3.14.6", 0), bare: ("pq", "3.13.9", 1)})
+        r = agent.svc_choose_python(cur, FakeInst(), keep=True, candidates=[bare], run_cmd=rc)     # asked to keep it
+        self.assertEqual((r[0], rc.ran), (cur, [cur]))
+        self.assertIn("no certificates", r[-1])
+        rc = FakeRun({cur: ("pq", "3.14.6", 1)})
+        self.assertIsNone(agent.svc_choose_python(cur, FakeInst(), keep=True, candidates=[], run_cmd=rc)[-1])
+
     def test_the_probe_reads_this_interpreters_certificates(self):
         p = agent.pqc_probe_python(sys.executable)
         ssl = __import__("ssl")

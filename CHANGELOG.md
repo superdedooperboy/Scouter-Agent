@@ -57,10 +57,11 @@ agents, versioned independently.
   user of the machine, its name and its internal addresses. `--ai-no-redact` turns this off, now on Linux too.
 - **The service could end up unable to make secure connections.** Both agents, since 1.18.0. The installer prefers a
   Python with post-quantum TLS, and on macOS it could pick python.org's Python before its "Install Certificates" step had
-  run. Feeds, VirusTotal, alerts sent to your phone and update checks then failed. It now passes over such a Python and
-  says why.
+  run. Feeds, VirusTotal, alerts sent to your phone and update checks then failed. The installer now picks a Python that
+  can check certificates, even over one with post-quantum TLS, and warns when it has to keep one that can't.
 - **`--install-service` and `--restart-service` could say the service didn't answer** while it was still starting.
-  They now wait longer, and a service that is running but still busy no longer counts as a failed install.
+  They now wait up to 45 seconds in all. A service that is running but still busy no longer counts as a failed install,
+  and the installer only says every sensor has access once the service has said so.
 - **The "End early" command that `--break-glass` prints** failed when pasted on macOS, because of the space in
   `/Library/Application Support`.
 

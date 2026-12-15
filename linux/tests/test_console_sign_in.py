@@ -79,6 +79,18 @@ class Clock:
         return self.now
 
 
+class FakeClock:
+    """A monotonic clock that only moves when told: by a nap, or by a stand-in that 'waits'."""
+    def __init__(self):
+        self.t = 5000.0
+
+    def __call__(self):
+        return self.t
+
+    def nap(self, s):
+        self.t += s
+
+
 class Keys(unittest.TestCase):
     def setUp(self):
         self.clock, self.log, self.alerts = Clock(), [], []
@@ -585,7 +597,7 @@ class Files(test_local_safety.Temp):
 
     def test_the_status_says_when_a_browser_gets_no_answer(self):
         def status(web):
-            def local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False)):
+            def local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False), **k):
                 return (200, {"meta": {"privilege": "full"}}) if web or True in ways else (None, "timed out")
             said = []
             with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: []), \
@@ -608,23 +620,103 @@ class Files(test_local_safety.Temp):
 
     def test_a_busy_service_is_still_running(self):
         """Right after a start, the first snapshot can take longer than the wait. That isn't a failed install."""
-        asked = []
-
         def local(port, path, body=None, key="", timeout=5, **k):
-            asked.append((path, timeout))
             return (None, "timed out") if path == "/api/sensors" else (200, {"ok": True})
+        clock = FakeClock()
         with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
-            self.assertEqual(agent._svc_probe(8787, timeout=0), {"busy": True, "partial": True})
-            self.assertEqual(agent._svc_gaps(agent._svc_probe(8787, timeout=0)), [])
-            asked.clear()
-            with mock.patch.object(agent.time, "time", lambda: 1000.0):
-                agent._svc_probe(8787, timeout=0)
-            self.assertEqual(asked[0], ("/api/sensors", 3))
+            probe = agent._svc_probe(8787, timeout=10, clock=clock, nap=clock.nap)
+            self.assertEqual(probe, {"busy": True, "partial": True})
+            self.assertEqual(agent._svc_gaps(probe), [])
         with mock.patch.object(agent, "console_local", lambda *a, **k: (None, "refused")), \
                 mock.patch.object(agent, "console_keys", lambda p: []):
-            self.assertIsNone(agent._svc_probe(8787, timeout=0))                # nothing runs there at all
+            self.assertIsNone(agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap))   # nothing runs there
+
+    def test_a_partial_answer_is_asked_again_and_never_an_all_clear(self):
+        """Up before its admin key was ready, the service only says how privileged it is. As root that is asked
+        again; without root it is all there is."""
+        answers = []
+
+        def local(port, path, body=None, key="", timeout=5, **k):
+            return answers.pop(0) if answers else (200, {"signed_in": False, "meta": {"privilege": "full"}})
+        clock = FakeClock()
+        with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+            answers[:] = [(200, {"signed_in": False, "meta": {"privilege": "full"}}),
+                          (200, {"meta": {"privilege": "full", "n": 1}})]
+            self.assertEqual(agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap),
+                             {"privilege": "full", "n": 1, "partial": False})
+            start = clock.t
+            probe = agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
+            self.assertEqual((probe["partial"], probe["busy"]), (True, True))
+            self.assertLessEqual(clock.t - start, 45)
+            probe = agent._svc_probe(8787, timeout=45, retry_partial=False, clock=clock, nap=clock.nap)
+            self.assertEqual((probe["partial"], "busy" in probe), (True, False))
+
+    def test_the_install_says_what_it_knows(self):
+        """The installer's last words for a complete, a known-gap, a partial and a busy answer."""
+        full = {"privilege": "full", "partial": False}
+        cases = ((full, "Every sensor has the access it needs."),
+                 (dict(full, privilege="user"), "Still limited:"),
+                 ({"privilege": "full", "partial": True}, "still starting"),
+                 ({"busy": True, "partial": True}, "still starting"))
+        for meta, want in cases:
+            lines = agent._svc_access_lines(meta, agent._svc_gaps(meta))
+            self.assertIn(want, "\n".join(lines), meta)
+            if meta.get("partial"):
+                self.assertNotIn("Every sensor", "\n".join(lines))
         src = read(AGENT_DIR, "agent.py")
-        self.assertIn("timeout=max(3, min(30, left))", src)                      # one try may take up to 30 seconds
+        i = src.index("    meta = _svc_probe(inst.port)")
+        self.assertIn("for line in _svc_access_lines(meta, gaps):", src[i:src.index("\ndef ", i)])
+
+    def test_the_wait_keeps_its_word(self):
+        """A 45-second wait takes at most 45 seconds, however each way to the service fails."""
+        clock = FakeClock()
+
+        def slow_conn(slow_socket, slow_tcp):
+            class Conn:
+                def __init__(self, host, port, timeout=None):
+                    self.timeout = timeout
+                    self.sock = None
+
+                def request(self, *a, **k):
+                    private = isinstance(self.sock, FakeSock)
+                    if (slow_socket if private else slow_tcp) is None:
+                        raise ConnectionRefusedError("refused")
+                    clock.t += min(self.timeout, slow_socket if private else slow_tcp)
+                    raise TimeoutError("timed out")
+
+                def close(self):
+                    pass
+            return Conn
+
+        class FakeSock:
+            def __init__(self, *a):
+                pass
+
+            def settimeout(self, t):
+                pass
+
+            def connect(self, path):
+                pass
+        for slow_socket, slow_tcp in ((1000, 1000), (None, 1000), (1000, None), (None, None)):
+            with mock.patch.object(agent.http.client, "HTTPConnection", slow_conn(slow_socket, slow_tcp)), \
+                    mock.patch.object(agent.socket, "socket", FakeSock), \
+                    mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+                start = clock.t
+                self.assertIsNone(agent._svc_probe(8787, timeout=45, clock=clock, nap=clock.nap))
+                self.assertLessEqual(clock.t - start, 45.5, (slow_socket, slow_tcp))
+                start = clock.t
+                agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap)
+                self.assertLessEqual(clock.t - start, 6.5)
+        with mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+            calls = []
+
+            def local(port, path, body=None, key="", timeout=5, **k):          # socket gone, the port works
+                calls.append(path)
+                return 200, {"meta": {"n": 2}}
+            with mock.patch.object(agent, "console_local", local):
+                self.assertEqual(agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap),
+                                 {"n": 2, "partial": False})
+                self.assertEqual(calls, ["/api/sensors"])                       # a zero wait still asks at once
 
     def test_after_a_restart_the_status_waits_for_the_service(self):
         waited = []

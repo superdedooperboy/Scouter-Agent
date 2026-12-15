@@ -33,8 +33,9 @@ class FakeRun:
         self.ran.append(exe)
         if exe not in self.table:
             return 1, "", "no such interpreter"
-        lib, ver = self.table[exe]
-        return 0, "%s\n%s\n/fake/prefix/%s\n" % (LIBS[lib], ver, ver), ""
+        lib, ver = self.table[exe][:2]
+        trust = "" if len(self.table[exe]) < 3 else "%d\n" % self.table[exe][2]
+        return 0, "%s\n%s\n/fake/prefix/%s\n%s" % (LIBS[lib], ver, ver, trust), ""
 
 
 class FakeInst:
@@ -78,6 +79,29 @@ class SelfTLS(unittest.TestCase):
 
 
 class Picker(Base):
+    def test_a_python_that_cannot_check_certificates_is_passed_over(self):
+        cur, bare, good = self.exe("python3"), self.exe("python3.14"), self.exe("python3.13")
+        rc = FakeRun({cur: ("classical", "3.12.9", 1), bare: ("pq", "3.14.6", 0), good: ("pq", "3.13.9", 1)})
+        pick, considered = agent.pqc_pick_service_python(cur, [bare, good], run_cmd=rc)
+        self.assertEqual(pick["path"], good)                                     # the newer one would fail HTTPS
+        self.assertIn("certificates", next(c for c in considered if c["path"] == bare)["skip"])
+        rc = FakeRun({cur: ("classical", "3.12.9", 1), bare: ("pq", "3.14.6", 0)})
+        self.assertEqual(agent.pqc_pick_service_python(cur, [bare], run_cmd=rc)[0]["path"], cur)
+
+    def test_the_installer_says_why_it_kept_the_old_python(self):
+        cur, bare = self.exe("python3"), self.exe("python3.14")
+        rc = FakeRun({cur: ("classical", "3.12.9", 1), bare: ("pq", "3.14.6", 0)})
+        r = agent.svc_choose_python(cur, FakeInst(), candidates=[bare], run_cmd=rc)    # the Linux agent's has no prefix
+        self.assertEqual(r[0], cur)
+        self.assertIn(bare, r[-1])
+        self.assertIn("certificates", r[-1])
+
+    def test_the_probe_reads_this_interpreters_certificates(self):
+        p = agent.pqc_probe_python(sys.executable)
+        ssl = __import__("ssl")
+        want = bool(ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().capath)
+        self.assertEqual(p["trusts"], want)
+
     def test_ready_current_is_kept_without_running_candidates(self):
         cur, other = self.exe("python3.12"), self.exe("python3.14")
         rc = FakeRun({cur: ("pq", "3.12.9"), other: ("pq36", "3.14.6")})

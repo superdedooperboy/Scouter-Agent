@@ -22972,7 +22972,7 @@ def pqc_runtime_inventory(candidates, run_cmd=None, catalog=None):
 
 # --- the agent's own TLS stack, and the interpreter the background service should run on ---
 PQC_PY_PROBE = ("import ssl,sys;print(ssl.OPENSSL_VERSION);print('%d.%d.%d' % sys.version_info[:3]);"
-                "print(sys.base_prefix)")
+                "print(sys.base_prefix);p=ssl.get_default_verify_paths();print(int(bool(p.cafile or p.capath)))")
 PQC_PY_NAME_RE = re.compile(r"python3(?:\.\d+)?$")
 PQC_PY_READY = ("pq-default", "pq-capable")
 
@@ -22989,8 +22989,9 @@ def pqc_self_tls(catalog=None):
 
 
 def pqc_probe_python(exe, run_cmd=None, catalog=None):
-    """{path, library, stack, version, python, base_prefix, status} for an interpreter, or None when it
-    doesn't run. -I keeps the probe from importing anything out of the current directory."""
+    """{path, library, stack, version, python, base_prefix, status, trusts} for an interpreter, or None when it
+    doesn't run. `trusts`: it has certificate authorities to check HTTPS with. -I keeps the probe from importing
+    anything out of the current directory."""
     run_cmd = run_cmd or run
     try:
         rc, out, _ = pqc_run_tool([exe, "-I", "-c", PQC_PY_PROBE], 8, run_cmd)
@@ -23002,7 +23003,8 @@ def pqc_probe_python(exe, run_cmd=None, catalog=None):
     stack, ver = pqc_parse_lib_version(lines[0])
     c = pqc_classify_stack(stack, ver, catalog) if stack else {"status": "unknown"}
     return {"path": exe, "library": lines[0].strip(), "stack": stack, "version": ver,
-            "python": lines[1].strip(), "base_prefix": lines[2].strip(), "status": c.get("status", "unknown")}
+            "python": lines[1].strip(), "base_prefix": lines[2].strip(), "status": c.get("status", "unknown"),
+            "trusts": len(lines) < 4 or lines[3].strip() != "0"}
 
 
 def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet=None, min_python=(3, 9)):
@@ -23036,6 +23038,11 @@ def pqc_pick_service_python(current, candidates, run_cmd=None, catalog=None, vet
         considered.append(p)
         if p["status"] not in PQC_PY_READY:
             p["skip"] = "TLS library is %s" % p["status"]
+            continue
+        if not p["trusts"]:
+            # python.org's Python ships without them until its "Install Certificates" step has run. Picked
+            # anyway, the service would fail every HTTPS request: feeds, VirusTotal, alerts, update checks.
+            p["skip"] = "has no certificates to check HTTPS with"
             continue
         if pqc_version_key(p["python"]) < pqc_version_key(".".join(str(x) for x in min_python)):
             p["skip"] = "Python %s is older than %s" % (p["python"], ".".join(str(x) for x in min_python))
@@ -42670,6 +42677,12 @@ def svc_choose_python(current, inst, keep=False, candidates=None, run_cmd=None):
         vet=lambda p: inst.check_interpreter(p, base_prefix=os.path.dirname(os.path.dirname(p)))[0])
     if not pick or os.path.realpath(pick["path"]) == os.path.realpath(current):
         if pick and pick["status"] not in PQC_PY_READY:
+            bare = [c["path"] for c in considered if c.get("trusts") is False and c.get("status") in PQC_PY_READY]
+            if bare:
+                return current, None, ("the service keeps %s (%s): %s is post-quantum ready but has no certificates "
+                                       "to check HTTPS with. For python.org's Python, run \"Install Certificates\" in "
+                                       "its Applications folder, then install again" % (
+                                           current, pick.get("library") or "?", bare[0]))
             return current, None, ("%s (%s) has no post-quantum key exchange and no root-owned Python "
                                    "with OpenSSL 3.5+ was found; the service keeps it"
                                    % (current, pick.get("library") or "?"))

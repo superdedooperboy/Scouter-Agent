@@ -55,6 +55,13 @@ agents, versioned independently.
 - **AI prompts could name the people using the computer.** On Linux they were not redacted at all. On macOS an agent
   running as a service only knew the name `root`, and **Explain** sent the alert as it was. Both agents now hide every
   user of the machine, its name and its internal addresses. `--ai-no-redact` turns this off, now on Linux too.
+- **The service could end up unable to make secure connections.** Both agents, since 1.18.0. The installer prefers a
+  Python with post-quantum TLS, and on macOS it could pick python.org's Python before its "Install Certificates" step had
+  run. Feeds, VirusTotal, alerts sent to your phone and update checks then failed. It now passes over such a Python and
+  says why.
+- **`--restart-service` said the console wasn't answering** while the service was still starting. It now waits for it.
+- **The "End early" command that `--break-glass` prints** failed when pasted on macOS, because of the space in
+  `/Library/Application Support`.
 
 ### Changed
 

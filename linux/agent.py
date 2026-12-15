@@ -43547,7 +43547,7 @@ def main():
         print("  Not       : the mesh link, the enrollment token, collection, or response configuration.")
         print("  Recorded  : %s (and reported to the mesh when it is reachable)" % BREAKGLASS_AUDIT)
         print("  End early : sudo %s %s --break-glass 0"
-              % (sys.executable, os.path.abspath(__file__)))   # absolute: runnable from any directory
+              % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__))))   # from any folder, also with spaces
         code, where = console_new_code(args.port)
         print(console_code_text(code, where) if code else "  No sign-in code: %s" % where)
         sys.exit(0)

@@ -597,6 +597,15 @@ class Files(test_local_safety.Temp):
         self.assertEqual((status(True)[0], "browser" in status(True)[1]), (0, False))
         self.assertEqual((status(False)[0], "a browser gets no answer" in status(False)[1]), (0, True))
 
+    def test_printed_commands_quote_their_paths(self):
+        """A path like /Library/Application Support/... must still paste as one argument."""
+        src = read(AGENT_DIR, "agent.py").splitlines()
+        lines = [i for i, s in enumerate(src) if re.search(r"sudo (python3 )?%s", s)]
+        self.assertGreaterEqual(len(lines), 3)
+        for i in lines:
+            near = "\n".join(src[i:i + 3])
+            self.assertTrue("shlex.quote" in near or "_console_command_line" in near, near)
+
     def test_after_a_restart_the_status_waits_for_the_service(self):
         waited = []
         with mock.patch.object(agent, "service_status", lambda args, wait=3: waited.append(wait) or 0), \

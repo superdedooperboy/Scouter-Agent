@@ -59,7 +59,8 @@ agents, versioned independently.
   Python with post-quantum TLS, and on macOS it could pick python.org's Python before its "Install Certificates" step had
   run. Feeds, VirusTotal, alerts sent to your phone and update checks then failed. It now passes over such a Python and
   says why.
-- **`--restart-service` said the console wasn't answering** while the service was still starting. It now waits for it.
+- **`--install-service` and `--restart-service` could say the service didn't answer** while it was still starting.
+  They now wait longer, and a service that is running but still busy no longer counts as a failed install.
 - **The "End early" command that `--break-glass` prints** failed when pasted on macOS, because of the space in
   `/Library/Application Support`.
 

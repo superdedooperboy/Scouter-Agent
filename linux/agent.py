@@ -42653,13 +42653,19 @@ def service_extra_args(argv):
 
 
 def _svc_probe(port, timeout=45):
-    """Wait for the service's UI to answer; returns its sensor meta, or None if it never does."""
+    """Wait for the service's UI to answer; returns its sensor meta, or None if it never does. With a key the
+    answer needs a snapshot, which can take a while right after a start: then it is {"busy": True} once the
+    service at least answers that it runs."""
     deadline = time.time() + timeout
     while True:
-        status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0], timeout=3)
+        left = deadline - time.time()
+        status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0],
+                                  timeout=max(3, min(30, left)))
         if status == 200:
             return dict(d.get("meta") or {}, partial=d.get("signed_in") is False)
         if time.time() >= deadline:
+            if console_local(port, "/api/health", timeout=3)[0] == 200:
+                return {"busy": True, "partial": True}
             return None
         time.sleep(1)
 
@@ -43089,6 +43095,9 @@ def service_install(args, argv):
         say("  Still limited:")
         for g in gaps:
             say("    - " + g)
+    elif meta.get("busy"):
+        say("  Sensors: still starting, so their access isn't known yet. In a minute:")
+        say("           sudo python3 agent.py --service-status")
     else:
         say("  Every sensor has the access it needs.")
     for w in inst.warnings:
@@ -43179,7 +43188,8 @@ def service_status(args, wait=3):
         for g in gaps:
             say("    - " + g)
     elif meta.get("partial"):
-        say("  access:  run this with sudo to see what it can't collect")
+        say("  access:  " + ("still starting, so not known yet. Ask again in a minute" if meta.get("busy")
+                             else "run this with sudo to see what it can't collect"))
     else:
         say("  access:  every sensor has what it needs")
     return 0

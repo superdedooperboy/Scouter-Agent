@@ -606,6 +606,26 @@ class Files(test_local_safety.Temp):
             near = "\n".join(src[i:i + 3])
             self.assertTrue("shlex.quote" in near or "_console_command_line" in near, near)
 
+    def test_a_busy_service_is_still_running(self):
+        """Right after a start, the first snapshot can take longer than the wait. That isn't a failed install."""
+        asked = []
+
+        def local(port, path, body=None, key="", timeout=5, **k):
+            asked.append((path, timeout))
+            return (None, "timed out") if path == "/api/sensors" else (200, {"ok": True})
+        with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+            self.assertEqual(agent._svc_probe(8787, timeout=0), {"busy": True, "partial": True})
+            self.assertEqual(agent._svc_gaps(agent._svc_probe(8787, timeout=0)), [])
+            asked.clear()
+            with mock.patch.object(agent.time, "time", lambda: 1000.0):
+                agent._svc_probe(8787, timeout=0)
+            self.assertEqual(asked[0], ("/api/sensors", 3))
+        with mock.patch.object(agent, "console_local", lambda *a, **k: (None, "refused")), \
+                mock.patch.object(agent, "console_keys", lambda p: []):
+            self.assertIsNone(agent._svc_probe(8787, timeout=0))                # nothing runs there at all
+        src = read(AGENT_DIR, "agent.py")
+        self.assertIn("timeout=max(3, min(30, left))", src)                      # one try may take up to 30 seconds
+
     def test_after_a_restart_the_status_waits_for_the_service(self):
         waited = []
         with mock.patch.object(agent, "service_status", lambda args, wait=3: waited.append(wait) or 0), \

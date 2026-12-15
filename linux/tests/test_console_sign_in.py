@@ -667,6 +667,94 @@ class Files(test_local_safety.Temp):
         i = src.index("    meta = _svc_probe(inst.port)")
         self.assertIn("for line in _svc_access_lines(meta, gaps):", src[i:src.index("\ndef ", i)])
 
+    def test_an_answer_before_silence_is_not_a_running_service(self):
+        """Partial, then nothing: the service stopped while starting, so the install fails. Partial, then only
+        health answers, or partial throughout: it runs, its access unknown. Partial, then complete: the details."""
+        def probe(later, health):
+            calls = {"sensors": 0, "health": 0}
+
+            def local(port, path, body=None, key="", timeout=5, **k):
+                if path == "/api/health":
+                    calls["health"] += 1
+                    return health
+                calls["sensors"] += 1
+                return (200, {"signed_in": False, "meta": {"privilege": "full"}}) if calls["sensors"] == 1 else later
+            clock = FakeClock()
+            with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+                r = agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
+            self.assertLessEqual(clock.t - 5000.0, 45)
+            return r, calls
+        partial = (200, {"signed_in": False, "meta": {"privilege": "full"}})
+        r, calls = probe((None, "refused"), (None, "refused"))                          # stopped while starting
+        self.assertIsNone(r)
+        self.assertEqual(calls["health"], 1)                                            # asked fresh, not assumed
+        r, _ = probe((None, "timed out"), (200, {"ok": True}))                          # busy, but it runs
+        self.assertEqual((r["busy"], r["partial"]), (True, True))
+        r, calls = probe(partial, (None, "refused"))                                    # partial to the end
+        self.assertEqual((r["busy"], r["partial"], calls["health"]), (True, True, 0))
+        r, _ = probe((200, {"meta": {"privilege": "full", "n": 3}}), (None, "refused"))
+        self.assertEqual(r, {"privilege": "full", "n": 3, "partial": False})
+        r = {"busy": True, "partial": True}                                              # what the install then says
+        self.assertIn("still starting", "\n".join(agent._svc_access_lines(r, agent._svc_gaps(r))))
+
+    def _trickle(self, *steps):
+        """A private socket for console_local whose reply comes as `steps`: (seconds to wait, bytes to send)."""
+        folder = tempfile.mkdtemp(prefix="sc-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(os.path.join(folder, "console-1.sock"))
+        srv.listen(8)
+        self.addCleanup(srv.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    c.recv(65536)
+                    for wait, data in steps:
+                        time.sleep(wait)
+                        c.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return folder
+
+    def test_a_reply_that_trickles_in_keeps_to_the_deadline(self):
+        """Headers just inside one timeout, the body just inside the next, or a byte at a time: the wait as a
+        whole still ends on time."""
+        body = b'{"ok": true, "meta": {}}'
+        head = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+        split = self._trickle((0.6, head), (0.6, body))
+        drip = self._trickle((0.0, head), *((0.15, body[i:i + 1]) for i in range(len(body))))
+        for folder in (split, drip):
+            start = time.monotonic()
+            st, why = agent.console_local(1, "/api/health", timeout=1.0, folder=folder, ways=(True,),
+                                          deadline=start + 1.0)
+            took = time.monotonic() - start
+            self.assertIsNone(st)
+            self.assertLess(took, 1.3)                                                  # not 1.2 or 3.6 seconds
+            st, d = agent.console_local(1, "/api/health", timeout=1.0, folder=folder, ways=(True,),
+                                        deadline=time.monotonic() + 8)
+            self.assertEqual((st, d.get("ok")), (200, True))                           # in time, it is read whole
+
+    def test_the_whole_wait_including_health_keeps_its_word(self):
+        """A service that answers every question a byte at a time, on a real socket: a 6-second wait, sensors and
+        the health question included, ends in about 6 seconds."""
+        folder = self._trickle(*((0.5, b"H"),) * 100)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]                                                   # nothing listens there
+        with mock.patch.object(agent, "console_socket", lambda p, f=None: os.path.join(folder, "console-1.sock")), \
+                mock.patch.object(agent, "console_keys", lambda p: ["k"]):
+            start = time.monotonic()
+            self.assertIsNone(agent._svc_probe(port, timeout=6, retry_partial=False))
+            self.assertLess(time.monotonic() - start, 6.5)
+
     def test_the_wait_keeps_its_word(self):
         """A 45-second wait takes at most 45 seconds, however each way to the service fails."""
         clock = FakeClock()
@@ -689,17 +777,10 @@ class Files(test_local_safety.Temp):
             return Conn
 
         class FakeSock:
-            def __init__(self, *a):
-                pass
-
-            def settimeout(self, t):
-                pass
-
-            def connect(self, path):
-                pass
+            pass
         for slow_socket, slow_tcp in ((1000, 1000), (None, 1000), (1000, None), (None, None)):
             with mock.patch.object(agent.http.client, "HTTPConnection", slow_conn(slow_socket, slow_tcp)), \
-                    mock.patch.object(agent.socket, "socket", FakeSock), \
+                    mock.patch.object(agent, "_console_sock", lambda private, *a: FakeSock() if private else object()), \
                     mock.patch.object(agent, "console_keys", lambda p: ["k"]):
                 start = clock.t
                 self.assertIsNone(agent._svc_probe(8787, timeout=45, clock=clock, nap=clock.nap))

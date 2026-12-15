@@ -2240,11 +2240,52 @@ def console_keys(port):
     return [k for k in (console_key_read(port, folder, uid) for folder, uid in places) if k]
 
 
+class _ByDeadline(socket.socket):
+    """A socket whose every blocking step (connect, send, each read) waits at most `cap` seconds and never past
+    `deadline` on `clock`, so a reply that trickles in can't stretch one wait into several."""
+    def arm(self, cap, deadline, clock):
+        self._cap, self._deadline, self._clock = cap, deadline, clock
+        return self
+
+    def _left(self):
+        left = self._cap if self._deadline is None else min(self._cap, self._deadline - self._clock())
+        if left <= 0:
+            raise socket.timeout("timed out")
+        self.settimeout(left)
+
+    def connect(self, address):
+        self._left()
+        return super().connect(address)
+
+    def sendall(self, data, *a):
+        self._left()
+        return super().sendall(data, *a)
+
+    def recv(self, *a):
+        self._left()
+        return super().recv(*a)
+
+    def recv_into(self, *a):
+        self._left()
+        return super().recv_into(*a)
+
+
+def _console_sock(private, port, folder, cap, deadline, clock):
+    """A connected socket to the agent on this computer: its private socket, or the network port."""
+    s = _ByDeadline(socket.AF_UNIX if private else socket.AF_INET, socket.SOCK_STREAM).arm(cap, deadline, clock)
+    try:
+        s.connect(console_socket(port, folder) if private else ("127.0.0.1", int(port)))
+    except BaseException:
+        s.close()
+        raise
+    return s
+
+
 def console_local(port, path, body=None, key="", timeout=5, folder=None, ways=(True, False), deadline=None,
                   clock=time.monotonic):
     """Ask the agent on this computer. (HTTP status, answer), or (None, reason) if nothing answered. Through its own
     user's private socket if there is one, else through the network port. `ways` picks one: True is the socket.
-    `deadline` (on `clock`) bounds both ways together: each gets `timeout` or what is left, whichever is less."""
+    `deadline` (on `clock`) bounds both ways together, every step of each: connecting, sending, every read."""
     data = None if body is None else json.dumps(body).encode("utf-8")
     why = ""
     for private in ways:
@@ -2255,10 +2296,7 @@ def console_local(port, path, body=None, key="", timeout=5, folder=None, ways=(T
                 return None, why or "timed out"
         c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=t)           # never through a proxy
         try:
-            if private:
-                c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                c.sock.settimeout(t)
-                c.sock.connect(console_socket(port, folder))
+            c.sock = _console_sock(private, port, folder, t, deadline, clock)
             c.request("GET" if data is None else "POST", path, data,
                       {"X-Scouter-Key": key, "Content-Type": "application/json"})
             r = c.getresponse()
@@ -42843,18 +42881,20 @@ def _svc_probe(port, timeout=45, retry_partial=None, clock=time.monotonic, nap=t
     """Wait up to `timeout` seconds for the service's UI to answer; returns its sensor meta, or None if it never
     does. `partial` in it means the answer lacks the sensor details. With a key the answer needs a snapshot,
     which can take a while right after a start, and as root (`retry_partial`) a partial answer means its key
-    wasn't ready yet: both are asked again. If the details never come, it is {"busy": True, "partial": True}
-    once the service at least answers that it runs. The last 3 seconds are kept for that question. A zero
+    wasn't ready yet: both are asked again. If the details never come, it is marked busy and partial, but only
+    if the service still runs: its last answer says so, or else a health question asked at the end, for which
+    the last 3 seconds are kept. An earlier answer followed by silence is None, as a stopped service. A zero
     wait still asks once, in at most 6 seconds."""
     if retry_partial is None:
         retry_partial = os.geteuid() == 0
     start = clock()
     sensors_by = start + max(timeout - 3, 3)
-    seen = None
+    seen, answered = None, False
     while True:
         status, d = console_local(port, "/api/sensors", key=(console_keys(port) or [""])[0], timeout=30,
                                   deadline=sensors_by, clock=clock)
-        if status == 200:
+        answered = status == 200
+        if answered:
             meta = dict(d.get("meta") or {}, partial=d.get("signed_in") is False)
             if not (meta["partial"] and retry_partial):
                 return meta
@@ -42862,11 +42902,11 @@ def _svc_probe(port, timeout=45, retry_partial=None, clock=time.monotonic, nap=t
         if clock() + 1 >= sensors_by:
             break
         nap(1)
-    if seen is not None:
+    if seen is not None and answered:                   # it answered just now, if only partly
         return dict(seen, busy=True)
     if console_local(port, "/api/health", timeout=3, deadline=sensors_by + 3, clock=clock)[0] == 200:
-        return {"busy": True, "partial": True}
-    return None
+        return dict(seen or {}, busy=True, partial=True)
+    return None                                         # an earlier answer doesn't mean it still runs
 
 
 def _svc_access_lines(meta, gaps):

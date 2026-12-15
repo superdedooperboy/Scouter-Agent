@@ -61,7 +61,8 @@ agents, versioned independently.
   can check certificates, even over one with post-quantum TLS, and warns when it has to keep one that can't.
 - **`--install-service` and `--restart-service` could say the service didn't answer** while it was still starting.
   They now wait up to 45 seconds in all. A service that is running but still busy no longer counts as a failed install,
-  and the installer only says every sensor has access once the service has said so.
+  and the installer only says every sensor has access once the service has said so. A service that stops while
+  starting counts as failed.
 - **The "End early" command that `--break-glass` prints** failed when pasted on macOS, because of the space in
   `/Library/Application Support`.
 

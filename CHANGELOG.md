@@ -4,7 +4,7 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [1.18.2] — unreleased
+## [1.18.2] — 2026-12-15
 
 ### Before you upgrade
 

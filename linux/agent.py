@@ -56,6 +56,7 @@ import http.client
 import hmac
 import io
 import ipaddress
+import mmap
 import json
 import os
 import platform
@@ -127,7 +128,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. linux-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.18.2"
+__version__ = "1.18.3"
 AGENT_PLATFORM = "Linux"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Linux Scouter"
@@ -817,6 +818,17 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\bmodprobe\s+\./")]),
     _b("b-sctp-lpe", "SCTP kernel module load (NGINX2Root / HTTP2ROOT privilege-escalation enabler)", "high", "T1068",
        [_c("cmdline", "regex", r"(?i)\b(modprobe|insmod)\b[^\n]*\bsctp\b")]),
+    _b("b-pagecache-altered", "Program altered in memory but not on disk (Dirty Wrap / Dirty Pipe class)", "critical",
+       "T1068", [_c("category", "eq", "pagecache"), _c("state", "eq", "altered")], match="all", nt="config",
+       depth_override=4),
+    _b("b-userns-module-load", "Network device created in a throwaway namespace to load a kernel module", "high",
+       "T1068",
+       [_c("cmdline", "regex", r"\bunshare\b(?=[^\n;|&]*\s(-\w*[Ur]|--user|--map-root-user))[^\n;|&]*\bip\b[^\n;|&]*"
+                               r"\sl(i|in|ink)?\s+a(d|dd)?\s[^\n;|&]*\btype\s+(bond|team|tls|sctp)\b")]),
+    _b("b-aa-exec-userns", "AppArmor profile borrowed to get a user namespace", "high", "T1068",
+       [_c("cmdline", "regex", r"\baa-exec\b[^\n;|&]*\bunshare\b")]),
+    _b("b-dirtywrap-name", "Dirty Wrap exploit by name", "high", "T1068",
+       [_c("cmdline", "regex", r"(?i)(^|[\s/])dirty[_-]?wrap(\.(py|c|sh|elf))?(\s|$)")]),
     _b("b-upx", "UPX-packed executable", "medium", "T1027.002",
        [_c("cmdline", "regex", r"\bupx\b")]),
     _b("b-compile-drop", "Compiler building a binary on-host", "low", "T1027.004",
@@ -1219,6 +1231,19 @@ _BUILTIN_DESC = {
     "b-lkm-load": "Loading a kernel module with insmod, or modprobe against a local .ko path, can install a "
         "rootkit or LKM backdoor operating in kernel space. Driver installs normally use modprobe by module name, so "
         "insmod and path-based modprobe stand out.",
+    "b-pagecache-altered": "The copy of this program or file in memory differs from the one on disk. Programs run from the "
+        "copy in memory, so the change is live while the file, its hash and its package all look untouched. Kernel "
+        "exploits such as Dirty Wrap (CVE-2026-145930), Dirty Pipe and Copy Fail do exactly this to a setuid program "
+        "like su and then run it as root. The agent saw the same difference three times on a file nobody was writing.",
+    "b-userns-module-load": "A user and network namespace was made only to create a bond or similar device in it. That makes "
+        "the kernel load the device's module, and for bond also the tls module, without being root. The published Dirty "
+        "Wrap exploit (CVE-2026-145930) does this to reach the kernel bug. Container tools set up networking with veth, "
+        "not with bond inside a one-off `unshare`.",
+    "b-aa-exec-userns": "`aa-exec` runs a program under another AppArmor profile. Wrapped around `unshare`, it gets around "
+        "Ubuntu's rule that ordinary users may not create user namespaces, which closes off much of the kernel to "
+        "exploits. The published Dirty Wrap exploit uses it with the rpm profile.",
+    "b-dirtywrap-name": "A command names the published Dirty Wrap exploit (CVE-2026-145930). Renaming the file defeats this "
+        "rule. The check for programs altered in memory doesn't depend on the name.",
     "b-sctp-lpe": "Loading the SCTP kernel module by name (modprobe sctp) or from a .ko. SCTP is rarely needed on a "
         "web, application or container host, and loading it is the privilege-escalation enabler in the HTTP2ROOT / "
         "NGINX2Root chain (CVE-2026-123007 / CVE-2026-123633 in nginx's HTTP/2 stack, CVE-2026-119618 in Apache "
@@ -2925,6 +2950,8 @@ def collect_processes():
             "elapsed": _fmt_etime(proc_uptime), "started": _linux_started(starttime),
             "cmdline": cmdline, "exe": exe, "argv": argv,
         }
+        if uid == 0 and odd_root(pid, exe):
+            procs[pid]["odd_root"] = True
     return procs
 
 
@@ -6499,6 +6526,66 @@ class InitialAccessFeed:
 # the top of the Hunt tab; an operator runs them on demand and can clear (dismiss) any advisory they
 # don't need — the dismissal persists per host, and dismissed advisories can be restored.
 ADVISORY_HUNTS = [
+    {
+        "id": "dirtywrap-2026-12", "severity": "critical", "published": "2026-12-16",
+        "title": "Dirty Wrap — any local user becomes root on Linux (CVE-2026-145930)",
+        "summary": "A flaw in the kernel's TLS code lets any local user change the in-memory copy of a file they can only "
+            "read. The published exploit rewrites the start of /bin/su in memory and runs it, which gives a root shell in "
+            "under a second. The disk is never touched, so hashes and package checks stay clean. Kernels from 4.20 are "
+            "affected until fixed (6.1.195, 6.6.165, 6.12.122, 6.18.68, 7.3.9, 7.4, or a distribution's own backport). "
+            "An escape from a default Docker container was also shown. The Linux agent compares programs in memory with "
+            "the disk and reports a difference as critical. These hunts look for what the exploit leaves in history. "
+            "Until the kernel is updated, 'install tls /bin/false' in /etc/modprobe.d blocks the route where kernel TLS "
+            "and bonding aren't used. 'blacklist tls' is not enough.",
+        "references": ["https://agus.red/DirtyWrap",
+                       "https://nvd.nist.gov/vuln/detail/CVE-2026-145930",
+                       "https://attack.mitre.org/techniques/T1068/"],
+        "hunts": [
+            {"name": "The exploit's setup commands (throwaway namespace, borrowed AppArmor profile)",
+             "why": "The published exploit makes the kernel load its TLS code by creating a bond device in a throwaway "
+                    "namespace, using aa-exec to get past Ubuntu's limit on namespaces. A host where the tls module was "
+                    "already loaded skips this step, so no result is not an all-clear.",
+             "sql": "SELECT datetime(ts,'unixepoch','localtime') AS t, exe, cmdline, uid, pid, ppid\n"
+                    "FROM exec_events\n"
+                    "WHERE (lower(cmdline) LIKE '%unshare%' AND (lower(cmdline) LIKE '%type bond%' OR lower(cmdline) LIKE '%type team%'))\n"
+                    "   OR lower(cmdline) LIKE '%aa-exec%unshare%'\n"
+                    "   OR lower(cmdline) LIKE '%dirtywrap%' OR lower(cmdline) LIKE '%dirty_wrap%' OR lower(cmdline) LIKE '%dirty-wrap%'\n"
+                    "UNION ALL\n"
+                    "SELECT datetime(last_seen,'unixepoch','localtime') AS t, exe, cmdline, user AS uid, '' AS pid, ppid_name AS ppid\n"
+                    "FROM processes\n"
+                    "WHERE (lower(cmdline) LIKE '%unshare%' AND (lower(cmdline) LIKE '%type bond%' OR lower(cmdline) LIKE '%type team%'))\n"
+                    "   OR lower(cmdline) LIKE '%aa-exec%unshare%'\n"
+                    "   OR lower(cmdline) LIKE '%dirtywrap%' OR lower(cmdline) LIKE '%dirty_wrap%' OR lower(cmdline) LIKE '%dirty-wrap%'\n"
+                    "ORDER BY t DESC",
+             "vql": "SELECT Pid, Ppid, Name, Username, CommandLine FROM pslist()\n"
+                    "WHERE CommandLine =~ '(?i)(unshare.+type (bond|team)|aa-exec.+unshare|dirty[_-]?wrap)'\n"
+                    "LIMIT 200"},
+            {"name": "A root shell started by an ordinary user's program",
+             "why": "The result of the exploit: su turns into a shell, started directly by the user's own process. A shell "
+                    "opened with sudo has sudo as its parent, so it doesn't show here. The live-shell query lists every "
+                    "root shell running now.",
+             "sql": "SELECT datetime(c.ts,'unixepoch','localtime') AS t, c.exe AS root_shell, c.cmdline, p.exe AS started_by, p.uid AS parent_uid\n"
+                    "FROM exec_events c JOIN exec_events p ON p.pid = c.ppid AND p.ts <= c.ts AND p.ts > c.ts - 86400\n"
+                    "WHERE c.uid = 0 AND p.uid >= 1000 AND p.uid < 65534\n"
+                    "  AND (c.exe LIKE '%/sh' OR c.exe LIKE '%/dash' OR c.exe LIKE '%/bash' OR c.exe LIKE '%/zsh' OR c.exe LIKE '%/busybox')\n"
+                    "ORDER BY c.ts DESC LIMIT 200",
+             "vql": "SELECT Pid, Ppid, Name, Username, CommandLine FROM pslist()\n"
+                    "WHERE Username = 'root' AND Name =~ '^(sh|dash|bash|zsh|busybox)$'\n"
+                    "LIMIT 200"},
+            {"name": "Is the kernel's TLS module loaded, or blocked?",
+             "why": "The flaw is in this module. Loaded on an unfixed kernel means the exploit works right away. An "
+                    "'install tls /bin/false' line means a user can't get it loaded.",
+             "sql": "SELECT datetime(ts,'unixepoch','localtime') AS t, exe, cmdline, uid FROM exec_events\n"
+                    "WHERE lower(cmdline) LIKE '%modprobe%tls%' OR lower(cmdline) LIKE '%modprobe%bond%'\n"
+                    "   OR lower(cmdline) LIKE '%insmod%tls%' OR lower(cmdline) LIKE '%dirtywrap.conf%'\n"
+                    "ORDER BY ts DESC LIMIT 200",
+             "vql": "-- the tls module is loaded right now if /sys/module/tls exists. The modprobe.d rows show any block on it\n"
+                    "SELECT OSPath, Mtime, read_file(filename=OSPath, length=2048) AS Data\n"
+                    "FROM glob(globs=['/sys/module/tls', '/sys/module/bonding', '/etc/modprobe.d/*.conf'])\n"
+                    "WHERE OSPath =~ '^/sys/module/' OR Data =~ '(?m)^\\s*install\\s+tls\\s'\n"
+                    "LIMIT 50"},
+        ],
+    },
     {
         "id": "teamcity-agent-takeover-2026-12", "severity": "critical", "published": "2026-12-03",
         "title": "TeamCity build-agent takeover (CVE-2026-136858): unauthenticated agent impersonation",
@@ -10331,8 +10418,437 @@ class SecurityPostureCollector:
                            {"category": "autologin", "state": "enabled", "user": al["user"],
                             "dm": al["source"]})
             items[n["id"]] = n
+        dw = dirtywrap_state()
+        posture["dirtywrap"], posture["dirtywrap_why"] = dw["state"], dw["why"]
+        if dw["state"] == "exposed":
+            n = self._node("dirtywrap", "Kernel is open to Dirty Wrap (%s)" % DIRTYWRAP_CVE,
+                           55 if dw["loaded"] else 45, "T1068",
+                           "%s. Any local user can become root with a published exploit. %s Install your distribution's "
+                           "fixed kernel and restart. Until then, if nothing here uses kernel TLS or network bonding: "
+                           "echo 'install tls /bin/false' > /etc/modprobe.d/dirtywrap.conf, then modprobe -r bonding tls"
+                           % (dw["why"][:1].upper() + dw["why"][1:],
+                              "The kernel's tls module, which holds the bug, is loaded now."
+                              if dw["loaded"] else "The tls module isn't loaded now, but a user may be able to load it."),
+                           {"category": "kernel", "state": "exposed", "cve": DIRTYWRAP_CVE,
+                            "kernel": os.uname().release, "tls_loaded": dw["loaded"]})
+            items[n["id"]] = n
         with self.lock:
             self.items, self.posture = items, posture
+
+
+# ---------------------------------------------------------------------------
+# Cached-program check (Linux): is the copy of a program in memory still the one on disk?
+#
+# A family of kernel bugs (Dirty Pipe, Copy Fail, Dirty Frag, Dirty Wrap / CVE-2026-145930) lets any user
+# write into the page cache of a file they may only read. The published exploits rewrite a setuid program
+# such as su there and run it as root. Nothing reaches the disk, so hashes, package checks and timestamps
+# taken from it stay clean. What can't stay clean is the pair: a normal read returns the altered memory, a
+# direct read (O_DIRECT) returns the disk. This compares the two for the programs and files worth attacking,
+# on a timer and again the moment a setuid program runs. It only reads.
+# ---------------------------------------------------------------------------
+PAGECACHE_FILES = (                       # not setuid, but root runs or trusts them
+    "/etc/passwd", "/etc/group", "/etc/crontab", "/etc/sudoers", "/etc/ld.so.preload", "/etc/ld.so.cache",
+    "/etc/profile", "/etc/pam.d/*", "/usr/sbin/sshd", "/usr/sbin/cron", "/usr/sbin/crond",
+    "/usr/bin/bash", "/usr/bin/dash", "/usr/lib/systemd/systemd", "/usr/bin/login",
+    "/usr/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/bin/containerd-shim-runc-v2", "/usr/bin/dockerd",
+    "/lib/*/ld-linux*.so*", "/lib64/ld-linux*.so*", "/lib/*/libc.so.6", "/lib64/libc.so.6",
+    "/lib/*/libpam.so.0", "/lib64/libpam.so.0", "/lib/*/security/pam_unix.so", "/lib64/security/pam_unix.so",
+)
+PAGECACHE_SUID_DIRS = ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/libexec",
+                       "/usr/lib", "/usr/lib64", "/opt")
+PAGECACHE_FS = ("ext2", "ext3", "ext4", "xfs", "btrfs")   # a direct read there comes from the disk
+PAGECACHE_MAX_FILE = 64 * 1024 * 1024
+PAGECACHE_CHUNK = 1024 * 1024
+PAGECACHE_KEEP = 6 * 3600                 # a finding stays this long after the memory was restored
+PAGECACHE_FIX = "sync; echo 3 > /proc/sys/vm/drop_caches"
+
+
+def _mount_fstype(path, mounts):
+    """Filesystem type of the mount `path` is on. `mounts`: [(mount point, type)]; the last of equals wins."""
+    best = ("", "")
+    for point, fstype in mounts:
+        if (path == point or path.startswith(point.rstrip("/") + "/")) and len(point) >= len(best[0]):
+            best = (point, fstype)
+    return best[1]
+
+
+def _read_mounts():
+    out = []
+    for ln in _read_text_file("/proc/self/mounts").splitlines():
+        f = ln.split()
+        if len(f) >= 3:
+            out.append((re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), f[1]), f[2]))
+    return out
+
+
+def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limit=40000, owner=0):
+    """{real path: is setuid/setgid} of what to compare: root's setuid and setgid programs, and a fixed list."""
+    out, seen, left = {}, set(), limit
+
+    def add(path, need_suid):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        suid = bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID))
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or (need_suid and not suid)
+                or (st.st_dev, st.st_ino) in seen):
+            return
+        seen.add((st.st_dev, st.st_ino))
+        out[path] = suid
+
+    for top in suid_dirs:
+        top = os.path.realpath(top)
+        for folder, dirs, names in os.walk(top):
+            if folder[len(top):].count("/") >= 3:
+                dirs[:] = []
+            for n in names:
+                left -= 1
+                if left < 0:
+                    return out
+                add(os.path.join(folder, n), True)
+    for pat in files:
+        for p in glob.glob(pat):
+            add(os.path.realpath(p), False)
+    return out
+
+
+def _direct_is_buffered(fd, ioctl=None):
+    """Why a direct read of this file would quietly be answered from memory, or "". Compressed, encrypted and
+    inline data can't be read directly, so the kernel falls back, and comparing memory with itself proves nothing."""
+    import fcntl
+    ioctl = ioctl or fcntl.ioctl
+    flags = bytearray(8)
+    try:
+        ioctl(fd, 0x80086601, flags)                             # FS_IOC_GETFLAGS
+    except OSError:
+        pass                                                     # no such flags on this filesystem
+    if struct.unpack_from("=L", flags)[0] & (0x4 | 0x800 | 0x4000 | 0x100000):
+        return "stored compressed, encrypted, journaled or sealed"
+    dev = os.fstat(fd).st_dev
+    disk = os.path.basename(os.path.realpath("/sys/dev/block/%d:%d" % (os.major(dev), os.minor(dev))))
+    if "data=journal" in _read_text_file("/proc/fs/ext4/%s/options" % disk).split():
+        return "on a disk that journals file data"
+    buf = bytearray(32 + 56 * 128)
+    start = 0
+    while True:
+        struct.pack_into("=QQLLLL", buf, 0, start, (1 << 64) - 1 - start, 0, 0, 128, 0)
+        try:
+            ioctl(fd, 0xC020660B, buf)          # FS_IOC_FIEMAP: reads the layout, changes nothing
+        except OSError as e:
+            return "file layout unknown (%s)" % (e.strerror or e)
+        count = struct.unpack_from("=L", buf, 20)[0]
+        if not count:
+            return ""
+        for i in range(count):
+            logical, _, length = struct.unpack_from("=QQQ", buf, 32 + 56 * i)
+            flags = struct.unpack_from("=L", buf, 32 + 56 * i + 40)[0]
+            if flags & (0x8 | 0x80 | 0x200):                     # encoded (compressed), encrypted, inline
+                return "stored compressed, encrypted or inline"
+            if flags & 0x1:                                      # the last extent
+                return ""
+        if logical + length <= start:
+            return "file layout unknown"
+        start = logical + length
+
+
+def _read_at(fd, size, off, buf):
+    """Up to `size` bytes at `off`, through `buf` (page-aligned, as O_DIRECT needs)."""
+    with memoryview(buf) as whole, whole[:size] as part:
+        n = os.preadv(fd, [part], off)
+    return buf[:n]
+
+
+def pagecache_compare(path, read_at=None, nap=time.sleep, layout=None):
+    """(state, info). 'same'; 'altered' with the first difference and both sides' bytes; 'changing' when the
+    file was replaced or written meanwhile; 'unreadable' with why. A difference must hold over three looks at
+    an otherwise unchanged file, so a normal update caught halfway is not one."""
+    read_at = read_at or _read_at
+    fds = []
+    try:
+        fds.append(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW))
+        fds.append(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | getattr(os, "O_DIRECT", 0)))
+        mem, disk = fds
+
+        def ident(fd):
+            s = os.fstat(fd)
+            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+        first = ident(mem)
+        if ident(disk) != first:
+            return "changing", {}
+        size = first[2]
+        if size > PAGECACHE_MAX_FILE:
+            return "unreadable", {"why": "larger than %d MB" % (PAGECACHE_MAX_FILE >> 20)}
+        why = (layout or _direct_is_buffered)(disk)
+        if why:
+            return "unreadable", {"why": why}
+        with mmap.mmap(-1, PAGECACHE_CHUNK) as a, mmap.mmap(-1, PAGECACHE_CHUNK) as b:
+            for off in range(0, size, PAGECACHE_CHUNK):
+                for look in range(3):
+                    in_mem = read_at(mem, PAGECACHE_CHUNK, off, a)
+                    on_disk = read_at(disk, PAGECACHE_CHUNK, off, b)
+                    if in_mem == on_disk:
+                        break
+                    nap(0.05)
+                    if ident(mem) != first:
+                        return "changing", {}
+                else:
+                    if len(in_mem) != len(on_disk):
+                        return "unreadable", {"why": "a direct read ended early"}
+                    diff = [i for i in range(len(in_mem)) if in_mem[i] != on_disk[i]]
+                    i = diff[0]
+                    return "altered", {"offset": off + i, "changed": len(diff), "memory_bytes": in_mem[i:i + 64].hex(),
+                                       "disk_bytes": on_disk[i:i + 64].hex()}
+        return "same", {}
+    except OSError as e:
+        return "unreadable", {"why": e.strerror or str(e)}
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+class PageCacheCollector:
+    """Runs the comparison and keeps one finding per altered file. note_exec() is called for every program the
+    kernel reports: A setuid one, or a root shell with a user's identity, is checked at once."""
+
+    def __init__(self, enabled=True, interval=60, targets=None, compare=None, mounts=None, euid=None, clock=None):
+        self.enabled = bool(enabled)
+        self.interval = max(10, int(interval))
+        self._targets_of = targets or pagecache_targets
+        self._compare = compare or pagecache_compare
+        self._mounts = mounts or _read_mounts
+        self._euid = euid
+        self._clock = clock or time.time
+        self.lock = threading.Lock()
+        self._wake = threading.Event()
+        self._urgent = set()
+        self._targets, self._targets_at = {}, 0
+        self.items = {}
+        self.checked, self.skipped, self.last_ok, self.error = 0, {}, None, None
+        self.started = False
+
+    def _is_root(self):
+        return (os.geteuid() if self._euid is None else self._euid) == 0
+
+    def start(self):
+        if not self.enabled or self.started or not self._is_root():
+            return
+        self.started = True
+        threading.Thread(target=self._loop, name="pagecache", daemon=True).start()
+
+    def _loop(self):
+        due = 0
+        while True:
+            try:
+                with self.lock:
+                    urgent, self._urgent = self._urgent, set()
+                if urgent:
+                    self.check(sorted(urgent))
+                if time.monotonic() >= due:
+                    self.collect_once()
+                    due = time.monotonic() + self.interval
+            except Exception as e:  # noqa: BLE001 — a collector bug must not kill the thread
+                with self.lock:
+                    self.error = "check failed: %s" % str(e)[:160]
+            self._wake.wait(max(0.5, due - time.monotonic()))
+            self._wake.clear()
+            time.sleep(0.05)                     # a burst of sudo calls is one check, not hundreds
+
+    def note_exec(self, exe, odd_root=False):
+        """A program started. Never blocks: it runs on the kernel event thread."""
+        if not self.started:
+            return
+        with self.lock:
+            if odd_root:
+                self._urgent.update(p for p, suid in self._targets.items() if suid)
+            elif self._targets.get(exe):
+                self._urgent.add(exe)
+            else:
+                return
+        self._wake.set()
+
+    def collect_once(self):
+        now = self._clock()
+        if not self._targets or now - self._targets_at > 3600:
+            t = self._targets_of()
+            with self.lock:
+                self._targets, self._targets_at = t, now
+        self.check(sorted(self._targets), full=True)
+
+    def check(self, paths, full=False):
+        now, mounts = self._clock(), self._mounts()
+        checked, skipped = 0, {}
+        for path in paths:
+            fstype = _mount_fstype(path, mounts)
+            if fstype not in PAGECACHE_FS:
+                skipped[path] = "on %s, which can't be compared" % (fstype or "an unknown filesystem")
+                continue
+            state, info = self._compare(path)
+            if state == "changing":
+                continue
+            if state != "unreadable":
+                checked += 1
+            elif os.path.lexists(path):
+                skipped[path] = info.get("why") or "unreadable"
+                continue
+            with self.lock:
+                old = self.items.get(path)
+                if state == "altered":
+                    self.items[path] = self._node(path, info, (old or {}).get("first_seen") or now, now)
+                elif old and not old["detail"].get("restored_at"):
+                    old = dict(old, detail=dict(old["detail"], restored_at=int(now)))
+                    old["reasons"] = old["reasons"] + [reason("The memory matches the disk again since the last check. "
+                                                              "Anyone who ran it before that may have become root", None, 0)]
+                    self.items[path] = old
+        with self.lock:
+            self.items = {p: n for p, n in self.items.items()
+                          if now - (n["detail"].get("restored_at") or now) < PAGECACHE_KEEP}
+            if full:
+                self.checked, self.skipped, self.last_ok, self.error = checked, skipped, now, None
+
+    def _node(self, path, info, first, now):
+        suid = bool(self._targets.get(path))
+        text = ("The copy of %s in memory is not the one on disk: %d byte(s) differ from offset %d. The file itself is "
+                "untouched, so hashes and package checks look clean. This is how Dirty Wrap (CVE-2026-145930), Dirty "
+                "Pipe and similar kernel exploits work%s" % (
+                    path, info.get("changed") or 0, info.get("offset") or 0,
+                    ". Any user who runs it now may become root" if suid else ""))
+        return {"id": "config:pagecache:" + path, "type": "config", "first_seen": first,
+                "label": "%s was altered in memory, not on disk" % os.path.basename(path),
+                "score": 100, "severity": severity_for(100), "reasons": [reason(text, "T1068", 100)],
+                "detail": {"source": "Cached-program check", "category": "pagecache", "state": "altered", "path": path,
+                           "setuid": suid, "first_seen": int(first), "last_seen": int(now),
+                           "fix": "As root: " + PAGECACHE_FIX + "  (reloads it from disk). Then update the kernel, and "
+                                  "treat the computer as compromised", **info}}
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.items.values())
+
+    def summary(self):
+        with self.lock:
+            out = {"enabled": self.enabled, "interval": self.interval, "checked": self.checked,
+                   "skipped": len(self.skipped), "skipped_why": sorted(set(self.skipped.values()))[:4],
+                   "altered": sum(1 for n in self.items.values() if not n["detail"].get("restored_at")),
+                   "flagged": len(self.items), "last_ok": self.last_ok}
+            if not self.enabled:
+                return out
+            if not self._is_root():
+                out.update(needs_root=["cached-program check needs root"], health_state="blind")
+            elif self.error:
+                out.update(health_state="failed", status=self.error)
+            elif self.last_ok is None:
+                out["health_state"] = "starting"
+            elif not self.checked:
+                out.update(health_state="failed", status="no file could be compared: "
+                           + ("; ".join(out["skipped_why"]) or "none found"))
+            else:
+                out["health_state"] = "live"
+            return out
+
+
+# Root without its identity. sudo, su, pkexec and doas set the user AND the groups; an exploit's payload that only
+# calls setuid(0) leaves the caller's group behind: uid=0 gid=1002, started by a user's own process.
+ODD_ROOT_SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "ash", "fish", "busybox"))
+
+
+def odd_root(pid, exe, status=None):
+    """Is this shell root in user ID only, with a regular user's group and parent?"""
+    if re.sub(r"[-\d.]+$", "", os.path.basename(exe or "").split(" ")[0]) not in ODD_ROOT_SHELLS:
+        return False
+
+    def ids(p):
+        raw = status(p) if status else (_read_proc(p, "status") or b"").decode("utf-8", "replace")
+        return {k: v.split() for k, _, v in (ln.partition(":") for ln in raw.splitlines())
+                if k in ("Uid", "Gid", "Groups", "PPid")}
+    try:
+        me = ids(pid)
+        if set(me["Uid"]) != {"0"} or not 1000 <= int(me["Gid"][0]) < 65534 or "0" in me["Groups"]:
+            return False
+        return 1000 <= int(ids(int(me["PPid"][0]))["Uid"][0]) < 65534
+    except (KeyError, IndexError, ValueError):
+        return False
+
+
+# ---- is this kernel open to Dirty Wrap? ----
+DIRTYWRAP_CVE = "CVE-2026-145930"
+DIRTYWRAP_FIXED = {(6, 1): 195, (6, 6): 165, (6, 12): 122, (6, 18): 68, (7, 3): 9}   # first fixed stable releases
+
+
+def dirtywrap_version(release, version="", signature=""):
+    """'fixed', 'not affected', or None when the version number can't tell (distributions backport fixes)."""
+    up = (re.match(r"\S+ \S+ (\d+)\.(\d+)\.(\d+)$", signature.strip())               # Ubuntu: its upstream base
+          or re.search(r"\bDebian (\d+)\.(\d+)\.(\d+)", version)                     # Debian: in `uname -v`
+          or re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", release))
+    if not up:
+        return None
+    major, minor, patch = int(up[1]), int(up[2]), int(up[3] or 0)
+    if (major, minor) < (4, 20) and ".el8" not in release:
+        return "not affected"
+    rc = re.search(r"-rc(\d+)", release + " " + signature)
+    if (major, minor) > (7, 4) or ((major, minor) == (7, 4) and (not rc or int(rc[1]) >= 6)):
+        return "fixed"
+    need = DIRTYWRAP_FIXED.get((major, minor))
+    return "fixed" if need is not None and patch >= need else None
+
+
+def module_blocked(name, texts):
+    """Do the modprobe.d files refuse to load `name`? Only `install <name> /bin/false` (or true) does."""
+    pat = re.compile(r"^\s*install\s+%s\s+(/usr)?/bin/(false|true)\s*$" % re.escape(name), re.M)
+    return any(pat.search(t) for t in texts)
+
+
+_DIRTYWRAP_LOG = {}
+
+
+def _kernel_changelog_lists(release, cve):
+    """Does the installed kernel package's own change log name this CVE? None without a change log."""
+    for path in ("/usr/share/doc/linux-modules-%s/changelog.Debian.gz" % release,
+                 "/usr/share/doc/linux-image-%s/changelog.Debian.gz" % release,
+                 "/usr/share/doc/linux-image-%s/changelog.gz" % release):
+        try:
+            st = os.stat(path)
+            key = (path, st.st_mtime_ns, st.st_size, cve)
+            if key not in _DIRTYWRAP_LOG:
+                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
+                    text = f.read(32 * 1024 * 1024)
+                _DIRTYWRAP_LOG[key] = (cve in text) if "CVE-" in text else None
+            if _DIRTYWRAP_LOG[key] is not None:
+                return _DIRTYWRAP_LOG[key]
+        except (OSError, EOFError, ValueError, zlib.error):
+            continue
+    if shutil.which("rpm"):
+        key = ("rpm", release, cve)
+        if key not in _DIRTYWRAP_LOG:
+            _DIRTYWRAP_LOG[key] = None
+            for pkg in ("kernel-core-", "kernel-", "kernel-default-"):
+                rc, out, _ = run(["rpm", "-q", "--changelog", pkg + release], timeout=30)
+                if rc == 0 and out:
+                    _DIRTYWRAP_LOG[key] = cve in out
+                    break
+        return _DIRTYWRAP_LOG[key]
+    return None
+
+
+def dirtywrap_state():
+    """{state, why, loaded}. state: fixed | not affected | mitigated | exposed."""
+    un = os.uname()
+    v = dirtywrap_version(un.release, un.version, _read_text_file("/proc/version_signature"))
+    if v:
+        return {"state": v, "why": "kernel " + un.release, "loaded": False}
+    if _kernel_changelog_lists(un.release, DIRTYWRAP_CVE):
+        return {"state": "fixed", "why": "the kernel package's change log lists the fix", "loaded": False}
+    loaded = os.path.isdir("/sys/module/tls")
+    if not loaded:
+        base = "/lib/modules/" + un.release
+        builtin = "/net/tls/tls.ko" in _read_text_file(base + "/modules.builtin")
+        if not builtin and os.path.isdir(base) and not glob.glob(base + "/kernel/net/tls/tls.ko*"):
+            return {"state": "not affected", "why": "this kernel has no tls module", "loaded": False}
+        conf = [_read_text_file(p) for d in ("/etc", "/run", "/usr/local/lib", "/usr/lib", "/lib")
+                for p in glob.glob(d + "/modprobe.d/*.conf")]
+        if not builtin and module_blocked("tls", conf):
+            return {"state": "mitigated", "why": "loading the tls module is blocked in modprobe.d", "loaded": False}
+    return {"state": "exposed", "why": "kernel %s shows no sign of the fix" % un.release, "loaded": loaded}
 
 
 # ---------------------------------------------------------------------------
@@ -26599,6 +27115,10 @@ ALERT_REASON_TITLES = [
     (r"Code signature failed verification", "Process with a broken code signature", ""),
     (r"Executable path does not exist on disk", "Process whose executable is missing from disk", ""),
     (r"Executable is not part of any installed package", "Process not from any installed package", ""),
+    (r"The copy of \S+ in memory is not the one on disk", "Program altered in memory, not on disk", ""),
+    (r"Root shell that still has an ordinary user's group", "Root shell gained without sudo or su", ""),
+    (r".+Any local user can become root with a published exploit", "Kernel is open to Dirty Wrap", ""),
+    (r"The memory matches the disk again", "Program was altered in memory, since restored", ""),
     (r"Packaged binary modified since install", "Packaged binary modified since install", ""),
     (r"Process name '.*' differs from executable", "Process name doesn't match its executable", ""),
     (r"Interpreter \(.*\) has an outbound network connection", "Script interpreter with an outbound connection", ""),
@@ -27563,6 +28083,10 @@ def score_process(p, sig, homes, conns):
     score = sum(r["weight"] for r in reasons)
     if sig.get("category") == "packaged":
         score = int(score * 0.3)  # distro-packaged & integrity-verified — strong dampener
+    if p.get("odd_root"):                  # after the dampener: the shell is genuine, how it became root isn't
+        reasons.append(reason("Root shell that still has an ordinary user's group, started by that user's program. sudo "
+                              "and su set the group too. A kernel or setuid exploit often doesn't", "T1068", 90))
+        score = max(score, 90)
     return min(score, 100), reasons
 
 
@@ -31256,7 +31780,8 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 auth=None, filescan=None, persist=None, tcc=None, raccess=None, accounts=None,
                 posture=None, shellhist=None, rules=None, sqldet=None, browser_threats=None, suppressions=None, incident_store=None,
                 realtime=None, history=None, decoys=None, responder=None, provenance=None, webshell=None,
-                ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None, retro=None, shirudo=None):
+                ialog=None, aisurf=None, ai_audit=None, dns=None, pqc=None, retro=None, shirudo=None,
+                pagecache=None):
     t0 = time.time()
     procs = collect_processes()
     net = collect_network()
@@ -31602,6 +32127,11 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         for item in shirudo.snapshot():
             add_node(item)
 
+    # --- programs whose copy in memory is not the one on disk (page-cache exploits) ---
+    if pagecache:
+        for item in pagecache.snapshot():
+            add_node(item)
+
     # --- retro-hunt: stored history that a feed update has since listed as malicious ---
     if retro:
         for item in retro.snapshot():
@@ -31824,6 +32354,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         "ai_surface": aisurf.summary() if aisurf else {"enabled": False},
         # Quantum readiness: finding counts + exposure headline (feeds the Vulnerabilities link).
         "pqc": pqc.summary() if pqc else {"enabled": False},
+        "pagecache": pagecache.summary() if pagecache else {"enabled": False},
         "shirudo": shirudo.summary() if shirudo else None,   # None on a host without Shirudo
         # Phase 5: COUNTS ONLY reach the Mesh (opt-in, local-only); excerpts stay on the host.
         "ai_audit": ai_audit.summary() if ai_audit else {"enabled": False},
@@ -31922,6 +32453,7 @@ class RealtimeEvents:
         self.homes = self._homes()
         self.flagged_exec = {}                    # node id -> (ts, node)
         self.flagged_file = {}                    # node id -> (ts, node)
+        self.on_program = None                    # called with (exe, odd root shell) for every exec; must not block
         self.live = collections.OrderedDict()     # pid -> exec info (for lifetime on exit)
         self.counts = {"exec": 0, "exit": 0, "ephemeral": 0, "file": 0, "flagged_file": 0, "dropped": 0}
         self.last_event = 0            # wall-clock of the last real-time event handled — liveness (finding #5)
@@ -32126,12 +32658,15 @@ class RealtimeEvents:
         if not cmdline:
             cmdline = exe
         now = time.time()
+        odd = uid == 0 and odd_root(pid, exe)
+        if self.on_program:
+            self.on_program(exe, odd)
         packaged = 1 if exe.startswith(RT_SYSTEM_PREFIXES) else 0
         with self.lock:
             self.counts["exec"] += 1
             self.last_event = self.last_exec_event = time.time()
             self.live[pid] = {"exe": exe, "cmdline": cmdline, "ppid": ppid, "uid": uid,
-                              "packaged": packaged, "start": now}
+                              "packaged": packaged, "start": now, "odd_root": odd}
             self.live.move_to_end(pid)
             while len(self.live) > RT_LIVE_CAP:
                 self.live.popitem(last=False)
@@ -32166,7 +32701,7 @@ class RealtimeEvents:
         exe, cmdline = info.get("exe") or "", info.get("cmdline") or ""
         name = os.path.basename(exe) if exe else (cmdline.split()[0] if cmdline else str(pid))
         sig = {"category": "unknown", "trusted": True, "detail": "captured post-exit (real-time)"}
-        p = {"exe": exe, "cmdline": cmdline, "argv": cmdline.split()}
+        p = {"exe": exe, "cmdline": cmdline, "argv": cmdline.split(), "odd_root": info.get("odd_root")}
         score, reasons = score_process(p, sig, self.homes, [])
         node = {
             "id": f"exec:{pid}:{int(info['start'] * 1000)}", "type": "process", "label": name,
@@ -32470,7 +33005,8 @@ class SnapshotCache:
                  posture=None, shellhist=None, rules=None, sqldet=None, vr=None, responder=None,
                  lifecycle=None, ai=None, suppressions=None, incidents=None, attack=None, exporter=None,
                  realtime=None, ntfy=None, decoys=None, provenance=None, webshell=None,
-                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None, pqc=None, shirudo=None):
+                 ialog=None, aisurf=None, ai_audit=None, dns=None, accepted=None, pqc=None, shirudo=None,
+                 pagecache=None):
         self.interval = interval
         self.no_sig = no_sig
         self.sig = SignatureChecker(enabled=not no_sig)
@@ -32506,6 +33042,7 @@ class SnapshotCache:
         self.dns = dns
         self.pqc = pqc
         self.shirudo = shirudo
+        self.pagecache = pagecache
         self.accepted = accepted             # analyst-accepted "known noise" dets (fidelity view)
         self.ntfy = ntfy
         self.lock = threading.Lock()
@@ -32567,7 +33104,8 @@ class SnapshotCache:
                                history=self.history, decoys=self.decoys, responder=self.responder,
                                provenance=self.provenance, webshell=self.webshell, ialog=self.ialog,
                                aisurf=self.aisurf, ai_audit=self.ai_audit, dns=self.dns, pqc=self.pqc,
-                               retro=getattr(self, "retro", None), shirudo=self.shirudo)
+                               retro=getattr(self, "retro", None), shirudo=self.shirudo,
+                               pagecache=self.pagecache)
             if self.history:
                 data["meta"]["history"] = self.history.stats()
             if self.decoys:
@@ -40311,6 +40849,7 @@ class MeshReporter:
         # roster items (finding #5, round 3) and the combined item above is not emitted.
         ("realtime_exec", "Real-time process events"), ("realtime_file", "Real-time file events"),
         ("ai_surface", "AI surface"), ("ai_audit", "AI audit"), ("shirudo", "Shirudo status"),
+        ("pagecache", "Programs in memory"),
     ]
     # An ENABLED collector whose own status text contains one of these is not actually collecting — a
     # real, actionable blind spot — even though its enabled flag is set (finding #5 re-review).
@@ -43487,6 +44026,10 @@ def main():
     ap.add_argument("--no-retro-hunt", action="store_true",
                     help="don't re-check stored DNS, connections, downloads and hashes against the IOC feeds "
                          "when they update (default on; needs the IOC feeds)")
+    ap.add_argument("--no-memory-check", action="store_true",
+                    help="don't compare programs in memory with the disk (catches kernel exploits such as Dirty Wrap)")
+    ap.add_argument("--memory-check-interval", type=int, default=60,
+                    help="seconds between those checks (default 60; setuid programs are also checked as they run)")
     ap.add_argument("--no-shirudo", action="store_true",
                     help="don't read Shirudo's status on a host that runs it (default on; does nothing on a "
                          "host without Shirudo)")
@@ -43758,6 +44301,8 @@ def main():
     posture.start()
     shirudo = ShirudoCollector(enabled=not args.no_shirudo, interval=args.shirudo_interval)
     shirudo.start()
+    pagecache = PageCacheCollector(enabled=not args.no_memory_check, interval=args.memory_check_interval)
+    pagecache.start()
     shellhist = ShellHistoryCollector(enabled=not args.no_shell_history,
                                       interval=args.shell_history_interval)
     shellhist.start()
@@ -43803,6 +44348,7 @@ def main():
     dns.start()
     realtime = RealtimeEvents(history=history, enabled=not args.no_realtime,
                               ephemeral_lifetime=args.realtime_ephemeral_secs)
+    realtime.on_program = pagecache.note_exec     # a setuid program is compared the moment it runs
     realtime.start()
     rules = DetectionRules() if not args.no_rules else None
     sqldet = SqlDetectionRunner(rules, history, enabled=not args.no_rules,
@@ -43854,7 +44400,8 @@ def main():
                           lifecycle=lifecycle, ai=ai, suppressions=suppressions, incidents=incidents,
                           attack=attack, exporter=exporter, realtime=realtime, ntfy=ntfy, decoys=decoys,
                           provenance=provenance, webshell=webshell, ialog=ialog,
-                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, shirudo=shirudo, accepted=accepted, pqc=pqc)
+                          aisurf=aisurf, ai_audit=ai_audit, dns=dns, shirudo=shirudo, pagecache=pagecache,
+                          accepted=accepted, pqc=pqc)
     pqc.start()
     cache.pqc = pqc
     cache.shirudo = shirudo

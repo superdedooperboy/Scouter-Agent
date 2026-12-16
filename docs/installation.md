@@ -302,6 +302,8 @@ web console, and the SIEM/SOAR and chat integration outputs — see
 | `--accounts-interval N` | `600` | Seconds between account/privilege scans. |
 | `--no-posture` | off | Disable security-posture checks (firewall / SIP / Gatekeeper / FileVault). |
 | `--posture-interval N` | `600` | Seconds between security-posture scans. |
+| `--no-memory-check` | off | Linux: Don't compare programs in memory with the disk (see [Programs in memory](collection.md#programs-in-memory-linux)). |
+| `--memory-check-interval N` | `60` | Linux: Seconds between those checks. Setuid programs are also checked as they run. |
 | `--no-shell-history` | off | Disable shell-history scanning for suspicious commands. |
 | `--shell-history-interval N` | `300` | Seconds between shell-history scans. |
 | `--no-esf` | off | Disable real-time Endpoint Security events (`eslogger`; needs `sudo`, macOS 13+). |

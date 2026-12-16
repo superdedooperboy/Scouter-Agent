@@ -205,6 +205,41 @@ healthy values) is always in `meta.config`. Because they're standing findings, t
 ones that are intended (e.g. firewall off by policy) and they drop out of the counts. Tune with
 `--posture-interval`; disable with `--no-posture`.
 
+## Programs in memory (Linux)
+
+Linux keeps a copy of every file it reads in memory, and programs run from that copy. A family of kernel bugs lets any
+user change the copy of a file they may only read: Dirty Pipe, Copy Fail, Dirty Frag and Dirty Wrap (CVE-2026-145930).
+The published exploits rewrite a setuid program such as `su` in memory and run it as root. The file on disk never
+changes, so its hash, package check and timestamps stay clean.
+
+The Linux agent compares the two copies. A normal read returns the one in memory, and a direct read returns the disk.
+It covers root's setuid and setgid programs and a list of files that root runs or trusts (`/etc/passwd`, the PAM
+files, `sshd`, the C library and loader, `systemd`, common shells and container runtimes). It only reads.
+
+- **When:** Every 60 seconds (`--memory-check-interval`), and right after any setuid program runs.
+- **What you get:** A critical detection (`T1068`) when a difference shows three times on a file nobody is writing. It
+  names the file, the place, and the bytes on both sides. It stays for 6 hours after the memory matches again.
+- **What to do:** `sync; echo 3 > /proc/sys/vm/drop_caches` as root reloads the files from disk. Then update the kernel
+  and treat the computer as compromised.
+- **What it can't see:** The check runs after the fact, so it doesn't stop the exploit. It needs root. It covers ext2,
+  ext3, ext4, xfs and btrfs. Files that are compressed, encrypted or stored inline, and disks that journal file data,
+  can't be read directly. Those files, and files on other filesystems, are counted as "can't be compared" on the Sensor
+  Health card, never as clean. Files inside containers aren't compared. An attacker who is already root can restore the
+  memory or stop the agent.
+
+Three more signs cover the same attack:
+
+- **A root shell with an ordinary user's group**, started by that user's program (high). `sudo` and `su` set the group
+  too. The published exploit doesn't.
+- **The exploit's setup commands**: A bond device made in a throwaway `unshare` namespace, and `aa-exec` around
+  `unshare` (high).
+- **Whether this kernel is open to Dirty Wrap** (medium). The agent reads the kernel version and the kernel package's
+  change log, since distributions add fixes without changing the version. When neither shows the fix, it says so. A
+  distribution that fixed the bug without naming the CVE there will still be listed. `install tls /bin/false` in
+  `/etc/modprobe.d` counts as a mitigation once the module isn't loaded. `blacklist tls` doesn't.
+
+Disable the comparison with `--no-memory-check`.
+
 ## Shirudo kernel integrity (Linux)
 
 [Shirudo](https://github.com/shirudo-dev/shirudo) locks down a Linux kernel so it refuses BPF programs,

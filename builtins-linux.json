@@ -1,6 +1,6 @@
 {
  "platform": "Linux",
- "count": 109,
+ "count": 113,
  "rules": [
   {
    "id": "b-revshell",
@@ -1199,6 +1199,92 @@
     }
    ],
    "description": "Loading the SCTP kernel module by name (modprobe sctp) or from a .ko. SCTP is rarely needed on a web, application or container host, and loading it is the privilege-escalation enabler in the HTTP2ROOT / NGINX2Root chain (CVE-2026-123007 / CVE-2026-123633 in nginx's HTTP/2 stack, CVE-2026-119618 in Apache mod_http2): an unauthenticated HTTP/2 RCE first lands worker-level execution, then a flaw in the Linux SCTP subsystem (kernel >= 4.15, no patch yet) takes it to root, including escape from a container to its host, since every container shares the host kernel. Legitimate SCTP users exist (telecom/SS7 stacks, some lab and clustering setups), so a lone load is a lead to confirm \u2014 but an SCTP load on a host with no reason for it, especially near a web-worker anomaly, is the escalation step firing.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-pagecache-altered",
+   "name": "Program altered in memory but not on disk (Dirty Wrap / Dirty Pipe class)",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "config",
+   "severity": "critical",
+   "mitre": "T1068",
+   "match": "all",
+   "conditions": [
+    {
+     "field": "category",
+     "op": "eq",
+     "value": "pagecache"
+    },
+    {
+     "field": "state",
+     "op": "eq",
+     "value": "altered"
+    }
+   ],
+   "depth_override": 4,
+   "description": "The copy of this program or file in memory differs from the one on disk. Programs run from the copy in memory, so the change is live while the file, its hash and its package all look untouched. Kernel exploits such as Dirty Wrap (CVE-2026-145930), Dirty Pipe and Copy Fail do exactly this to a setuid program like su and then run it as root. The agent saw the same difference three times on a file nobody was writing.",
+   "confidence": 4,
+   "confidence_label": "certain"
+  },
+  {
+   "id": "b-userns-module-load",
+   "name": "Network device created in a throwaway namespace to load a kernel module",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1068",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\bunshare\\b(?=[^\\n;|&]*\\s(-\\w*[Ur]|--user|--map-root-user))[^\\n;|&]*\\bip\\b[^\\n;|&]*\\sl(i|in|ink)?\\s+a(d|dd)?\\s[^\\n;|&]*\\btype\\s+(bond|team|tls|sctp)\\b"
+    }
+   ],
+   "description": "A user and network namespace was made only to create a bond or similar device in it. That makes the kernel load the device's module, and for bond also the tls module, without being root. The published Dirty Wrap exploit (CVE-2026-145930) does this to reach the kernel bug. Container tools set up networking with veth, not with bond inside a one-off `unshare`.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-aa-exec-userns",
+   "name": "AppArmor profile borrowed to get a user namespace",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1068",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\baa-exec\\b[^\\n;|&]*\\bunshare\\b"
+    }
+   ],
+   "description": "`aa-exec` runs a program under another AppArmor profile. Wrapped around `unshare`, it gets around Ubuntu's rule that ordinary users may not create user namespaces, which closes off much of the kernel to exploits. The published Dirty Wrap exploit uses it with the rpm profile.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-dirtywrap-name",
+   "name": "Dirty Wrap exploit by name",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1068",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "(?i)(^|[\\s/])dirty[_-]?wrap(\\.(py|c|sh|elf))?(\\s|$)"
+    }
+   ],
+   "description": "A command names the published Dirty Wrap exploit (CVE-2026-145930). Renaming the file defeats this rule. The check for programs altered in memory doesn't depend on the name.",
    "confidence": 3,
    "confidence_label": "strong"
   },

@@ -4,6 +4,24 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.18.3] — Unreleased (Linux agent only)
+
+Coverage for **Dirty Wrap** (CVE-2026-145930), a Linux kernel bug with a published exploit that makes any local user
+root. The macOS agent is not affected and stays at 1.18.2.
+
+### Added
+
+- **Programs in memory are compared with the disk.** The exploit changes `su` in memory only, so hashes and package
+  checks stay clean. The agent now compares setuid programs and key system files in both places, every 60 seconds and
+  right after a setuid program runs. A difference is a critical detection. This covers the whole family: Dirty Pipe,
+  Copy Fail, Dirty Frag and Dirty Wrap. Files that can't be compared are shown as a gap on the Sensor Health card.
+- **Root shells that kept an ordinary user's group** are now a high finding.
+- **Rules for the exploit's setup:** A bond device made in a throwaway namespace, `aa-exec` around `unshare`, and the
+  exploit's name.
+- **Security posture says whether the kernel is open to Dirty Wrap**, whether the `tls` module is loaded, and what to do.
+- **An advisory hunt** for Dirty Wrap, in SQL and Velociraptor.
+- `--no-memory-check` and `--memory-check-interval`.
+
 ## [1.18.2] — 2026-12-15
 
 ### Before you upgrade

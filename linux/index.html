@@ -2349,6 +2349,9 @@ function renderDetail(id){
   } else if(n.type==='config'){
     kv.push(['check',det.category],['state',det.state],
             ['stealth mode',det.stealth===undefined?'':(det.stealth?'on':'off')]);
+    if(det.category==='pagecache') kv.push(['file',det.path],['bytes changed',det.changed],['first at offset',det.offset],
+            ['in memory',det.memory_bytes],['on disk',det.disk_bytes],
+            ['matches again since',det.restored_at?new Date(det.restored_at*1000).toLocaleString():''],['what to do',det.fix]);
   } else if(n.type==='shell'){
     kv.push(['user',det.user],['matched',det.matched],['history file',det.file]);
   } else if(n.type==='account'){
@@ -4821,11 +4824,24 @@ function sensorCards(m){
     if(cfg.apparmor==='off') weak.push('AppArmor off');
     if(cfg.secure_boot==='off') weak.push('Secure Boot off');
     if(cfg.disk_encryption==='off') weak.push('no disk encryption');
+    if(cfg.dirtywrap==='exposed') weak.push('kernel open to Dirty Wrap');
     if(cfg.autologin && cfg.autologin!=='off') weak.push('auto-login '+cfg.autologin);
     push('Host inventory','Security posture', weak.length?'warn':'ok', `${cfg.flagged||0} finding(s)`,
          weak.length ? ('Weakened: '+weak.join(' · '))
                      : `Firewall ${cfg.firewall||'?'}${cfg.firewall_backend?(' ('+cfg.firewall_backend+')'):''} · AppArmor ${cfg.apparmor||'?'} · Secure Boot ${cfg.secure_boot||'?'} · encryption ${cfg.disk_encryption||'?'}`);
   } else push('Host inventory','Security posture','off','—','Disabled with --no-posture.');
+  const pc=m.pagecache||{};
+  if(!pc.enabled) push('Host inventory','Programs in memory','off','—','Disabled with --no-memory-check.');
+  else {
+    const bad=pc.altered||0, gap=pc.skipped||0, dead=pc.health_state==='failed'||pc.health_state==='blind';
+    push('Host inventory','Programs in memory', (bad||gap||dead)?'warn':'ok',
+         pc.last_ok ? `${pc.checked||0} compared · ${bad} altered`+(gap?` · ${gap} can't be compared`:'') : '—',
+         pc.health_state==='blind' ? 'Needs root — restart the agent with sudo.'
+         : pc.health_state==='failed' ? ('Not working: '+(pc.status||'unknown error'))
+         : pc.health_state==='starting' ? 'Waiting for the first check…'
+         : 'Compares setuid programs and key system files in memory with the disk, to catch kernel exploits such as Dirty Wrap and Dirty Pipe.'
+           +(gap?' Not covered: '+(pc.skipped_why||[]).join('; ')+'.':''));
+  }
   const sd=m.shirudo;   // null on a host without Shirudo, so no dead row
   if(sd && sd.enabled===false) push('Host inventory','Shirudo kernel integrity','off','—','Disabled with --no-shirudo.');
   else if(sd){

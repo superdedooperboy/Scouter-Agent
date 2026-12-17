@@ -778,16 +778,21 @@ class RealDifference(unittest.TestCase):
         with open("/proc/sys/vm/drop_caches", "w") as f:
             f.write("3")
 
-    def alter(self, img, path):
+    def alter(self, img, path, journaled=False):
+        """Change the file on the disk, below the mount. A disk that journals file data may hold it twice, in the
+        journal and in its place: there every copy is changed."""
         self.reload()
         with open(path, "rb") as f:
             f.read()
         with open(img, "r+b") as f, agent.mmap.mmap(f.fileno(), 0) as m:
-            i = m.find(self.MARK)
-            self.assertGreater(i, 0)
-            self.assertEqual(m.find(self.MARK, i + 1), -1, "the mark must be in one file only")
-            m[i:i + 34] = b"X" * 34
+            copies = 0
+            while (i := m.find(self.MARK)) >= 0:
+                m[i:i + 34] = b"X" * 34
+                copies += 1
             m.flush()
+        self.assertGreater(copies, 0)
+        if not journaled:
+            self.assertEqual(copies, 1, "the mark must be in one file only")
 
     def test_the_whole_way_to_the_operator_on_ext4(self):
         self.whole_way("ext4", "mkfs.ext4", "-q", "-F")
@@ -827,7 +832,7 @@ class RealDifference(unittest.TestCase):
     def test_a_disk_that_journals_file_data_is_never_called_the_same(self):
         img, at = self.mounted("mkfs.ext4", "-q", "-F", opts="loop,data=journal")
         path = self.program(at)
-        self.alter(img, path)
+        self.alter(img, path, journaled=True)
         self.assertEqual(agent.pagecache_compare(path)[0], "unreadable")
 
 

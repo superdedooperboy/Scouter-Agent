@@ -316,7 +316,7 @@ class Collector(unittest.TestCase):
                 self.assertEqual((got, {os.path.basename(g) for g in gaps}), ({fixed: False}, want), limit)
             with mock.patch.object(agent, "PAGECACHE_LIST_MAX", 1):
                 _, gaps = agent.pagecache_targets((), (os.path.join(d, "one", "*"),), owner=os.getuid(), mounts=[])
-            self.assertEqual(list(gaps), [tops[0]])
+            self.assertEqual(list(gaps), [os.path.join(tops[0], "*")])
 
     def fleet(self, collector):
         rep = agent.MeshReporter.__new__(agent.MeshReporter)
@@ -379,8 +379,52 @@ class Collector(unittest.TestCase):
                 open(os.path.join(d, name), "w").close()
             for pat in ("*/libc.so.6", "a/*", "*/*", "b/other", "a/lib*.so*"):
                 pat = os.path.join(d, pat)
-                got = [p for p in agent._matching(pat, None) if os.path.exists(p)]
+                got = list(agent._matching(pat, None, {"left": 100, "cut": False}))
                 self.assertEqual(sorted(got), sorted(agent.glob.glob(pat)), pat)
+
+    def fixed(self, build, pattern, **limits):
+        """What the real search finds for one pattern, with folders listed in alphabetical order."""
+        listdir = os.listdir
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+
+            def write(*names):
+                for name in names:
+                    os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+                    open(os.path.join(d, name), "w").close()
+            build(d, write)
+            with mock.patch.object(agent.os, "listdir", lambda p: sorted(listdir(p))), \
+                    mock.patch.multiple(agent, **(limits or {"PAGECACHE_LIST_MAX": agent.PAGECACHE_LIST_MAX})):
+                out, gaps = agent.pagecache_targets((), (os.path.join(d, pattern),), owner=os.getuid(), mounts=[])
+            return sorted(os.path.relpath(p, d) for p in out), list(gaps.values())
+
+    def test_only_files_that_will_be_checked_count_toward_the_limit(self):
+        def beside(d, write):                                     # an ordinary file and a folder without the library
+            write("a", "b/other", "z/libc.so.6")
+
+        def links(d, write):
+            write("real.so", "z.so")
+            for n, to in (("a.so", "nowhere"), ("b.so", "real.so"), ("c.so", "real.so")):
+                os.symlink(to, os.path.join(d, n))
+        self.assertEqual(self.fixed(beside, "*/libc.so.6", PAGECACHE_LIST_MAX=1), (["z/libc.so.6"], []))
+        self.assertEqual(self.fixed(beside, "*", PAGECACHE_LIST_MAX=1), (["a"], []))
+        self.assertEqual(self.fixed(lambda d, w: w("b/x", "c/x", "z"), "*", PAGECACHE_LIST_MAX=1), (["z"], []))
+        self.assertEqual(self.fixed(links, "*.so", PAGECACHE_LIST_MAX=2), (["real.so", "z.so"], []))
+
+    def test_one_match_too_many_is_a_gap(self):
+        self.assertEqual(self.fixed(lambda d, w: w("a", "y/libc.so.6", "z/libc.so.6"), "*/libc.so.6", PAGECACHE_LIST_MAX=1),
+                         (["y/libc.so.6"], ["more than 1 files to check"]))
+
+    def test_the_search_itself_has_a_limit_of_its_own(self):
+        def build(d, write):
+            write("a", "b", "z/libc.so.6")
+        self.assertEqual(self.fixed(build, "*/libc.so.6", PAGECACHE_LIST_WALK=3), (["z/libc.so.6"], []))
+        self.assertEqual(self.fixed(build, "*/libc.so.6", PAGECACHE_LIST_WALK=2),
+                         ([], ["not searched to the end: more than 2 folder entries"]))
+
+    def test_at_the_real_limit(self):
+        got = self.fixed(lambda d, w: w(*["a%04d" % i for i in range(agent.PAGECACHE_LIST_MAX)], "z/libc.so.6"), "*/libc.so.6")
+        self.assertEqual(got, (["z/libc.so.6"], []))
 
     def test_an_error_is_not_an_absent_file(self):
         with mock.patch.object(agent.os, "lstat", mock.Mock(side_effect=OSError(5, "Input/output error"))):

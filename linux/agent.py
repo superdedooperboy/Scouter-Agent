@@ -57,7 +57,6 @@ import http.client
 import hmac
 import io
 import ipaddress
-import itertools
 import mmap
 import json
 import os
@@ -10476,7 +10475,8 @@ PAGECACHE_SUID_DIRS = ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sb
                        "/usr/lib", "/usr/lib64", "/opt")
 PAGECACHE_FS = ("ext2", "ext3", "ext4", "xfs", "btrfs")   # a direct read there comes from the disk
 PAGECACHE_NET_FS = ("nfs", "nfs4", "cifs", "smb3", "ceph", "afs", "9p", "autofs")   # never walked: they can hang
-PAGECACHE_LIST_MAX = 2000                 # files one pattern of the fixed list may match
+PAGECACHE_LIST_MAX = 2000                 # files one pattern of the fixed list may add to the check
+PAGECACHE_LIST_WALK = 200000              # folder entries one pattern may look through to find them
 PAGECACHE_MAX_FILE = 64 * 1024 * 1024
 PAGECACHE_CHUNK = 1024 * 1024
 PAGECACHE_KEEP = 6 * 3600                 # a finding stays this long after the memory was restored
@@ -10514,12 +10514,15 @@ def _is_absent(path):
     return False
 
 
-def _matching(pattern, failed):
-    """Paths that match `pattern`, like glob.iglob, except that a folder that can't be listed is passed to `failed`."""
+def _matching(pattern, failed, budget):
+    """Paths that match `pattern`, like glob.iglob, except that a folder that can't be listed is passed to `failed`
+    and a path that can't be looked up is returned, for the caller to report. Stops after budget["left"] folder
+    entries and then sets budget["cut"]."""
     folder, name = os.path.split(pattern)
-    for d in (_matching(folder, failed) if "*" in folder else (folder,)):
+    for d in (_matching(folder, failed, budget) if "*" in folder else (folder,)):
         if "*" not in name:
-            yield os.path.join(d, name)
+            if not _is_absent(os.path.join(d, name)):
+                yield os.path.join(d, name)
             continue
         try:
             names = os.listdir(d)
@@ -10527,6 +10530,10 @@ def _matching(pattern, failed):
             failed(d, e)
             continue
         for n in names:
+            if budget["left"] <= 0:
+                budget["cut"] = True
+                return
+            budget["left"] -= 1
             if fnmatch.fnmatchcase(n, name) and not n.startswith("."):
                 yield os.path.join(d, n)
 
@@ -10543,7 +10550,8 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
         if not _absent(e):                                   # an optional file or folder may well not exist
             gaps[path] = "folder unreadable (%s)" % (e.strerror or e)
 
-    def add(path, need_suid):
+    def add(path, need_suid, room=1):
+        """True if `path` is now on the list, False if it belongs there but there is no room, else None."""
         try:
             st = os.lstat(path)
             if not need_suid and stat.S_ISLNK(st.st_mode):   # realpath() gave up on it without a word
@@ -10551,20 +10559,27 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
         except OSError as e:
             if not _absent(e):
                 lost.setdefault(os.path.dirname(path), []).append(e.strerror or str(e))
-            return
+            return None
         suid = bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID))
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or (need_suid and not suid)
                 or (st.st_dev, st.st_ino) in seen):
-            return
+            return None
+        if room <= 0:
+            return False
         seen.add((st.st_dev, st.st_ino))
         out[path] = suid
+        return True
 
     for pat in files:
-        found = list(itertools.islice(_matching(pat, failed), PAGECACHE_LIST_MAX + 1))
-        if len(found) > PAGECACHE_LIST_MAX:
-            gaps[os.path.dirname(pat)] = "not searched to the end: more than %d files" % PAGECACHE_LIST_MAX
-        for p in found[:PAGECACHE_LIST_MAX]:
-            add(os.path.realpath(p), False)
+        room, budget = PAGECACHE_LIST_MAX, {"left": PAGECACHE_LIST_WALK, "cut": False}
+        for p in _matching(pat, failed, budget):
+            added = add(os.path.realpath(p), False, room)        # only a file that will be checked takes up room
+            if added is False:
+                gaps[pat] = "more than %d files to check" % PAGECACHE_LIST_MAX
+                break
+            room -= bool(added)
+        if budget["cut"]:
+            gaps[pat] = "not searched to the end: more than %d folder entries" % PAGECACHE_LIST_WALK
 
     for top in dict.fromkeys(os.path.realpath(d) for d in suid_dirs):
         left = limit

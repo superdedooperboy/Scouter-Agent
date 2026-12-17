@@ -104,7 +104,8 @@ sudo python3 agent.py --uninstall-service   # data is kept (--purge deletes it)
 
 On macOS, real-time events and the privacy databases need Full Disk Access. The installer walks you
 through granting it to the small signed **Scouter Agent** launcher (not to Python), and can write an
-MDM profile for fleets. → [Installation & options](docs/installation.md)
+MDM profile for fleets. On macOS 27.3 and later, choose **Bypass System Protections** when macOS asks how much to
+allow: **Choose Folders** leaves Scouter partly blind, and Sensor Health says so. → [Installation & options](docs/installation.md)
 
 ### Add threat intelligence (optional)
 

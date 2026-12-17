@@ -439,6 +439,16 @@ TCC_SERVICES = {
     "kTCCServiceSystemPolicyNetworkVolumes":  ("Network volumes", 25, "T1083"),
     "kTCCServiceSystemPolicyRemovableVolumes":("Removable volumes", 25, "T1083"),
 }
+# Permissions Scouter knows and deliberately doesn't score. Anything allowed that is in neither list is reported
+# as unrecognized (Sensor Health, meta.tcc.unrecognized): that is how a permission a new macOS adds shows up, such as
+# 27.3's System & App Protection Override, whose service name Apple hasn't published.
+TCC_ORDINARY = frozenset(
+    "kTCCService" + s for s in (
+        "AddressBook", "Calendar", "Reminders", "Photos", "PhotosAdd", "MediaLibrary", "SpeechRecognition",
+        "BluetoothAlways", "Liverpool", "Ubiquity", "UserTracking", "FocusStatus", "FileProviderDomain",
+        "FileProviderPresence", "WebKitIntelligentTrackingPrevention", "SystemPolicyAppBundles",
+        "SystemPolicyAppData", "Siri", "MotionSensors", "Willow", "ContactsFull", "ContactsLimited",
+        "AudioCapture", "GameCenterFriends", "ShareKit", "Prototype3Rights", "Prototype4Rights"))
 TCC_AUTH_LABELS = {0: "denied", 1: "ask/unknown", 2: "allowed", 3: "limited", 4: "allowed (always)"}
 
 # Remote-access entry points: which inbound-remote services are ENABLED (the auth
@@ -9550,6 +9560,7 @@ class TCCCollector:
         self.flagged = {}                 # nid -> (first_flagged_ts, node)
         self.status = {}                  # dbname -> ok/absent/noaccess/error
         self.counts = {"rows": 0, "sensitive_allowed": 0}
+        self.unrecognized = []            # allowed services Scouter has no entry for (new macOS permissions)
         self.baseline = set()
         self.started = False
         self._load_baseline()
@@ -9603,7 +9614,10 @@ class TCCCollector:
     def summary(self):
         with self.lock:
             accessible = any(s == "ok" for s in self.status.values())
-            return {"enabled": True, "accessible": accessible,
+            # A database that isn't where macOS used to keep it is a gap too, not an empty list of grants.
+            absent = sorted(n for n, s in self.status.items() if s == "absent")
+            return {"enabled": True, "accessible": accessible, "absent": absent,
+                    "unrecognized": list(self.unrecognized),
                     "status": dict(self.status), **self.counts, "flagged": len(self.flagged)}
 
     @staticmethod
@@ -9638,13 +9652,15 @@ class TCCCollector:
     def _collect(self):
         now = int(time.time())
         found, status = {}, {}
-        total, sens = 0, 0
+        total, sens, unknown = 0, 0, set()
         for dbname, path in self.dbs:
             rows, st = read_tcc_db(path)
             status[dbname] = st
             total += len(rows)
             for row in rows:
                 key = f"{dbname}|{row['service']}|{row['client']}|{row['auth']}"
+                if row["allowed"] and row["service"] not in TCC_SERVICES and row["service"] not in TCC_ORDINARY:
+                    unknown.add(str(row["service"])[:80])
                 if row["allowed"] and row["service"] in TCC_SERVICES:
                     sens += 1
                     found[key] = self._node(dbname, row)
@@ -9658,10 +9674,99 @@ class TCCCollector:
             self.flagged = {k: v for k, v in self.flagged.items() if v[0] >= cutoff}
             self.status = status
             self.counts = {"rows": total, "sensitive_allowed": sens}
+            self.unrecognized = sorted(unknown)[:30]
         # only learn keys we actually observed this pass (so a denied DB doesn't wipe baseline)
         self.baseline |= set(found)
         self.learned |= {n for n, st in status.items() if st == "ok"}
         self._save_baseline()
+
+
+# ---------------------------------------------------------------------------
+# How much of the disk macOS lets Scouter read. Until macOS 27.3, Full Disk Access was on or off. From 27.3,
+# System Settings first offers "Choose Folders", which limits an app to a few protected folders, and puts the
+# whole-disk grant behind "Bypass System Protections". A Scouter limited that way still reads Desktop or Documents,
+# but not the privacy databases, Mail, Safari or other users' data, and Endpoint Security events need the whole
+# grant too. macOS has no call that says which grant an app holds, so this tries the places themselves. A block by
+# privacy protection fails with EPERM; ordinary Unix permissions fail with EACCES and say nothing about the grant.
+# ---------------------------------------------------------------------------
+FDA_SCOPED_SINCE = (27, 3)
+FDA_PROBE_TTL = 300
+FDA_ONLY_PLACES = (("Library/Mail", "Mail"), ("Library/Safari", "Safari"), ("Library/Messages", "Messages"))
+# Folders "Choose Folders" can hand out. Only tried as root: a program in a Terminal would make macOS ask the user.
+FDA_FOLDER_PLACES = (("Desktop", "Desktop"), ("Documents", "Documents"), ("Downloads", "Downloads"))
+
+
+def macos_at_least(want, version=None):
+    """True when this Mac runs macOS `want` (a (major, minor) tuple) or later."""
+    v = platform.mac_ver()[0] if version is None else version
+    try:
+        parts = [int(x) for x in (v or "").split(".")[:2]]
+    except ValueError:
+        return False
+    return bool(parts) and tuple(parts + [0] * (2 - len(parts))) >= tuple(want)
+
+
+def fda_probe(homes, system_db=TCC_SYSTEM_DB, as_root=None, version=None):
+    """What this process can read of the places Full Disk Access guards.
+
+    state is 'full' (the privacy database and everything tried), 'partial' (some protected places but not the
+    whole disk: macOS 27.3's "Choose Folders", or folder permissions on any version) or 'none'. `scoped_ui` says
+    whether this macOS offers Choose Folders, so instructions can name the right button."""
+    as_root = (os.geteuid() == 0) if as_root is None else as_root
+    readable, blocked = [], []
+
+    def check(label, path, read):
+        try:
+            read(path)
+        except OSError as e:
+            if e.errno == errno.EPERM:
+                blocked.append(label)
+            return
+        readable.append(label)
+
+    check("privacy database", system_db, lambda p: os.close(os.open(p, os.O_RDONLY)))
+    places = FDA_ONLY_PLACES + (FDA_FOLDER_PLACES if as_root else ())
+    for h in homes:
+        who = os.path.basename(h.rstrip("/")) or h
+        for rel, name in places:
+            check("%s's %s" % (who, name), os.path.join(h, rel), os.listdir)
+    if not blocked and "privacy database" in readable:
+        state = "full"
+    elif readable:
+        state = "partial"
+    else:
+        state = "none" if blocked else "unknown"
+    return {"state": state, "readable": readable[:20], "blocked": blocked[:20],
+            "macos": (platform.mac_ver()[0] if version is None else version) or "",
+            "scoped_ui": macos_at_least(FDA_SCOPED_SINCE, version)}
+
+
+_FDA_CACHE = {"at": 0.0, "value": None}
+
+
+def fda_app():
+    """What Full Disk Access has to name for this agent: the service's launcher, or Python on an install without
+    one. Empty when started by hand, where macOS charges the access to the terminal app it runs in."""
+    try:
+        if os.path.realpath(HERE) != os.path.realpath(SERVICE_DIR):
+            return ""
+        launcher = os.path.join(SERVICE_DIR, SERVICE_LAUNCHER_APP)
+        return launcher if os.path.isdir(launcher) else _svc_python_app()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def fda_status():
+    """fda_probe for this Mac's homes, at most every FDA_PROBE_TTL seconds."""
+    now = time.time()
+    if _FDA_CACHE["value"] is None or now - _FDA_CACHE["at"] >= FDA_PROBE_TTL:
+        try:
+            _FDA_CACHE["value"] = dict(fda_probe(home_dirs()), app=fda_app())
+        except Exception:  # noqa: BLE001 — a probe must never stop a snapshot
+            _FDA_CACHE["value"] = {"state": "unknown", "readable": [], "blocked": [], "macos": "",
+                                   "scoped_ui": False}
+        _FDA_CACHE["at"] = now
+    return _FDA_CACHE["value"]
 
 
 # ---------------------------------------------------------------------------
@@ -32220,6 +32325,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         "geo": (enrich.geo.status() if (enrich and enrich.geo) else {"enabled": False}),
         "persist": persist.summary() if persist else {"enabled": False},
         "tcc": tcc.summary() if tcc else {"enabled": False},
+        "fda": fda_status(),
         "raccess": raccess.summary() if raccess else {"enabled": False},
         "accounts": accounts.summary() if accounts else {"enabled": False},
         "config": posture.summary() if posture else {"enabled": False},
@@ -43388,6 +43494,9 @@ def _svc_gaps(meta):
         return gaps
     if (meta or {}).get("privilege") != "full":
         gaps.append("not running as root")
+    if ((meta or {}).get("fda") or {}).get("state") == "partial":
+        gaps.append("Full Disk Access is limited to chosen folders — Scouter needs the whole disk "
+                    "(Bypass System Protections)")
     tcc = (meta or {}).get("tcc") or {}
     if tcc.get("enabled") and tcc.get("accessible") is False:
         gaps.append("privacy (TCC) databases unreadable — needs Full Disk Access")
@@ -43402,6 +43511,17 @@ def _svc_gaps(meta):
 
 def _svc_needs_fda(gaps):
     return any("Full Disk Access" in g for g in gaps)
+
+
+def fda_steps(scoped):
+    """What to do after clicking + in Full Disk Access, for this macOS (the console shows the same steps)."""
+    if not scoped:
+        return ["(It is opening now, with that app revealed in Finder so you can drag it into the list.)"]
+    return ["macOS 27.3 then asks how much to allow. Click Bypass System Protections, not Choose Folders:",
+            "a Scouter limited to folders can't see the privacy databases, Mail, Safari or other users'",
+            "files. Tick the three boxes, click Turn On Full Disk Access and enter your password.",
+            "(The settings may open at the top of Privacy & Security: scroll to Full Disk Access. Dragging",
+            "the app into the list no longer works; Finder shows where it is, for the + button.)"]
 
 
 class ServiceInstaller:
@@ -43716,12 +43836,20 @@ class ServiceInstaller:
 
     def full_disk_access(self, meta, app=None):
         app = app or _svc_python_app()
+        fda = (meta or {}).get("fda") or {}
+        scoped = fda.get("scoped_ui") if "scoped_ui" in fda else macos_at_least(FDA_SCOPED_SINCE)
         self.say("")
-        self.say("  Full Disk Access is not granted yet. macOS reserves that decision for you (or an MDM),")
-        self.say("  so no installer can grant it. In System Settings → Privacy & Security →")
-        self.say("  Full Disk Access, click + and add:")
+        if fda.get("state") == "partial":
+            self.say("  Full Disk Access is limited to chosen folders. Scouter needs the whole disk: the privacy")
+            self.say("  databases, Mail, Safari and other users' files, and Endpoint Security may need it too.")
+            self.say("  Remove Scouter from Files & Folders (or from Full Disk Access) first, then:")
+        else:
+            self.say("  Full Disk Access is not granted yet. macOS reserves that decision for you (or an MDM),")
+            self.say("  so no installer can grant it.")
+        self.say("  In System Settings → Privacy & Security → Full Disk Access, click + and add:")
         self.say("      " + app)
-        self.say("  (It is opening now, with that app revealed in Finder so you can drag it into the list.)")
+        for line in fda_steps(scoped):
+            self.say("  " + line)
         if app.endswith(SERVICE_LAUNCHER_APP):
             self.say("  That is Scouter's own launcher, so the grant covers the Scouter service and nothing else.")
         else:

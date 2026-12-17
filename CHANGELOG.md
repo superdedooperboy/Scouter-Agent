@@ -29,6 +29,18 @@ replayed through this version. Each exclusion below is tested next to the attack
   Chrome or Claude reopened it. A version number in the path no longer counts. Suppressions you create from an alert
   match any version too. Existing suppressions are unchanged.
 
+### Added (macOS agent)
+
+- **Full Disk Access on macOS 27.3.** macOS now offers "Choose Folders" first when you add an app, and puts the
+  whole-disk grant behind "Bypass System Protections". A Scouter limited to folders can't read the privacy databases,
+  Mail, Safari or other users' data. The agent now checks how much it can read, and Sensor Health has a Full Disk
+  Access card: Whole disk, limited to chosen folders, or not granted, with the steps for your macOS version.
+  `--service-status` and the installer name a limited grant and walk you through fixing it. Grants made before 27.3
+  are kept, so an agent that already had Full Disk Access needs nothing.
+- **Privacy databases on macOS 27.** A database that isn't where earlier versions kept it is shown as a gap rather than
+  as an empty list of grants, and allowed permission types Scouter doesn't know yet are listed, so permissions a new
+  macOS adds show up.
+
 ### Changed (macOS agent)
 
 - **A program running under another name** is no longer flagged when the name leads back to the same file, or when its

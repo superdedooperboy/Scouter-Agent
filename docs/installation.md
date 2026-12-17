@@ -75,6 +75,29 @@ Access, and macOS lets only you — or an MDM — grant it; no installer can. Wh
 installer opens the right pane of System Settings with **Scouter Agent** already revealed in
 Finder, waits for you, then restarts the service and checks again.
 
+**macOS 27.3 and later.** When you add an app to Full Disk Access, macOS now asks how much to allow. The
+recommended button, **Choose Folders**, limits the app to a few protected folders; the whole-disk grant is behind
+**Bypass System Protections**, followed by three boxes to tick, **Turn On Full Disk Access** and your password.
+Scouter needs the whole disk: The privacy databases, Mail, Safari and other users' data stay out of reach with
+chosen folders, so choose **Bypass System Protections**. Other things to know:
+
+- **Grants made before 27.3 are kept** as they were (Apple's words: "All app permissions previously granted by users
+  will remain in effect"). An agent that already had Full Disk Access needs nothing when you upgrade.
+- **An app limited to folders is listed under Files & Folders**, not under Full Disk Access. To change it, remove it
+  there, then add it again with **+** in Full Disk Access.
+- **Dragging an app into the list may no longer work**, and the link the installer opens may land at the top of
+  Privacy & Security rather than on Full Disk Access (reported in testing before release). Use **+**, and scroll
+  to Full Disk Access if needed. Finder still shows where the launcher is.
+- **Scouter tells you when it is limited.** macOS has no call that says which grant an app holds, so the agent tries
+  the places Full Disk Access guards (the privacy database, Mail, Safari, Messages and, as root, each user's Desktop,
+  Documents and Downloads) every five minutes. Sensor Health has a **Full Disk Access** card (whole disk, limited to
+  chosen folders, or not granted) and, when it isn't whole, the steps for your macOS version.
+  `--service-status` lists a limited grant as a gap, and the installer walks you through fixing it.
+- **Not yet confirmed on 27.3:** whether Endpoint Security, which macOS ties to Full Disk Access, accepts a grant
+  limited to folders (the Real-time events card shows what actually happens), and whether MDM profiles grant the
+  whole disk as before (one security vendor reports they are unaffected). Apple has said entitlements for backup
+  and assistive apps are coming; none has been announced for security tools.
+
 The grant goes to Scouter Agent — a small signed launcher in `launcher/` — rather than to Python.
 macOS charges a process's access to whichever process is *responsible* for it, and without the
 launcher that was the Python interpreter, so granting it meant granting every Python script that

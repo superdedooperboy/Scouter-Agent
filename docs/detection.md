@@ -242,6 +242,20 @@ which is exactly when that context is worth reading.
 
 This works for investigations created on the host.
 
+### What is left out on purpose
+
+Some everyday activity looks like an attack to a simple rule. These are built in, so nobody has to suppress them:
+
+- **Text that isn't run.** A command line can carry a whole file (`cat > notes.md <<EOF …`). Rules skip that text unless a
+  shell runs it, it goes somewhere the system starts it from, or it is a reverse shell in another language. The alert
+  still shows the full command line.
+- **Programs under another name.** On macOS the name must lead back to the same file, or the program must be signed by a
+  developer registered with Apple. A system program under a made-up name is still flagged, if it has already exited.
+- **Many new files at once.** From the fourth new script in one folder tree in a day, they share one alert. A file with a
+  threat-intel or VirusTotal match, or a double extension, keeps its own. Closing the shared alert covers only the files in
+  it: later ones start a new alert.
+- **Folders that only look like launch folders.** `LaunchAgents` inside a project or a package being built is never loaded.
+
 ### Suppressing alerts
 
 Detections *raise* severity; suppressions do the opposite — they silence alerts matching a
@@ -254,6 +268,12 @@ tick the ones to match on (multiple = ALL must match), tune the operator/value i
 the scope (this type, or any type), and a live preview tells you how many current alerts it would
 silence before you commit. Manage them anytime via 🔕 Suppressions in the Detections tab —
 enable/disable, see how many times each has fired (with sample labels), and delete.
+
+Apps that update themselves run from a new folder each time (`…/Versions/158.0.1/…`), so a suppression pinned to the full
+path stops matching at the next update. When a path has a version folder in it, the checklist offers a pattern that matches
+any version instead. Closing an alert as benign works the same way: a newer version of the same program stays closed, but
+a different finding on it, or a program in a temporary or Downloads folder, doesn't. Suppressions made before 1.18.4 keep
+the exact path they were created with, so recreate one if it has stopped matching.
 
 Mechanics: a matching live node is dropped to `info`, which is exactly how the whole tool already
 distinguishes "alert" from "routine" — so a suppression silences it everywhere at once: the

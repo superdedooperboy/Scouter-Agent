@@ -2324,6 +2324,8 @@ function renderDetail(id){
   } else if(n.type==='file'){
     kv.push(['file',det.path?det.path.split('/').pop():''],['size',det.size!=null?fmtBytes(det.size):''],
             ['modified',det.mtime?new Date(det.mtime*1000).toLocaleString():''],['path',det.path]);
+    if(det.folder) kv.push(['new files',(det.file_count||0)+' today'+((det.files||[]).length<(det.file_count||0)?' (latest '+det.files.length+' listed, all in history)':'')],
+            ['files',(det.files||[]).map(f=>f.path).join('\n')]);
     if(det.category==='webshell') kv.push(
             ['finding', det.finding || (det.session_file?'webshell in a session file (php2shell drop)':'disguised webshell — code in a non-script file')],
             ['language', (det.language||'').toUpperCase()],
@@ -4329,12 +4331,24 @@ const SUPPRESS_OPS=['eq','ne','contains','icontains','startswith','endswith','re
 const SUPPRESS_SKIP=new Set(['vt','ioc','geo','signature','hashes','rule_hits','rec','suppression',
   'argv','reasons','vt_excluded','source_urls','public']);
 const SUPPRESS_LONG=new Set(['cmdline','message','raw','command','program']);
+// An app that updates itself runs from a new version folder each time, so a suppression pinned to the full path
+// stops matching at the next update. Match any version instead (same rule as version_pattern in the agent).
+const VERSION_DIR=/\/v?\d+(?:\.\d+)+[^\/]*(?:\/[0-9a-f]{8,40})?(?=\/)/g;
+function versionPattern(p){
+  if(!p.startsWith('/')||/^\/(private\/)?(tmp|var\/(tmp|folders))\/|^\/dev\/shm\/|^\/Volumes\/|^\/Users\/Shared\/|\/Downloads\//.test(p)) return null;
+  const esc=t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  let out='^', at=0, m; VERSION_DIR.lastIndex=0;
+  while((m=VERSION_DIR.exec(p))){ out+=esc(p.slice(at,m.index))+(m[0].lastIndexOf('/')>0?'/[^/]+/[^/]+':'/[^/]+'); at=m.index+m[0].length; }
+  return at?out+esc(p.slice(at))+'$':null;
+}
 function suppressFields(full){
   const det=full.detail||{}, out=[];
   for(const k of Object.keys(det)){
     if(SUPPRESS_SKIP.has(k)) continue;
     const v=det[k];
     if(v==null||typeof v==='object'||Array.isArray(v)) continue;
+    const anyVersion=(k==='exe'||k==='path'||k==='program')?versionPattern(String(v)):null;
+    if(anyVersion){ out.push({field:k, value:anyVersion, op:'regex', anyVersion:true}); continue; }
     out.push({field:k, value:String(v), op:SUPPRESS_LONG.has(k)?'icontains':'eq'});
   }
   const h=det.hashes||{};
@@ -4403,6 +4417,7 @@ function suppressRender(){
     h+=`<div style="font-weight:600;font-size:12px;margin-bottom:3px">Suppress future <b>${esc(ctx.type)}</b> alerts matching:</div>`;
     h+=`<div class="hint" style="margin-bottom:7px">Tick the key/value pairs to match on (multiple = ALL must match). Future alerts that match drop to routine — they stop firing, but stay visible for context.</div>`;
     if(!ctx.fields.length) h+='<div class="hint">No suppressable fields on this alert.</div>';
+    if(ctx.fields.some(f=>f.anyVersion)) h+='<div class="hint" style="margin-bottom:7px">This program\'s path has a version number in it. The pattern below matches any version, so the suppression keeps working after the app updates.</div>';
     ctx.fields.forEach((f,i)=>{
       const ops=SUPPRESS_OPS.map(o=>`<option value="${o}"${o===f.op?' selected':''}>${o}</option>`).join('');
       h+=`<div style="display:flex;gap:5px;align-items:center;margin-bottom:4px">`+
@@ -8638,7 +8653,7 @@ function respTarget(type,det){
   if(!det) return null;
   if(type==='process') return det.pid!=null?Object.assign({pid:det.pid}, det.started?{started:det.started}:{}):null;
   if(type==='remote')  return det.raddr?{ip:det.raddr}:null;
-  if(type==='file'||type==='download') return det.path?{path:det.path}:null;
+  if(type==='file'||type==='download') return det.path&&!det.folder?{path:det.path}:null;
   // an MCP server entry: reversibly removable from its config, or pinned to the version that was checked
   // two projects in one config can each have a server by this name: block_key and project say which entry
   if(type==='ai-mcp')  return (det.path&&det.server)?Object.assign({path:det.path,server:det.server,client:det.client},

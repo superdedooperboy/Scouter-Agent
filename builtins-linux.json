@@ -1391,7 +1391,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(zip|7z|7za|rar)\\b[^\\n]*\\s-p\\S"
+     "value": "(?:^|[\\s;|&(/])zip\\s[^\\n;|&]*(--password|--encrypt|(?<=\\s)-[a-zA-Z]*[eP])"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "(?:^|[\\s;|&(/])(7z|7za|rar)\\s[^\\n;|&]*(?<=\\s)-h?p\\S"
     },
     {
      "field": "cmdline",
@@ -1641,7 +1646,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(shutdown|reboot|poweroff|halt)\\b"
+     "value": "(?<![\\w.-])(shutdown|reboot|poweroff|halt)(?![\\w.-])"
     },
     {
      "field": "cmdline",
@@ -1971,12 +1976,12 @@
     {
      "field": "ancestry",
      "op": "regex",
-     "value": "\\b(httpd|nginx|apache2|tomcat|java|node|deno|bun|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|cwpsrv|cwp-php\\w*|postgres|mysqld|redis-server)\\b"
+     "value": "^(?:.*\\b(httpd|nginx|apache2|tomcat|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|cwpsrv|cwp-php\\w*|postgres|mysqld|redis-server)\\b|(?!.*(?:^|> )(?:login|sshd(-session)?|su|sudo|Terminal|iTerm2?|Warp|ghostty|kitty|alacritty|wezterm-gui|gnome-terminal[\\w-]*|konsole|xterm|tmux|screen|Code|code|Electron|Cursor|cursor|Windsurf|Zed|zed|Xcode|idea|pycharm|webstorm|goland|Claude|claude|ChatGPT|Codex|codex|gemini|opencode|aider|copilot|ollama)(?=[ :]|$)).*(?:^|> )(?:java|node|deno|bun)(?= >|$))"
     },
     {
      "field": "label",
      "op": "regex",
-     "value": "^(sh|bash|zsh|dash|ksh|python3?(\\.\\d+)?|perl|ruby|php|node|curl|wget|nc|ncat|socat)$"
+     "value": "^(sh|bash|zsh|dash|ksh|python3?(\\.\\d+)?|perl|ruby|php|curl|wget|nc|ncat|socat)$"
     }
    ],
    "description": "A shell or interpreter spawned by an internet-facing service (web server, app server, database). This is the signature of a webshell or successful remote code execution against that service, and is one of the highest-fidelity detections in existence \u2014 those daemons should never spawn shells. Covers the PHP web-worker set (php-fpm, php-cgi, FrankenPHP, LiteSpeed, and mod_php via apache), so a PHP2Shell (CVE-2026-109618 / CVE-2026-109619) RCE that lands a shell is caught here. The Node runtime family (node, deno, bun) is covered too, so a Node2Shell (CVE-2026-111497) or any Node app RCE that spawns a shell is caught the same way. The nginx and Apache worker names are in the ancestry set as well, so an HTTP2ROOT / NGINX2Root HTTP/2 RCE (CVE-2026-123007 / CVE-2026-123633 in nginx, CVE-2026-119618 in Apache mod_http2) that drops the attacker into a worker-level shell is caught here too.",
@@ -2131,7 +2136,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh|/etc/(shadow|sudoers)|\\.ssh/id_|systemctl\\s+(enable|start)|\\bsudo\\s+)"
+     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_[a-z0-9_]+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?systemctl\\s+(\\S+\\s+)*?(enable|start|link)\\b)"
     }
    ],
    "description": "An AI coding agent (Claude Code, Codex, Cursor, aider, Cline, \u2026) whose child process performs a high-risk action \u2014 piping a download into a shell, reading /etc/shadow or SSH private keys, or escalating. These agents execute shell commands with the user's full privileges, so a prompt-injected or hijacked agent is remote code execution that otherwise looks exactly like normal developer activity. Scoped to dangerous actions so ordinary agent work (builds, installs, tests) stays quiet.",
@@ -2424,7 +2429,7 @@
     {
      "field": "path",
      "op": "regex",
-     "value": "(/etc/(cron\\.[a-z]+|cron\\.d|crontab)|/var/spool/cron/|/etc/systemd/system/|/lib/systemd/system/|/home/[^/]+/\\.config/systemd/|/etc/init\\.d/|/etc/rc\\.local)"
+     "value": "^(/etc/(cron\\.[a-z]+|crontab)|/var/spool/cron/|/etc/systemd/system/|(/usr)?/lib/systemd/system/|/home/[^/]+/\\.config/systemd/|/root/\\.config/systemd/|/etc/init\\.d/|/etc/rc\\.local)"
     }
    ],
    "depth_override": 3,

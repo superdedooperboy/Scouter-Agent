@@ -4,6 +4,53 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [1.18.4] — Unreleased
+
+Fewer alerts about everyday activity. On a developer's Mac, five days of real alerts went from 4,053 to about 70 when
+replayed through this version. Each exclusion below is tested next to the attack it resembles, which still alerts.
+
+### Changed (both agents)
+
+- **Many new files in one folder are one alert.** Copying a project into `/tmp` or Downloads raised one alert per
+  script. From the fourth file in a folder in a day, they share one that lists them. A file with a threat-intel or
+  VirusTotal match, or a double extension, always keeps its own. If you close that alert, files that arrive later start a
+  new one.
+- **Text inside a script is no longer read as a command.** Rules used to match words in a file being written or in
+  Python code. They still see it when a shell runs it.
+- **"AI coding agent performing a high-risk action"** now fires on `sudo` and `launchctl` / `systemctl` themselves, not
+  on the words in a longer command, such as `ssh host "sudo …"`. Alone, it stays medium.
+- **"Shell spawned by an internet-facing service"** no longer fires under an editor, a terminal or an AI coding agent
+  that runs on Node or Java. Servers are still covered.
+- **An AI agent's new, unnamed addresses** are one alert per agent per day. Automatic response no longer blocks an
+  address only because it is new: It takes a denied destination, a threat-intel match or a new agent identity.
+- **The encrypted-archive rule** matched any file name ending in `.zip`. It now needs the program, and also catches
+  `zip -er`.
+- **Closing an alert as benign lasts through app updates.** It was tied to the exact path, so every new version of
+  Chrome or Claude reopened it. A version number in the path no longer counts. Suppressions you create from an alert
+  match any version too. Existing suppressions are unchanged.
+
+### Changed (macOS agent)
+
+- **A program running under another name** is no longer flagged when the name leads back to the same file, or when its
+  developer is registered with Apple. Programs that had already exited were missing that check.
+- **Launch-item alerts** cover only the folders macOS loads from, not a folder called `LaunchAgents` in a project.
+
+### Changed (Linux agent)
+
+- **systemd, udev and Ubuntu's automatic updates** no longer raise alerts on an untouched system.
+
+### Fixed
+
+- **Many packaged programs weren't checked for changes on Debian and Ubuntu.** `/bin` and `/lib` are links into `/usr`
+  there, and Scouter didn't connect the two names. On Ubuntu 22.04 that was 313 of 1,172 programs, `bash` among them:
+  They were shown as not from any package, and a modified one wasn't reported. Programs installed or upgraded while
+  Scouter runs are now recognized too. (Linux)
+- Closing alerts in bulk left them counted as open in the metrics and in the noisy-detections view. Earlier ones are
+  corrected at the first start.
+- A certificate that only claims to be from Apple or an Apple-registered developer is no longer believed. (macOS)
+- Rules with nested AND / OR groups never matched on Linux.
+- `systemd` units in `/root/.config/systemd` count as persistence. (Linux)
+
 ## [1.18.3] — 2026-12-17
 
 Coverage for **Dirty Wrap** (CVE-2026-145930), a Linux kernel bug with a published exploit that makes any local user

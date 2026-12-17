@@ -53,6 +53,7 @@ import errno
 import grp
 import pwd
 import getpass
+import functools
 import hashlib
 import http.client
 import hmac
@@ -116,7 +117,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. mac-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.18.3"
+__version__ = "1.18.4"
 AGENT_PLATFORM = "macOS"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Mac Scouter"
@@ -144,6 +145,9 @@ SYSTEM_PREFIXES = (
     "/System/", "/usr/lib/", "/usr/libexec/", "/usr/bin/", "/usr/sbin/",
     "/bin/", "/sbin/", "/Applications/",
 )
+
+# Sealed by macOS itself: what runs from here is assumed Apple-signed.
+CORE_OS_PATHS = ("/System/", "/usr/lib/", "/usr/libexec/", "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/")
 
 INTERPRETERS = {
     "bash", "sh", "zsh", "dash", "ksh", "tcsh", "csh",
@@ -700,6 +704,10 @@ def _c(field, op, value):
     return {"field": field, "op": op, "value": value}
 def _group(match, conds):
     return {"match": match, "conditions": conds}
+# What a person or an AI coding agent works from, in an ancestry: a terminal, a login, an editor, the agent itself.
+_WORKED_FROM = (r"(?:^|> )(?:login|sshd(-session)?|su|sudo|Terminal|iTerm2?|Warp|ghostty|kitty|alacritty|wezterm-gui|"
+                r"gnome-terminal[\w-]*|konsole|xterm|tmux|screen|Code|code|Electron|Cursor|cursor|Windsurf|Zed|zed|Xcode|idea|"
+                r"pycharm|webstorm|goland|Claude|claude|ChatGPT|Codex|codex|gemini|opencode|aider|copilot|ollama)(?=[ :]|$)")
 # ASN/org name tokens (matched case-insensitively against a peer's owning org via geo enrichment).
 _VPN_PROVIDER_ORGS = ("mullvad", "protonvpn", "nordvpn", "tefincom", "expressvpn",
                       "private internet access", "windscribe", "surfshark", "cyberghost",
@@ -739,7 +747,9 @@ BUILTIN_RULES = [
     _b("b-la-updater-masq", "LaunchAgent posing as a software updater runs from Application Support",
        "high", "T1543.001",
        [_c("label", "regex", r"(?i)(keystone|googleupdate|软件更新|update(r|check)?)\b"),
-        _c("program", "icontains", "/Library/Application Support/")], match="all", nt="job",
+        _c("program", "icontains", "/Library/Application Support/"),
+        # Google's own updater lives there too, signed. An impostor isn't signed by an Apple-registered developer.
+        _c("signature.category", "regex", r"^(?!(apple|developer-id)$)")], match="all", nt="job",
        depth_override=3),
     _b("b-la-hidden-support", "Persistence running from a hidden Application Support directory",
        "high", "T1564.001",
@@ -863,9 +873,9 @@ BUILTIN_RULES = [
     _b("b-sniff", "Network packet sniffing", "medium", "T1040",
        [_c("label", "eq", "tcpdump"), _c("label", "eq", "tshark"), _c("cmdline", "regex", r"/dev/bpf")]),
     _b("b-secsw-disco", "Security-software discovery", "low", "T1518.001",
-       [_c("cmdline", "regex", r"(?i)\b(ps|pgrep|grep|mdfind|find|ls|cat)\b[^\n]*"
+       [_c("cmdline", "regex", r"(?i)\b(ps|pgrep|grep|mdfind|find|ls|cat)\b[^\n;&]*"
                                r"(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\s?snitch|littlesnitch|"
-                               r"sentinel|sophos|eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)")]),
+                               r"sentinel|sophos|(?<![a-z])eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)")]),
     _b("b-vm-disco", "Virtualization / sandbox detection", "low", "T1497.001",
        [_c("cmdline", "regex", r"(?i)(ioreg|system_profiler|sysctl)\b[^\n]*(VirtualBox|VMware|Parallels|QEMU|hypervisor)")]),
     # ---- Privilege / account manipulation ----
@@ -905,7 +915,7 @@ BUILTIN_RULES = [
     _b("b-dyld-inject", "Dylib injection via DYLD_INSERT_LIBRARIES", "high", "T1574.006",
        [_c("cmdline", "regex", r"\bDYLD_INSERT_LIBRARIES\s*=")]),
     _b("b-compile-drop", "Compile-after-delivery from a temp/staging path", "low", "T1027.004",
-       [_c("cmdline", "regex", r"\b(gcc|clang|cc|g\+\+|clang\+\+)\b[^\n]*(-o\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
+       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:\S*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s[^\n;|&]*(-o\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
         _c("cmdline", "regex", r"\bgo\s+run\b[^\n]*(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)")]),
     _b("b-upx", "UPX-packed binary", "low", "T1027.002",
        [_c("label", "eq", "upx"), _c("cmdline", "regex", r"\bupx\b\s+(-|--)")]),
@@ -929,7 +939,7 @@ BUILTIN_RULES = [
        [_c("cmdline", "regex", r"networksetup\s+-set(web|secureweb|socksfirewall)proxy\b")]),
     # ---- Collection / staging ----
     _b("b-archive-enc", "Collected data archived + encrypted (staging)", "medium", "T1560.001",
-       [_c("cmdline", "regex", r"\bzip\b[^\n]*(--password|\s-P\s|\s-e\b)"),
+       [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s[^\n;|&]*(--password|--encrypt|(?<=\s)-[a-zA-Z]*[eP])"),
         _c("cmdline", "regex", r"\bgpg\b[^\n]*(--symmetric|\s-c\b)[^\n]*(tar|zip|\.gz|\.tar)"),
         _c("cmdline", "regex", r"\btar\b[^\n]*\|[^\n]*\b(openssl|gpg)\b")]),
     _b("b-browser-creds", "Browser saved-credential store access", "medium", "T1555.003",
@@ -976,9 +986,12 @@ BUILTIN_RULES = [
     _b("b-lin-doc-shell", "Shell spawned by a browser or document app", "high", "T1203",
        [_c("ancestry", "regex", r"(Safari|Google Chrome|Firefox|Microsoft Edge|Brave Browser|Opera|Preview|Mail|Microsoft Word|Microsoft Excel|Microsoft PowerPoint|Adobe Acrobat|Slack|Discord|zoom\.us)"),
         _c("label", "regex", r"^(sh|bash|zsh|dash|ksh|python3?(\.\d+)?|perl|ruby|php|osascript|node|curl|wget|nc|ncat|socat)$")], match="all"),
+    # java, node, deno and bun are also what build tools, editors and AI coding agents run on, so they count as a
+    # server only with nothing a person works from above them. node starting node is its own worker, not a shell.
     _b("b-lin-server-shell", "Shell spawned by an internet-facing service (possible webshell/RCE)", "critical", "T1505.003",
-       [_c("ancestry", "regex", r"(httpd|nginx|apache2?|tomcat|java|node|deno|bun|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|postgres|mysqld)"),
-        _c("label", "regex", r"^(sh|bash|zsh|dash|ksh|python3?(\.\d+)?|perl|ruby|php|osascript|node|curl|wget|nc|ncat|socat)$")], match="all"),
+       [_c("ancestry", "regex", r"^(?:.*(httpd|nginx|apache2?|tomcat|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|postgres|mysqld)"
+                                r"|(?!.*" + _WORKED_FROM + r").*(?:^|> )(?:java|node|deno|bun)(?= >|$))"),
+        _c("label", "regex", r"^(sh|bash|zsh|dash|ksh|python3?(\.\d+)?|perl|ruby|php|osascript|curl|wget|nc|ncat|socat)$")], match="all"),
     _b("b-exiftool-shell", "Shell spawned by ExifTool (metadata-parser exploitation)", "critical", "T1203",
        [_c("ancestry", "regex", r"\bexiftool\b"),
         _c("label", "regex", r"^(sh|bash|zsh|dash|ksh|python3?(\.\d+)?|perl|ruby|php|osascript|node|curl|wget|nc|ncat|socat)$")], match="all"),
@@ -993,9 +1006,13 @@ BUILTIN_RULES = [
        [_c("cmdline", "regex", r"(discord(app)?\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services|pastebin\.com/raw|gist\.githubusercontent\.com|raw\.githubusercontent\.com/[^ ]*\.(sh|ps1|py)|transfer\.sh|0x0\.st|termbin\.com|webhook\.site)")]),
     _b("b-c2-doh", "DNS-over-HTTPS resolver used from the command line", "medium", "T1071.004",
        [_c("cmdline", "regex", r"(dns\.google/dns-query|cloudflare-dns\.com/dns-query|doh\.opendns\.com|dns\.quad9\.net/dns-query|/dns-query\?)")]),
+    # sudo and launchctl only as the program itself: the word further along a command line is also how an agent runs
+    # something on another machine (ssh host "sudo …") or writes about it. Run here, they are their own process.
     _b("b-ai-agent-risky", "AI coding agent performing a high-risk action", "medium", "T1059",
        [_c("ancestry", "regex", r"\b(claude|codex|cursor|aider|windsurf|cline|ollama|copilot|opencode|gemini-cli)\b"),
-        _c("cmdline", "regex", r"((curl|wget)[^|]*\|\s*(ba|z)?sh|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh|/etc/(shadow|sudoers)|\.ssh/id_|launchctl\s+(load|bootstrap)|\bsudo\s+)")], match="all"),
+        _c("cmdline", "regex", r"((curl|wget)[^|]*\|\s*(ba|z)?sh\b|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh\b"
+                               r"|/etc/(shadow|sudoers)|\.ssh/id_[a-z0-9_]+(?![\w.]*\.pub)"
+                               r"|^(\S*/)?sudo\s|^(\S*/)?launchctl\s+(\S+\s+)*?(load|bootstrap|submit)\b)")], match="all"),
     _b("b-ai-mcp-tamper", "AI tool/MCP configuration modified from the command line", "medium", "T1195.002",
        [_c("cmdline", "regex", r"(mcp\.json|claude_desktop_config\.json|\.mcp\.json|mcp_settings\.json)"),
         _c("cmdline", "regex", r"(>>?|\btee\b|\bcp\b|\bmv\b|sed\s+-i|curl[^|]*-o\b|\bpython3?\b)")], match="all"),
@@ -1055,7 +1072,7 @@ BUILTIN_RULES = [
     # ---- Independent SECOND paths: the same techniques observed by the real-time FILE sensor
     # ---- instead of a command line. Rewording the command does not evade these.
     _b("b-file-persist-write", "Persistence file created or replaced", "high", "T1543.001",
-       [_c("event", "in", ["create", "rename"]), _c("path", "regex", r"(/Library/Launch(Agents|Daemons)/|/Users/[^/]+/Library/Launch(Agents|Daemons)/|/etc/(cron|periodic)|/var/at/|/etc/rc\.common|/Library/StartupItems/)")], match="all", nt="file", depth_override=3),
+       [_c("event", "in", ["create", "rename"]), _c("path", "regex", r"^(/System/Volumes/Data|/Volumes/[^/]+)?((/System)?/Library/(Launch(Agents|Daemons)|StartupItems)/|(/Users/[^/]+|(/private)?/var/root)/Library/Launch(Agents|Daemons)/|(/private)?/etc/(cron|periodic|rc\.common)|(/private)?/var/at/)")], match="all", nt="file", depth_override=3),
     _b("b-file-shellrc-write", "Shell startup file created or replaced", "high", "T1546.004",
        [_c("event", "in", ["create", "rename"]), _c("path", "regex", r"/\.(bashrc|bash_profile|zshrc|zshenv|zprofile|profile|bash_login)$|/etc/(profile|zshenv|bashrc)$|/etc/profile\.d/")], match="all", nt="file", depth_override=3),
     _b("b-file-authkeys-write", "SSH authorized_keys created or replaced", "high", "T1098.004",
@@ -3103,7 +3120,14 @@ class SignatureChecker:
             detail = m.group(1).strip() if m else "signed"
 
         # Verify integrity (catches tampered/invalid signatures).
-        vrc, _, verr = run(["codesign", "--verify", "--no-strict", path], timeout=6)
+        # For one that names Apple, also that Apple really issued it: anyone can put these words in a certificate.
+        apple = category in ("apple", "developer-id")
+        vrc = run(["codesign", "--verify", "--no-strict"] + (["-R=anchor apple generic"] if apple else [])
+                  + [path], timeout=6)[0]
+        if apple and vrc != 0:
+            vrc = run(["codesign", "--verify", "--no-strict", path], timeout=6)[0]
+            if vrc == 0:
+                category, detail = "signed", "signed, but not by Apple or an Apple-registered developer"
         if category not in ("unsigned", "missing") and vrc != 0:
             category, trusted, detail = "invalid", False, "signature failed verification"
 
@@ -7510,6 +7534,8 @@ class FileScanner:
         self.lock = threading.Lock()
         self.known = {}            # path -> (mtime, size)
         self.flagged = {}          # path -> (ts, node) recently-flagged new files (kept ~24h)
+        self.trees = {}            # (folder tree, day) -> [number, the new files seen in it], see open_batch
+        self.is_closed = lambda node_id: False     # main() asks the triage store
         self.baseline_done = False
         self.scanning = False
         self.stats = {"tracked": 0, "new_today": 0, "last_scan": None}
@@ -7577,7 +7603,7 @@ class FileScanner:
         with self.lock:
             self.scanning = True
         now = int(time.time())
-        rows, new_count = [], 0
+        rows, new_count, loose = [], 0, []
         for path, st in self._walk():
             key = (int(st.st_mtime), st.st_size)
             prev = self.known.get(path)
@@ -7593,6 +7619,8 @@ class FileScanner:
                 node = self._evaluate(path, st, hashes)    # score + maybe VT + maybe flag
                 if node:
                     severity = node["severity"]
+                    if is_loose_file(node):
+                        loose.append(node)
             rows.append((path, sha, (hashes or {}).get("md5"), st.st_size, int(st.st_mtime),
                          signed, 1 if baseline else 0, severity, now, now))
             if len(rows) >= 500:
@@ -7600,11 +7628,46 @@ class FileScanner:
                 rows = []
         if rows:
             self.history.record_files(rows)
+        self._group_new_files(loose, now)
         with self.lock:
             self.scanning = False
             self.stats = {"tracked": len(self.known),
                           "new_today": self.stats.get("new_today", 0) + new_count,
                           "last_scan": now, "baseline_done": self.baseline_done}
+
+    def _group_new_files(self, loose, now):
+        """Unpacking an archive or cloning a project puts hundreds of scripts in one folder, and each was an alert
+        of its own. From the NEW_FILE_GROUP_MINth file in a folder tree in a day, they are one alert that lists
+        them. Only files with nothing against them but where they are: one with a threat-intel or VirusTotal
+        match, or a double extension, always keeps its own alert. Every file is still in history either way."""
+        day = time.strftime("%Y%m%d", time.localtime(now))
+        trees = {}
+        for n in loose:
+            trees.setdefault(new_file_tree(n["detail"]["path"]), []).append(n)
+        with self.lock:
+            self.trees = {k: v for k, v in self.trees.items() if k[1] == day}
+            for root, nodes in trees.items():
+                group = self.trees.setdefault((root, day), [1, []])
+                nid = open_batch(group, f"file:new:{root}#{day}", self.is_closed)
+                seen = group[1]
+                seen.extend(n["detail"] for n in nodes)
+                if len(seen) < NEW_FILE_GROUP_MIN:
+                    continue
+                for n in nodes:
+                    self.flagged.pop(n["detail"]["path"], None)
+                top = max(nodes, key=lambda n: n["score"])
+                old = (self.flagged.get(nid) or (0, None))[1]
+                score = max(top["score"], old["score"] if old else 0)
+                self.flagged[nid] = (time.time(), {
+                    "id": nid, "type": "file", "label": os.path.basename(root) or root,
+                    "score": score, "severity": severity_for(score),
+                    "reasons": [reason(f"New executable/script in a suspicious location: {len(seen)} new files under "
+                                       f"{root} today, such as {', '.join(os.path.basename(x['path']) for x in seen[-3:])}",
+                                       "T1059", score)],
+                    "detail": {"path": root, "folder": True, "file_count": len(seen), "mtime": seen[0]["mtime"],
+                               "files": [{"path": x["path"], "sha256": (x["hashes"] or {}).get("sha256")}
+                                         for x in seen[-NEW_FILE_GROUP_LIST:]],
+                               "hashes": {"status": "n/a"}, "vt": None, "ioc": []}})
 
     def _evaluate(self, path, st, hashes):
         """Score a NEW/changed file; VT-check + flag (as a graph node) if warranted."""
@@ -7638,6 +7701,38 @@ class FileScanner:
         with self.lock:
             self.flagged[path] = (time.time(), node)
         return node
+
+
+NEW_FILE_GROUP_MIN = 4       # new files in one folder tree in a day before they share an alert
+NEW_FILE_GROUP_LIST = 60     # the latest ones are listed on it; all of them are in history
+_LOOSE_REASONS = ("New executable/script in a suspicious location", "New executable/script under a hidden path")
+_DROP_FOLDER_RE = re.compile(r"/(?:tmp|downloads|users/shared|dev/shm)/", re.I)
+
+
+def is_loose_file(node):
+    """A new file flagged for where it is and nothing else."""
+    d = node.get("detail") or {}
+    return not d.get("ioc") and all(r.get("text") in _LOOSE_REASONS for r in node.get("reasons") or [])
+
+
+def open_batch(group, base, is_closed):
+    """The id for an alert that keeps growing during the day. `group` is [number, what it lists]. Once the operator
+    closes that alert, whatever comes next starts a new one: a closure only covers what the operator could see."""
+    def name():
+        return base if group[0] == 1 else "%s.%d" % (base, group[0])
+    while is_closed(name()):
+        group[:] = [group[0] + 1, []]
+    return name()
+
+
+def new_file_tree(path):
+    """The folder a new file is grouped under: the first one inside /tmp, Downloads and the like, or that
+    folder itself for a file placed directly in it."""
+    m = _DROP_FOLDER_RE.search(path)
+    if not m:
+        return os.path.dirname(path)
+    first, sep, _ = path[m.end():].partition("/")
+    return path[:m.end()] + first if sep else path[:m.end() - 1]
 
 
 # ---------------------------------------------------------------------------
@@ -15687,6 +15782,8 @@ class AISurfaceCollector:
         # against a previously-seen state — never on the very first scan.
         self.baseline_file = baseline_file
         self.baseline = {"context": {}, "mcp": [], "nhi": [], "access": [], "dest": []}
+        self._new_addrs = {}               # (agent, day) -> [number, unnamed addresses it first reached], see open_batch
+        self.is_closed = lambda node_id: False     # main() asks the triage store
         self.learn_only = True
         self._load_baseline()
 
@@ -15752,8 +15849,18 @@ class AISurfaceCollector:
     def _dest_identity(d):
         """Stable identity for an egress destination: which agent reached which destination (a domain
         where DNS could resolve it, else the IP). A new pair after learn-only is an ai-dest-unapproved
-        finding — keyed on the domain, not the IP, so CDN address rotation does not look like a new dest."""
-        return "%s|%s" % (d.get("agent", ""), d.get("dest", ""))
+        finding — keyed on the domain, not the IP, so CDN address rotation does not look like a new dest. An
+        address DNS couldn't name is keyed on its network (/24, or /48 for IPv6) for the same reason."""
+        return AISurfaceCollector._dest_key("%s|%s" % (d.get("agent", ""), d.get("dest", "")))
+
+    @staticmethod
+    def _dest_key(key):
+        agent, _, dest = key.rpartition("|")
+        try:
+            ip = ipaddress.ip_address(dest)
+        except ValueError:
+            return key
+        return "%s|%s" % (agent, ipaddress.ip_network((dest, 24 if ip.version == 4 else 48), strict=False))
 
     @staticmethod
     def _mcp_target(r):
@@ -16367,7 +16474,7 @@ class AISurfaceCollector:
         base_mcp = set(self.baseline.get("mcp", []))
         base_nhi = set(self.baseline.get("nhi", []))
         base_access = set(self.baseline.get("access", []))
-        base_dest = set(self.baseline.get("dest", []))
+        base_dest = {self._dest_key(k) for k in self.baseline.get("dest", [])}   # older ones hold full addresses
         homes = home_dirs()
         unseen = set(homes) - set(self.baseline.get("homes") or homes)
 
@@ -16687,13 +16794,13 @@ class AISurfaceCollector:
             denied = (verdict == "denied")
             escalate = denied or new_identity_window
             score = 70 if escalate else 45
-            dtype = "domain" if d["kind"] == "domain" else "IP address"
+            dtype = "a domain" if d["kind"] == "domain" else "an address"
             n = self._finding(
                 "ai-access", f"dest-unapproved:{d['agent']}:{d['dest']}".replace(" ", "_"),
                 f"AI agent reached a {'denied' if denied else 'new'} destination: {d['agent']} → {d['dest']}",
                 score, "T1071",
                 f"The process {d['agent']} (in an AI agent's lineage) connected to {d['dest']} "
-                f"({d['raddr']}:{d['rport']}) — a {dtype} that is not a known LLM provider." + (
+                f"({d['raddr']}:{d['rport']}) — {dtype} that is not a known LLM provider." + (
                     " It is on the DENIED-destination policy for this agent." if denied else
                     (" It had not been reached before this baseline. A new agent identity also appeared in "
                      "this window; a new identity reaching a new destination is the strongest "
@@ -16703,6 +16810,20 @@ class AISurfaceCollector:
                  "dest": d["dest"], "dest_kind": d["kind"], "raddr": d["raddr"], "rport": d["rport"],
                  "correlated_new_identity": (new_identity_window and not denied),
                  "policy": verdict})
+            if d["kind"] == "ip" and not denied and not new_identity_window:
+                # An address DNS couldn't name says little by itself, and an agent that browses meets new ones
+                # all day: one alert per agent per day, listing them. A more serious one keeps its own.
+                day = time.strftime("%Y%m%d")
+                self._new_addrs = {k: v for k, v in self._new_addrs.items() if k[1] == day}
+                group = self._new_addrs.setdefault((d["agent"], day), [1, []])
+                n["id"] = open_batch(group, f"ai:dest-unapproved:{d['agent']}:{day}".replace(" ", "_"), self.is_closed)
+                seen = group[1]
+                if d["raddr"] not in seen:
+                    seen.append(d["raddr"])
+                if len(seen) > 1:
+                    n["label"] = f"AI agent reached new destinations: {d['agent']} → {len(seen)} addresses"
+                    n["reasons"][0]["text"] += " New addresses today: " + ", ".join(seen[-20:]) + "."
+                n["detail"]["addresses"] = seen[-60:]
             items[n["id"]] = n
 
         # -- (1.18) offensive skills, sub-agents and prompt profiles installed into a coding agent. A known
@@ -17671,6 +17792,10 @@ ESF_INTERESTING_EXTS = (".command", ".sh", ".bash", ".zsh", ".py", ".pl", ".rb",
                         ".jar", ".plist", ".dylib", ".so", ".scpt", ".osascript", ".app")
 
 
+LAUNCH_ITEM_RE = re.compile(r"(?:/System/Volumes/Data|/Volumes/[^/]+)?(?:(?:/System)?/Library/(?:LaunchAgents|LaunchDaemons"
+                            r"|StartupItems)/|(?:/Users/[^/]+|(?:/private)?/var/root)/Library/LaunchAgents/)")
+
+
 class ESFCollector:
     """Streams live Endpoint Security events via Apple's built-in `eslogger` (macOS 13+, root only)
     and closes the gap that a periodic `ps`/FIM poll can't: a process that execs and exits between
@@ -17887,6 +18012,8 @@ class ESFCollector:
             self.counts["exec"] += 1
             if pid is not None:
                 self.live[pid] = {"exe": exe, "cmdline": cmdline, "ppid": ppid, "uid": uid,
+                                  "argv0": hide_secrets(args[0]) if isinstance(args, list) and args
+                                  and isinstance(args[0], str) else None,
                                   "signing_id": signing_id, "platform": platform_bin, "start": now}
                 self.live.move_to_end(pid)
                 while len(self.live) > ESF_LIVE_CAP:
@@ -17936,7 +18063,7 @@ class ESFCollector:
         exe, cmdline = info.get("exe") or "", info.get("cmdline") or ""
         name = os.path.basename(exe) if exe else (cmdline.split()[0] if cmdline else str(pid))
         sig = {"category": "unknown", "trusted": True, "detail": "captured post-exit (ESF)"}
-        p = {"exe": exe, "cmdline": cmdline, "argv": cmdline.split()}
+        p = {"exe": exe, "cmdline": cmdline, "argv": cmdline.split(), "argv0": info.get("argv0")}
         score, reasons = score_process(p, sig, self.homes, [])
         node = {
             "id": f"exec:{pid}:{int(info['start'] * 1000)}", "type": "process", "label": name,
@@ -17952,14 +18079,43 @@ class ESFCollector:
         # detection would (tested on a copy so the authoritative single pass runs later in the
         # builder without duplicated reasons).
         if node["severity"] != "info":
+            if any(r["text"].startswith(NAME_DIFFERS[:14]) for r in reasons) and exe.startswith("/"):
+                node["detail"]["name_unchecked"] = True    # the signature can excuse it: settle_names
             return node
+        return node if self._rule_fires(node) else None
+
+    @staticmethod
+    def _rule_fires(node):
         probe = {"type": "process", "severity": "info", "score": 0, "reasons": [],
-                 "detail": dict(node["detail"]), "label": name}
+                 "detail": dict(node["detail"]), "label": node["label"]}
         try:
             apply_node_rules(probe, list(BUILTIN_RULES))
         except Exception:  # noqa: BLE001
             pass
-        return node if probe.get("severity") != "info" else None
+        return probe.get("severity") != "info"
+
+    def settle_names(self, sig_checker):
+        """A program that has already exited is captured without its signature, so one that runs under another
+        name as a matter of course (Chrome's helpers, an updater, a tool built into an app) couldn't be told
+        from one hiding its name. Look the signature up here, off the event stream: a name on a Developer ID
+        program isn't a finding, the same as for a running one. Everything else about the node stands. A
+        system program under a made-up name keeps its finding."""
+        with self.lock:
+            todo = [(k, v[1]) for k, v in self.flagged_exec.items() if v[1]["detail"].get("name_unchecked")]
+        if not todo or not sig_checker or not sig_checker.enabled:
+            return
+        sigs = sig_checker.check_many(sorted({n["detail"]["exe"] for _, n in todo
+                                              if not n["detail"]["exe"].startswith(CORE_OS_PATHS)}))
+        for key, n in todo:
+            n["detail"].pop("name_unchecked", None)
+            if (sigs.get(n["detail"]["exe"]) or {}).get("category") not in ("apple", "developer-id"):
+                continue
+            n["reasons"] = [r for r in n["reasons"] if not r["text"].startswith(NAME_DIFFERS[:14])]
+            n["score"] = min(sum(r["weight"] for r in n["reasons"]), 100)
+            n["severity"] = severity_for(n["score"])
+            if n["severity"] == "info" and not self._rule_fires(n):
+                with self.lock:
+                    self.flagged_exec.pop(key, None)
 
     def _on_file(self, kind, path, msg):
         if not path or not self._watched(path):
@@ -17984,9 +18140,10 @@ class ESFCollector:
             self.counts["flagged_file"] += 1
             self.flagged_file[node["id"]] = (now, node)
 
-    @staticmethod
-    def _is_launch_item(path):
-        return "LaunchAgents" in path or "LaunchDaemons" in path or "StartupItems" in path
+    def _is_launch_item(self, path):
+        # only the folders launchd loads from: a project, a package being built or a test can hold a folder
+        # by that name anywhere, and nothing in it ever starts
+        return bool(LAUNCH_ITEM_RE.match(path)) or any(path.startswith(h + "/Library/LaunchAgents/") for h in self.homes)
 
     def _watched(self, path):
         # Focus the real-time file stream on high-signal loci only. A launch item or SSH key is
@@ -18959,11 +19116,112 @@ def apply_decoded_detections(node, rules):
         det.pop("rule_hits", None)
     return matched
 
+# >>> command text for rules (shared: byte-identical in both agents, tests/test_noise.py enforces it)
+# A shell's command line carries the whole text of any here-document in it. That text is usually a file being
+# written or a script in another language, so a rule looking for "curl … | sh" matched source code and notes.
+# Rules see the command line without it, except where the text is itself run by a shell, or is run later in the
+# same command. Python, Node and the like start real programs of their own, and those are seen as processes.
+_HEREDOC_RE = re.compile(r"<<-?[ \t]*['\"\\]{0,12}([A-Za-z_]\w{0,63})['\"\\]{0,12}(?!\w)")
+_FIRST_WORD_RE = re.compile(r"[ \t]*([A-Za-z_]\w{0,63})(?![\w.])")
+# "bash -c cat > f <<EOF": The shell around the command isn't what reads the text
+_SHELL_C_RE = re.compile(r"^\s*(?:sudo\s+)?(?:/[\w./-]{0,200})?(?:ba|z|da|k)?sh\s+(?:-\w+\s+){0,5}-\w{0,10}c\s+")
+_HEREDOC_MAX = 40                  # more of them than this, or a longer command line, and rules see all of it
+_HEREDOC_MAX_CHARS = 256 * 1024
+_HEREDOC_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "tcsh", "csh", "ssh", "eval", "source", ".",
+                   "osascript", "at", "batch", "crontab", "xargs", "parallel"}
+_HEREDOC_WRITERS = {"cat", "tee"}
+_HEREDOC_CODE = {"python", "python2", "python3", "node", "deno", "bun", "perl", "ruby", "php"}
+_HEREDOC_SOCKET_RE = re.compile(r"socket|/dev/tcp|net\.connect|fsockopen", re.I)
+_HEREDOC_SPAWN_RE = re.compile(r"dup2|subprocess|popen|pty\.|child_process|execv?e?\b|os\.system|/bin/(?:ba|z|da)?sh", re.I)
+# files something else starts: cron, launch items, units, shell startup files
+_HEREDOC_STARTED_RE = re.compile(r"^/etc/|/cron|/Launch(?:Agents|Daemons)/|/systemd/|/autostart/|\.(?:z|ba)?sh(?:rc|env|_profile|_login)$"
+                                 r"|\.z?profile$|/\.ssh/")
+_COMMAND_WORD_RE = re.compile(r"[^\s;|&()'\"]+")
+
+
+def _heredoc_is_text(before, after_tag, body, rest):
+    """True when a here-document's text is only data: written to a file this command doesn't go on to run, or
+    read by another language's interpreter (unless it opens a socket and starts a program, a reverse shell)."""
+    line = _SHELL_C_RE.sub("", re.split(r"[;|&(]", before)[-1])
+    words = [os.path.basename(w) for w in _COMMAND_WORD_RE.findall(line)]
+    names = {re.sub(r"\d+(\.\d+)*$", "", w) or w for w in words} | set(words)
+    piped = {os.path.basename(w) for w in _COMMAND_WORD_RE.findall(after_tag)}
+    if (names | piped) & _HEREDOC_SHELLS:
+        return False
+    reverse_shell = _HEREDOC_SOCKET_RE.search(body) and _HEREDOC_SPAWN_RE.search(body)
+    if names & _HEREDOC_CODE:
+        return not reverse_shell
+    if names & _HEREDOC_WRITERS:
+        out = re.findall(r">{1,2}\s*([^\s;|&<>]+)", line + " " + after_tag)
+        if "tee" in names | piped:
+            out += [w for w in _COMMAND_WORD_RE.findall(line.rpartition("tee")[2] + " " + after_tag) if "/" in w or "." in w]
+        if any(_HEREDOC_STARTED_RE.search(f.strip("'\"")) for f in out):
+            return False
+        files = {os.path.basename(f.strip("'\"")) for f in out} - {""}
+        return bool(files) and not any(_runs_file(f, rest, reverse_shell) for f in files)
+    return False
+
+
+def _runs_file(name, rest, reverse_shell):
+    """Whether the rest of the command may hand the file `name` to a shell or start it directly."""
+    for n, m in enumerate(re.finditer(re.escape(name) + r"(?![\w.-])", rest)):
+        if n >= 50:
+            return True
+        seg = re.split(r"[\n;|&()]", rest[max(0, m.end() - 1000):m.end()])[-1]
+        words = [os.path.basename(w) for w in _COMMAND_WORD_RE.findall(seg)]
+        langs = {re.sub(r"\d+(\.\d+)*$", "", w) for w in words[:-1]}
+        if langs & _HEREDOC_SHELLS or langs & {"chmod", "cp", "mv", "ln", "install"} or not langs - {"sudo", "env", "nohup", "exec", "time", "command"}:
+            return True
+        if langs & _HEREDOC_CODE and reverse_shell:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=512)
+def command_text(cmdline):
+    """`cmdline` without the here-document text that isn't run as a command. See above."""
+    if "<<" not in cmdline or len(cmdline) > _HEREDOC_MAX_CHARS or cmdline.count("<<") > _HEREDOC_MAX:
+        return cmdline
+    lines = cmdline.replace("\\012", "\n").split("\n")     # ps prints a newline inside an argument as \012
+    ends = {}                                              # first word of a line -> the lines that start with it
+    for i, line in enumerate(lines):
+        m = _FIRST_WORD_RE.match(line)
+        if m:
+            ends.setdefault(m.group(1), []).append(i)
+    out, i, cut = [], 0, False
+    while i < len(lines):
+        out.append(lines[i])
+        m = _HEREDOC_RE.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        stop = next((n for n in ends.get(m.group(1), ()) if n > i), len(lines))
+        body = lines[i + 1:stop]
+        if _heredoc_is_text(lines[i][:m.start()], lines[i][m.end():], "\n".join(body), "\n".join(lines[stop:])):
+            cut = True
+        else:
+            out += body
+        i = stop if stop > i else i + 1
+    return "\n".join(out) if cut else cmdline
+
+
+def _rule_view(node):
+    """The node as rules see it: its command line without here-document text that isn't run."""
+    d = node.get("detail") or {}
+    raw = d.get("cmdline")
+    if not isinstance(raw, str) or "<<" not in raw:
+        return node
+    cmd = command_text(raw)
+    return node if cmd is raw else dict(node, detail=dict(d, cmdline=cmd))
+# <<< command text for rules
+
+
 def apply_node_rules(node, rules):
     """Floor severity + append reasons for every node rule that matches. Returns # matched.
     De-duplicates: a rule that matches a long-lived node on every snapshot must NOT append a fresh
     reason + rule_hit each time (that grew some alerts to 100s of duplicate entries / 255 KB)."""
-    hits = [r for r in rules if r.get("enabled", True) and rule_node_matches(r, node)]
+    view = _rule_view(node)
+    hits = [r for r in rules if r.get("enabled", True) and rule_node_matches(r, view)]
     rule_hits = node.setdefault("detail", {}).setdefault("rule_hits", [])
     seen_hits = {h.get("id") for h in rule_hits}
     reasons = node.setdefault("reasons", [])
@@ -20001,6 +20259,29 @@ def resurface_low_signal(nodes, triage, incident_store,
     return resurfaced
 
 
+_VERSION_DIR_RE = re.compile(r"/v?\d+(?:\.\d+)+[^/]*(?:/[0-9a-f]{8,40})?(?=/)")
+_TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/var/folders/", "/private/var/folders/",
+                  "/dev/shm/", "/Volumes/", "/Users/Shared/")
+
+
+def unversioned_path(path):
+    """`path` with a version folder (and a build-id folder right after it) replaced by "*", so an app that
+    updates itself into …/Versions/158.0.1/… is still the app that was closed as benign. Not in temp folders."""
+    if not path or path.startswith(_TEMP_PREFIXES) or "/Downloads/" in path:
+        return path
+    return _VERSION_DIR_RE.sub("/*", path)
+
+
+def version_pattern(path):
+    """A regular expression for `path` in any version folder."""
+    out, at = "^", 0
+    for m in _VERSION_DIR_RE.finditer(path):
+        out += re.escape(path[at:m.start()]) + "/" + r"[^/]+/[^/]+" * (m.group().count("/") > 1) \
+            + r"[^/]+" * (m.group().count("/") == 1)
+        at = m.end()
+    return out + re.escape(path[at:]) + "$"
+
+
 def stable_triage_key(ntype, detail, techniques=None):
     """A restart-stable identity for triage. A process/exec node's id is `proc:<pid>` / `exec:<pid>`,
     and pids churn on every restart — so triage keyed by node id alone silently "reopens" a closed
@@ -20010,7 +20291,8 @@ def stable_triage_key(ntype, detail, techniques=None):
       — the *command* is — so key them on exe + cmdline (closing one `bash -c …` won't silence a
       different one).
     - a **real binary**'s identity IS its path, and its args are volatile (pids, tmp paths, session
-      ids differ every launch), so key it on the exe path alone so a relaunch stays closed.
+      ids differ every launch), so key it on the exe path alone so a relaunch stays closed. A version
+      folder in the path doesn't count, so an app's own update doesn't reopen everything closed on it.
     - the signature also includes the **technique set** (`techniques`), so closing a benign finding on
       a binary never silences a *different* finding on that same binary — e.g. closing a benign `grep`
       won't hide a later `grep` that trips the security-software-discovery detection.
@@ -20033,7 +20315,7 @@ def stable_triage_key(ntype, detail, techniques=None):
         digest = side if (side and raw.endswith("…")) else hashlib.sha256(
             raw.encode("utf-8", "replace")).hexdigest()
         cmd = "sha256:" + digest
-    base = (exe + "\x00" + cmd) if (name in INTERPRETERS or name in NET_TOOLS) else (exe or cmd)
+    base = (exe + "\x00" + cmd) if (name in INTERPRETERS or name in NET_TOOLS) else (unversioned_path(exe) or cmd)
     if techniques:
         base += "\x00" + "|".join(sorted(techniques))
     return "psig:" + hashlib.md5(base.encode("utf-8", "replace")).hexdigest()[:16]
@@ -20277,6 +20559,11 @@ class TriageStore:
                 return r
         return {"status": "open"}
 
+    def closed_by_operator(self, node_id):
+        """Not by auto-triage, which closes every low-signal alert and would close the next one too."""
+        r = self.effective(node_id)
+        return r.get("status") == "closed" and r.get("substatus") != AUTO_CLOSE_SUB
+
     def backfill_sigs(self, lookup):
         """Migration + self-heal: (re)compute the silencing signature for Benign/False-Positive
         closures from their recorded finding via `lookup(node_id) -> (ntype, detail, techniques)`
@@ -20504,7 +20791,12 @@ def suggest_suppression_spec(det, label, benign_samples):
         options.append({"field": k,
                         "values": sorted(([{"value": vv, "count": c} for vv, c in vals.items()]),
                                          key=lambda x: -x["count"])[:8]})
-        if len(vals) == 1 and all(k in f for f in allf):     # present + identical across EVERY sample
+        if not all(k in f for f in allf):
+            continue
+        if len({unversioned_path(str(v)) for v in vals}) == 1 and "/*" in unversioned_path(str(next(iter(vals)))):
+            # the same file in one version folder or another: match any version, so it survives an update
+            conds.append({"field": k, "op": "regex", "value": version_pattern(str(next(iter(vals))))})
+        elif len(vals) == 1:                                 # present + identical across EVERY sample
             conds.append({"field": k, "op": "eq", "value": next(iter(vals))})
     spec = {"node_type": ntype or "any", "match": "all", "conditions": conds,
             "name": ("Benign: %s" % (label or det))[:120]}
@@ -20687,6 +20979,36 @@ class AlertLifecycle:
             rec["events"].append(self._ev("status", label, reason or note, auto))
             self.data[nid] = rec
             self._save()
+
+    def on_status_many(self, nids, status, substatus=None, note=None):
+        """on_status for a bulk close: one write for all of them."""
+        save, self._save = self._save, lambda: None
+        try:
+            for nid in nids:
+                self.on_status(nid, status, substatus, note)
+        finally:
+            self._save = save
+        with self.lock:
+            self._save()
+
+    def adopt_closures(self, triage):
+        """Alerts closed in bulk before 1.18.4 were never marked closed here, so they counted as open in the
+        metrics and the noisy-detections view. Take the status, and when it was set, from the triage store."""
+        n = 0
+        with self.lock:
+            for nid, t in triage.items():
+                rec = self.data.get(nid)
+                if not rec or t.get("status") != "closed" or rec.get("status") == "closed":
+                    continue
+                at = int(t.get("ts") or 0) * 1000 or now_ms()
+                rec["status"], rec["closed_ms"] = "closed", rec.get("closed_ms") or at
+                rec["first_status_ms"] = rec.get("first_status_ms") or at
+                if t.get("substatus"):
+                    rec["substatus"] = t["substatus"]
+                n += 1
+            if n:
+                self._save()
+        return n
 
     def on_action(self, nid, action, result, auto=False, reason=None):
         if not nid:
@@ -28404,6 +28726,50 @@ def _in_suspicious_dir(path, homes):
     return False
 
 
+NAME_DIFFERS = "Process name '%s' differs from executable '%s'"
+_SH_RUNS = ("/bin/bash", "/bin/zsh", "/bin/dash")       # what macOS's own /bin/sh starts, still named "sh"
+
+
+def started_as(exe, cmd, argv0=None):
+    """The name a program was started under. Endpoint Security gives it exactly. ps joins all the arguments into
+    one string, so a path with spaces in it is put back together, as far as a file by that name exists."""
+    if argv0:
+        return argv0
+    if exe and (cmd == exe or cmd.startswith(exe + " ")):
+        return exe
+    words = cmd.split()
+    if not words:
+        return ""
+    if words[0].startswith("/") and not os.path.exists(words[0]):
+        path = words[0]
+        for w in words[1:12]:
+            path += " " + w
+            if os.path.isfile(path):
+                return path
+    return words[0]
+
+
+def name_is_expected(exe, cmd, argv0):
+    """True when a name that differs from the executable's leads back to that same file, or ps had no name to
+    give: a link (tar is bsdtar), macOS's /bin/sh, one sealed system program standing in for another, or the
+    "(name)" ps prints for a program that is already gone."""
+    if "/" not in exe and exe[:1] in ("(", "<"):
+        return True
+    if argv0 == cmd.strip() and re.fullmatch(r"\([^/()]+\)", argv0):
+        return True
+    if exe in _SH_RUNS and argv0.lstrip("-") in ("sh", "/bin/sh"):
+        return True
+    if exe.startswith("/System/") and argv0.startswith("/System/"):
+        return True
+    if argv0.startswith("/"):
+        link = argv0
+    elif "/" not in argv0 and exe.startswith("/"):
+        link = os.path.join(os.path.dirname(exe), argv0)
+    else:
+        return False
+    return os.path.exists(link) and os.path.realpath(link) == os.path.realpath(exe)
+
+
 def score_process(p, sig, homes, conns):
     reasons = []
     exe, cmd = p.get("exe", ""), p.get("cmdline", "")
@@ -28425,20 +28791,18 @@ def score_process(p, sig, homes, conns):
     elif cat == "missing":
         reasons.append(reason("Executable path does not exist on disk", "T1070.004", 40))
 
-    # Masquerade: ps 'command' basename vs real executable basename. A validly-signed vendor binary
+    # Masquerade: the name a program was started under vs its real executable. A validly-signed vendor binary
     # that sets its own argv[0] is not masquerading — updaters (GoogleUpdater), Electron/Chrome
     # helpers and multi-call tool launchers do this routinely — so the mismatch is only a signal when
     # the binary is NOT apple/developer-id signed. Renaming to hide (the actual T1036 case) is almost
     # always on an unsigned, ad-hoc or tampered binary, where this still fires.
-    argv0 = cmd.split()[0] if cmd.split() else ""
-    if exe and (cmd == exe or cmd.startswith(exe + " ")):
-        argv0 = exe        # the command line starts with the full path: one containing spaces
-        #                    ("…/Google Chrome Helper (Renderer)") mustn't be cut at the first space
+    argv0 = started_as(exe, cmd, p.get("argv0"))
     cmd_name = os.path.basename(argv0)
-    if (exe and cmd_name and cmd_name != name and not cmd_name.startswith(name)
-            and cat not in ("apple", "developer-id")):
-        reasons.append(reason(f"Process name '{cmd_name}' differs from executable '{name}'",
-                              "T1036", 20))
+    if cmd_name.startswith("-"):
+        cmd_name = cmd_name[1:]                # a login shell: "-zsh"
+    if (exe and cmd_name and cmd_name != name.lstrip("-") and not cmd_name.startswith(name)
+            and cat not in ("apple", "developer-id") and not name_is_expected(exe, cmd, argv0)):
+        reasons.append(reason(NAME_DIFFERS % (cmd_name, name), "T1036", 20))
 
     # Interpreter or net-tool with established outbound connections.
     outbound = [c for c in conns if c.get("raddr") and c.get("state") in ("ESTABLISHED", "")
@@ -28939,7 +29303,7 @@ def recommend_response(n):
     if t == "remote" and d.get("public") and d.get("raddr"):
         return rec("block_ip", {"ip": d["raddr"]},
                    "Cut communication to this address with a reversible blackhole route.")
-    if t in ("file", "download", "ai-context") and d.get("path"):
+    if t in ("file", "download", "ai-context") and d.get("path") and not d.get("folder"):
         return rec("quarantine", {"path": d["path"]},
                    "Move the file to a locked quarantine folder (reversible) rather than deleting it.")
     # An untrusted MCP server (reached over the network, or fetched-and-run on each launch): pull its
@@ -29008,7 +29372,7 @@ def derive_action_target(action_id, node, registry):
     if t == "remote" and d.get("public") and d.get("raddr"):
         return {"ip": d["raddr"]}
     if t in ("file", "download", "ai-context") and d.get("path"):
-        return {"path": d["path"]}
+        return None if d.get("folder") else {"path": d["path"]}   # an alert about a whole folder of new files
     if t == "ai-mcp" and action_id in ("pin_mcp", "unpin_mcp"):
         if not (d.get("path") and d.get("server")):
             return None
@@ -29057,6 +29421,9 @@ def _plan_confidence(node, with_case=True):
         base += 1
     if with_case:
         base += _case_promotion(node)
+    if d.get("finding") == "dest-unapproved" and d.get("policy") != "denied" and node.get("severity") != "high" \
+            and not (d.get("ioc") or vt_mal or d.get("intel_verdict")):
+        base = min(base, 2)        # new isn't bad: agents browse. An address is only cut on policy or intel.
     return max(1, min(4, base))
 
 
@@ -29879,6 +30246,9 @@ def _offensive_lineage(anc):
     return None
 
 
+AI_AGENT_RULE_REASONS = {"Detection: AI coding agent performing a high-risk action"}
+
+
 def correlate_ai_agent_lineage(nodes):
     """Phase 3 — behavioral correlation. Elevate an ALREADY-FLAGGED dangerous action when its process
     ancestry traces back to a catalogued AI coding agent or local LLM runtime.
@@ -29906,7 +30276,9 @@ def correlate_ai_agent_lineage(nodes):
         anc = d.get("ancestry") or ""
         if not anc:
             continue
-        majors = {t.split(".")[0] for t in techniques_of(n.get("reasons"))}
+        # a rule that already asks for an AI agent isn't a second opinion about one
+        majors = {t.split(".")[0] for t in techniques_of([r for r in n.get("reasons") or []
+                                                          if r.get("text") not in AI_AGENT_RULE_REASONS])}
         # (1.15) Offensive framework in the ancestry — checked first, broader danger set, distinct reason.
         fw = _offensive_lineage(anc)
         if fw and (majors & AI_OFFENSIVE_DANGER_TECH):
@@ -31211,13 +31583,11 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
     # Signature checks for all unique executables (processes + jobs). Core OS paths
     # are assumed Apple-signed (skips hundreds of codesign calls); we still check
     # /Applications, user, tmp and other non-core paths where the signal lives.
-    CORE_OS = ("/System/", "/usr/lib/", "/usr/libexec/", "/usr/bin/", "/usr/sbin/",
-               "/bin/", "/sbin/")
     all_exes = {p["exe"] for p in procs.values() if p.get("exe", "").startswith("/")}
     all_exes |= {j["program"] for j in jobs if j.get("program", "").startswith("/")}
     sigs = {p: {"category": "apple", "trusted": True, "detail": "core OS path (assumed Apple-signed)"}
-            for p in all_exes if p.startswith(CORE_OS)}
-    to_check = sorted(p for p in all_exes if not p.startswith(CORE_OS))
+            for p in all_exes if p.startswith(CORE_OS_PATHS)}
+    to_check = sorted(p for p in all_exes if not p.startswith(CORE_OS_PATHS))
     if sig_checker:
         sigs.update(sig_checker.check_many(to_check))
 
@@ -31545,6 +31915,10 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
 
     # --- ESF real-time nodes (ephemeral exec-and-exit processes + new files in watched dirs) ---
     if esf:
+        try:
+            esf.settle_names(sig_checker)
+        except Exception:  # noqa: BLE001 — a lookup that fails leaves the finding as it was
+            pass
         for item in esf.snapshot():
             add_node(item)
             # Parent an ephemeral exec to its parent process, if that parent is still live.
@@ -40688,6 +41062,8 @@ def make_handler(cache):
                                 if autohunt_on_validated(cache, nid, bt, bd,
                                                          by=("mesh" if getattr(self, "_mesh_write", False) else "analyst")):
                                     validated += 1
+                    if cache.lifecycle:
+                        cache.lifecycle.on_status_many([i for i in ids[:5000] if i], status, substatus, note)
                     cache.invalidate()
                     self._send_json({"ok": True, "count": len(ids), "hunted": validated})
             elif u.path == "/api/notify":
@@ -44041,6 +44417,7 @@ def main():
     aisurf = AISurfaceCollector(enabled=not args.no_ai_surface, supply=supply,
                                 interval=args.ai_surface_interval, endpoints=llm_endpoints,
                                 context_roots=tuple(args.ai_context_dir or ()), history=history)
+    filescan.is_closed = aisurf.is_closed = triage.closed_by_operator
     aisurf.start()
     # Phase 5: AI-agent audit-log intelligence — OPT-IN (off by default). Parses local agent transcripts
     # for executed dangerous commands; sanitised excerpts stay on this host, only counts reach the Mesh.
@@ -44078,6 +44455,7 @@ def main():
                              datastore=args.vr_datastore)
     atexit.register(vr.stop)   # never orphan the VR subprocess
     lifecycle = AlertLifecycle()
+    lifecycle.adopt_closures(triage.as_map())
     accepted = AcceptedNoise()         # analyst-accepted "known noise" dets (fidelity view)
     ai = AIClient(secrets=secrets)
     # Responder restores last session's posture (mode/auto/ai) from response-settings.json on init,

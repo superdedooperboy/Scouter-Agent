@@ -142,6 +142,11 @@
      "field": "program",
      "op": "icontains",
      "value": "/Library/Application Support/"
+    },
+    {
+     "field": "signature.category",
+     "op": "regex",
+     "value": "^(?!(apple|developer-id)$)"
     }
    ],
    "depth_override": 3,
@@ -1440,7 +1445,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(ps|pgrep|grep|mdfind|find|ls|cat)\\b[^\\n]*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|sophos|eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)"
+     "value": "(?i)\\b(ps|pgrep|grep|mdfind|find|ls|cat)\\b[^\\n;&]*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|sophos|(?<![a-z])eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)"
     }
    ],
    "description": "Listing processes filtered for security products (CrowdStrike, Defender, LittleSnitch, Santa\u2026) is reconnaissance to identify what monitoring is present before evading it. Low severity \u2014 often benign admin activity.",
@@ -1805,7 +1810,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\b[^\\n]*(-o\\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
+     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:\\S*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s[^\\n;|&]*(-o\\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
     },
     {
      "field": "cmdline",
@@ -2010,7 +2015,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bzip\\b[^\\n]*(--password|\\s-P\\s|\\s-e\\b)"
+     "value": "(?:^|[\\s;|&(/])zip\\s[^\\n;|&]*(--password|--encrypt|(?<=\\s)-[a-zA-Z]*[eP])"
     },
     {
      "field": "cmdline",
@@ -2375,12 +2380,12 @@
     {
      "field": "ancestry",
      "op": "regex",
-     "value": "(httpd|nginx|apache2?|tomcat|java|node|deno|bun|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|postgres|mysqld)"
+     "value": "^(?:.*(httpd|nginx|apache2?|tomcat|gunicorn|uwsgi|php-fpm|php-cgi|frankenphp|lsphp|postgres|mysqld)|(?!.*(?:^|> )(?:login|sshd(-session)?|su|sudo|Terminal|iTerm2?|Warp|ghostty|kitty|alacritty|wezterm-gui|gnome-terminal[\\w-]*|konsole|xterm|tmux|screen|Code|code|Electron|Cursor|cursor|Windsurf|Zed|zed|Xcode|idea|pycharm|webstorm|goland|Claude|claude|ChatGPT|Codex|codex|gemini|opencode|aider|copilot|ollama)(?=[ :]|$)).*(?:^|> )(?:java|node|deno|bun)(?= >|$))"
     },
     {
      "field": "label",
      "op": "regex",
-     "value": "^(sh|bash|zsh|dash|ksh|python3?(\\.\\d+)?|perl|ruby|php|osascript|node|curl|wget|nc|ncat|socat)$"
+     "value": "^(sh|bash|zsh|dash|ksh|python3?(\\.\\d+)?|perl|ruby|php|osascript|curl|wget|nc|ncat|socat)$"
     }
    ],
    "description": "A shell or interpreter spawned by an internet-facing service (web server, app server, database). This is the signature of a webshell or successful remote code execution against that service, and is one of the highest-fidelity detections in existence \u2014 those daemons should never spawn shells. Covers the PHP web-worker set (php-fpm, php-cgi, FrankenPHP, LiteSpeed, and mod_php via apache/httpd), so a PHP2Shell (CVE-2026-109618 / CVE-2026-109619) RCE that lands a shell is caught here. The Node runtime family (node, deno, bun) is covered too, so a Node2Shell (CVE-2026-111497) or any Node app RCE that spawns a shell is caught the same way.",
@@ -2535,7 +2540,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh|/etc/(shadow|sudoers)|\\.ssh/id_|launchctl\\s+(load|bootstrap)|\\bsudo\\s+)"
+     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_[a-z0-9_]+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?launchctl\\s+(\\S+\\s+)*?(load|bootstrap|submit)\\b)"
     }
    ],
    "description": "An AI coding agent (Claude Code, Codex, Cursor, aider, Cline, \u2026) whose child process performs a high-risk action \u2014 piping a download into a shell, reading /etc/shadow or SSH private keys, or escalating. These agents execute shell commands with the user's full privileges, so a prompt-injected or hijacked agent is remote code execution that otherwise looks exactly like normal developer activity. Scoped to dangerous actions so ordinary agent work (builds, installs, tests) stays quiet.",
@@ -3012,7 +3017,7 @@
     {
      "field": "path",
      "op": "regex",
-     "value": "(/Library/Launch(Agents|Daemons)/|/Users/[^/]+/Library/Launch(Agents|Daemons)/|/etc/(cron|periodic)|/var/at/|/etc/rc\\.common|/Library/StartupItems/)"
+     "value": "^(/System/Volumes/Data|/Volumes/[^/]+)?((/System)?/Library/(Launch(Agents|Daemons)|StartupItems)/|(/Users/[^/]+|(/private)?/var/root)/Library/Launch(Agents|Daemons)/|(/private)?/etc/(cron|periodic|rc\\.common)|(/private)?/var/at/)"
     }
    ],
    "depth_override": 3,

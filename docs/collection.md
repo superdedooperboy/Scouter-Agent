@@ -321,7 +321,7 @@ entitlement of our own:
 - create / rename / unlink — file events in watched locations (LaunchAgents/LaunchDaemons, `/tmp`,
   `/Users/Shared`, `~/.ssh`, and interesting file types) are recorded to `file_events` for hunting.
   To keep the alert queue clean, only the high-signal drops raise a `file` alert *between* FIM
-  scans — a new launch item (`T1543`) or a new SSH key file (`T1098`). A script/executable
+  scans — a new launch item in a folder launchd loads from (`T1543`) or a new SSH key file (`T1098`). A script/executable
   merely landing in a writable dir is weak on its own (dev machines do it constantly) and is caught
   with real weight if/when it actually executes (the exec path above), so it's recorded but not
   alerted. (The system-wide firehose is filtered to these locations so the history DB stays small;

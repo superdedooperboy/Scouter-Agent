@@ -4,7 +4,7 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [1.18.3] — Unreleased
+## [1.18.3] — 2026-12-17
 
 Coverage for **Dirty Wrap** (CVE-2026-145930), a Linux kernel bug with a published exploit that makes any local user
 root. Macs are not affected: The macOS agent changes only in version number and four shared alert titles it doesn't use,

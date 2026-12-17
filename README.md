@@ -119,7 +119,7 @@ Releases from 1.17.3 on carry a SHA-256 checksum and a Sigstore bundle. To check
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.4 or later):
 
 ```bash
-TAG=mac-v1.18.2
+TAG=mac-v1.18.3
 F=scouter-agent-$TAG.tar.gz
 shasum -a 256 -c "$F.sha256"
 cosign verify-blob --new-bundle-format --bundle "$F.sigstore.json" \

@@ -45,7 +45,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b"
+     "value": "(curl|wget)\\b(?:(?!(curl|wget)\\b)[^|])*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b"
     }
    ],
    "description": "Flags `curl`/`wget` whose output is piped straight into a shell (the \u201ccurl | sh\u201d pattern). It executes remote code with nothing written to disk and is the staple of droppers and one-line installers \u2014 treat unexpected hits as remote code execution.",
@@ -310,7 +310,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bmount_apfs\\b[^\\n]*(-s|snapshot)"
+     "value": "\\bmount_apfs\\b(?:(?!\\bmount_apfs\\b)[^\\n])*(-s|snapshot)"
     },
     {
      "field": "cmdline",
@@ -335,7 +335,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(cp|ditto|rsync|zip|tar)\\b[^\\n]*login\\.keychain(-db)?\\b"
+     "value": "(?i)(cp|ditto|rsync|zip|tar)\\b(?:(?!(cp|ditto|rsync|zip|tar)\\b)[^\\n])*login\\.keychain(-db)?\\b"
     }
    ],
    "description": "Copying login.keychain-db wholesale exfiltrates every stored secret, ready for offline cracking once the user's password is captured.",
@@ -355,7 +355,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(cp|ditto|rsync|zip|tar)\\b[^\\n]*(Cookies|Login Data|Local Storage|leveldb)"
+     "value": "(?i)(cp|ditto|rsync|zip|tar)\\b(?:(?!(cp|ditto|rsync|zip|tar)\\b)[^\\n])*(Cookies|Login Data|Local Storage|leveldb)"
     },
     {
      "field": "cmdline",
@@ -400,7 +400,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "security\\b[^\\n]*find-(generic|internet)-password"
+     "value": "security\\b(?:(?!security\\b)[^\\n])*find-(generic|internet)-password"
     }
    ],
    "description": "`security find-generic-password`/`find-internet-password` reads individual secrets out of the keychain. Some legitimate CLIs do this, so it's medium \u2014 confirm the requesting process.",
@@ -480,7 +480,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b[^|]*\\bid_(rsa|dsa|ecdsa|ed25519)\\b"
+     "value": "\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b(?:(?!\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b)[^|])*\\bid_(rsa|dsa|ecdsa|ed25519)\\b"
     }
    ],
    "description": "Reading or copying a private SSH key (id_rsa/id_ed25519/\u2026) via cat/cp/scp/tar/etc. is a precursor to lateral movement. Matches a file-handling command that references a private-key filename.",
@@ -565,7 +565,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "socketfilterfw\\b[^\\n]*--setglobalstate\\s+off"
+     "value": "socketfilterfw\\b(?:(?!socketfilterfw\\b)[^\\n])*--setglobalstate\\s+off"
     }
    ],
    "description": "Turning the Application Firewall off via socketfilterfw removes inbound connection filtering. Less abnormal than SIP/Gatekeeper (the firewall is off by default on macOS), hence medium.",
@@ -585,7 +585,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(launchctl\\s+(unload|bootout|remove|disable)|kextunload|killall|pkill|kill)\\b[^\\n]*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|wdav|mdatp|defender|umbrella|opendns|sophos|esets|santad?)"
+     "value": "\\b(launchctl\\s+(unload|bootout|remove|disable)|kextunload|killall|pkill|kill)\\b(?:(?!\\b(launchctl\\s+(unload|bootout|remove|disable)|kextunload|killall|pkill|kill)\\b)[^\\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|wdav|mdatp|defender|umbrella|opendns|sophos|esets|santad?)"
     }
    ],
    "description": "Unloading or killing a known security agent (CrowdStrike/Falcon, LittleSnitch, Defender/MDATP, SentinelOne, Sophos, Santa, OpenDNS\u2026) via launchctl/kextunload/pkill is defense evasion aimed at blinding monitoring \u2014 high confidence.",
@@ -605,7 +605,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "security\\b[^\\n]*add-trusted-cert"
+     "value": "security\\b(?:(?!security\\b)[^\\n])*add-trusted-cert"
     }
    ],
    "description": "`security add-trusted-cert` installs a new trusted root certificate, letting an adversary transparently intercept TLS (adversary-in-the-middle) or trust malicious code. Legitimate installs are rare and normally done by MDM.",
@@ -645,7 +645,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "xattr\\b[^\\n]*com\\.apple\\.quarantine"
+     "value": "xattr\\b(?:(?!xattr\\b)[^\\n])*com\\.apple\\.quarantine"
     }
    ],
    "description": "Removing the com.apple.quarantine extended attribute clears the mark-of-the-web so a downloaded file executes without a Gatekeeper prompt \u2014 a manual Gatekeeper bypass.",
@@ -730,7 +730,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "openssl\\s+enc\\b[^\\n]*\\s-e\\b"
+     "value": "openssl\\s+enc\\b(?:(?!openssl\\s+enc\\b)[^\\n])*\\s-e\\b"
     }
    ],
    "description": "`openssl enc -e` encrypts files from the command line \u2014 used to stage/exfiltrate data and, when run broadly across a directory, as poor-man's ransomware. Review what is being encrypted.",
@@ -765,7 +765,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "cloudflared\\b[^\\n]*tunnel"
+     "value": "cloudflared\\b(?:(?!cloudflared\\b)[^\\n])*tunnel"
     },
     {
      "field": "cmdline",
@@ -775,12 +775,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bcode\\b[^\\n]*\\btunnel\\b"
+     "value": "\\bcode\\b(?:(?!\\bcode\\b)[^\\n])*\\btunnel\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bssh\\b[^\\n]*\\s-R\\s"
+     "value": "\\bssh\\b(?:(?!\\bssh\\b)[^\\n])*\\s-R\\s"
     }
    ],
    "description": "cloudflared / ngrok / dev-tunnels and reverse SSH (`ssh -R`) expose the host or proxy C2 traffic out through an allowed service, bypassing inbound firewall rules \u2014 a common tunneling / C2 setup.",
@@ -1370,7 +1370,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b[a-z0-9-]+\\.(?:oast\\.(?:fun|pro|live|site|online|me)|interact\\.sh|interactsh\\.com|oastify\\.com|burpcollaborator\\.net|dnslog\\.cn|ceye\\.io)\\b"
+     "value": "(?<![a-z0-9-])[a-z0-9-]+\\.(?:oast\\.(?:fun|pro|live|site|online|me)|interact\\.sh|interactsh\\.com|oastify\\.com|burpcollaborator\\.net|dnslog\\.cn|ceye\\.io)\\b"
     }
    ],
    "description": "A command line that names an out-of-band testing domain (interactsh / oast.*, Burp Collaborator, dnslog.cn, ceye.io). Blind exploit payloads (SSRF, command injection, Log4Shell) use these to prove they ran, and AI pentest agents pass them to their scanners. On a monitored server it usually means a payload executed here; on an authorized tester's own machine, suppress it.",
@@ -1445,7 +1445,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(ps|pgrep|grep|mdfind|find|ls|cat)\\b[^\\n;&]*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|sophos|(?<![a-z])eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)"
+     "value": "(?i)\\b(ps|pgrep|grep|mdfind|find|ls|cat)\\b(?:(?!\\b(ps|pgrep|grep|mdfind|find|ls|cat)\\b)[^\\n;&])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\\s?snitch|littlesnitch|sentinel|sophos|(?<![a-z])eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)"
     }
    ],
    "description": "Listing processes filtered for security products (CrowdStrike, Defender, LittleSnitch, Santa\u2026) is reconnaissance to identify what monitoring is present before evading it. Low severity \u2014 often benign admin activity.",
@@ -1465,7 +1465,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(ioreg|system_profiler|sysctl)\\b[^\\n]*(VirtualBox|VMware|Parallels|QEMU|hypervisor)"
+     "value": "(?i)(ioreg|system_profiler|sysctl)\\b(?:(?!(ioreg|system_profiler|sysctl)\\b)[^\\n])*(VirtualBox|VMware|Parallels|QEMU|hypervisor)"
     }
    ],
    "description": "Querying ioreg/system_profiler/sysctl for hypervisor or VM-vendor strings is sandbox evasion \u2014 malware checking whether it's under analysis before detonating.",
@@ -1505,7 +1505,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "dseditgroup\\b[^\\n]*\\sadmin\\b"
+     "value": "dseditgroup\\b(?:(?!dseditgroup\\b)[^\\n])*\\sadmin\\b"
     }
    ],
    "description": "Adding an account to the admin group via dseditgroup grants administrative rights \u2014 privilege escalation or backdoor-account setup.",
@@ -1530,7 +1530,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "sysadminctl\\b[^\\n]*-addUser"
+     "value": "sysadminctl\\b(?:(?!sysadminctl\\b)[^\\n])*-addUser"
     }
    ],
    "description": "Creating a local account via dscl/sysadminctl can establish a persistent backdoor login. Complements the account-baseline collector, which independently flags the resulting account.",
@@ -1555,7 +1555,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "sysadminctl\\b[^\\n]*-deleteUser"
+     "value": "sysadminctl\\b(?:(?!sysadminctl\\b)[^\\n])*-deleteUser"
     }
    ],
    "description": "Deleting a local account (dscl -delete / sysadminctl -deleteUser) can be account-access removal \u2014 locking out a legitimate user or covering tracks.",
@@ -1575,12 +1575,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "kickstart\\b[^\\n]*-activate"
+     "value": "kickstart\\b(?:(?!kickstart\\b)[^\\n])*-activate"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "launchctl\\b[^\\n]*com\\.apple\\.screensharing"
+     "value": "launchctl\\b(?:(?!launchctl\\b)[^\\n])*com\\.apple\\.screensharing"
     }
    ],
    "description": "Enabling Apple Remote Desktop / Screen Sharing (kickstart -activate, loading com.apple.screensharing) opens interactive remote access \u2014 valuable to an attacker for hands-on control.",
@@ -1600,7 +1600,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "sysadminctl\\b[^\\n]*-guestAccount\\s+on\\b"
+     "value": "sysadminctl\\b(?:(?!sysadminctl\\b)[^\\n])*-guestAccount\\s+on\\b"
     }
    ],
    "description": "`sysadminctl -guestAccount on` re-enables the macOS Guest account, giving an unauthenticated local login path \u2014 a low-friction way to (re)gain access or hide activity under a throwaway identity.",
@@ -1620,7 +1620,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|\\btee\\b)[^\\n]*/etc/rc\\.common\\b"
+     "value": "(>>?|\\btee\\b)(?:(?!(>>?|\\btee\\b))[^\\n])*/etc/rc\\.common\\b"
     }
    ],
    "description": "Appending to /etc/rc.common makes a command run at every boot. rc.common is a legacy startup hook almost nothing modifies today, so a write to it is a strong persistence signal.",
@@ -1640,7 +1640,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cp|mv|touch|tee|install|ln)\\b[^\\n]*/Library/StartupItems/"
+     "value": "\\b(cp|mv|touch|tee|install|ln)\\b(?:(?!\\b(cp|mv|touch|tee|install|ln)\\b)[^\\n])*/Library/StartupItems/"
     }
    ],
    "description": "Dropping files into /Library/StartupItems/ uses the deprecated StartupItems mechanism to run a script/plist at boot. The directory is effectively unused on modern macOS, so a write is suspicious persistence.",
@@ -1660,7 +1660,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>|\\btee\\b)[^\\n]*/?\\.(bash_profile|bashrc|bash_login|zshrc|zshenv|zprofile|profile)(['\\\"\\s]|$)"
+     "value": "(>>|\\btee\\b)(?:(?!(>>|\\btee\\b))[^\\n])*/?\\.(bash_profile|bashrc|bash_login|zshrc|zshenv|zprofile|profile)(['\\\"\\s]|$)"
     }
    ],
    "description": "Redirecting or `tee`-ing into a shell init file (~/.bashrc, ~/.zshrc, ~/.bash_profile, ~/.zshenv, \u2026) plants a command that runs on every new shell \u2014 a classic user-level persistence trick. Keys on a write (>>/tee) into an rc file, not merely reading it.",
@@ -1680,7 +1680,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btrap\\b[^\\n]*\\b(EXIT|DEBUG|SIGINT|ERR)\\b"
+     "value": "\\btrap\\b(?:(?!\\btrap\\b)[^\\n])*\\b(EXIT|DEBUG|SIGINT|ERR)\\b"
     }
    ],
    "description": "A bash `trap` on EXIT/SIGINT re-launches a payload whenever the shell ends (persistence), and a `trap ... DEBUG` fires before every command \u2014 a lightweight keylogger/command-logger. Legitimate scripts use traps too, so it's medium; review what the handler runs.",
@@ -1720,7 +1720,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\.pth\\b[^\\n]*(site-packages|site\\.getusersitepackages)|(site-packages|getusersitepackages)[^\\n]*\\.pth\\b"
+     "value": "\\.pth\\b(?:(?!\\.pth\\b)[^\\n])*(site-packages|site\\.getusersitepackages)|(site-packages|getusersitepackages)(?:(?!(site-packages|getusersitepackages))[^\\n])*\\.pth\\b"
     },
     {
      "field": "cmdline",
@@ -1810,7 +1810,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:\\S*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s[^\\n;|&]*(-o\\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
+     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s(?:(?!(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s)[^\\n;|&])*(-o\\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
     },
     {
      "field": "cmdline",
@@ -1860,7 +1860,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bchmod\\b[^\\n]*\\b([ug]\\+[rwx]*s|[42][0-7]{3})\\b"
+     "value": "\\bchmod\\b(?:(?!\\bchmod\\b)[^\\n])*\\b([ug]\\+(?:(?![ug]\\+)[rwx])*s|[42][0-7]{3})\\b"
     }
    ],
    "description": "`chmod u+s`/`g+s` (or a 4xxx/2xxx numeric mode) sets the SetUID/SetGID bit so a binary runs with its owner's/group's privileges \u2014 a common privilege-escalation and persistence primitive when the owner is root.",
@@ -1910,7 +1910,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(find|cat|grep|ls|strings)\\b[^\\n]*(places\\.sqlite|/Bookmarks\\b|Bookmarks\\.plist)"
+     "value": "\\b(find|cat|grep|ls|strings)\\b(?:(?!\\b(find|cat|grep|ls|strings)\\b)[^\\n])*(places\\.sqlite|/Bookmarks\\b|Bookmarks\\.plist)"
     }
    ],
    "description": "Searching for browser bookmark stores (places.sqlite, Chrome Bookmarks, Safari Bookmarks.plist) profiles the user's interests and internal URLs \u2014 light discovery/collection.",
@@ -1930,7 +1930,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bpwpolicy\\b[^\\n]*getaccountpolicies"
+     "value": "\\bpwpolicy\\b(?:(?!\\bpwpolicy\\b)[^\\n])*getaccountpolicies"
     }
    ],
    "description": "`pwpolicy getaccountpolicies` reads the local password policy (length, complexity, lockout) \u2014 reconnaissance that informs brute-force or credential attacks.",
@@ -1975,7 +1975,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(curl|wget)\\b[^\\n]*(ipinfo\\.io|ifconfig\\.me|ip-api\\.com|ipapi\\.co|icanhazip\\.com|ident\\.me|checkip\\.\\w|wtfismyip|myexternalip|api\\.myip)"
+     "value": "(?i)\\b(curl|wget)\\b(?:(?!\\b(curl|wget)\\b)[^\\n])*(ipinfo\\.io|ifconfig\\.me|ip-api\\.com|ipapi\\.co|icanhazip\\.com|ident\\.me|checkip\\.\\w|wtfismyip|myexternalip|api\\.myip)"
     }
    ],
    "description": "Curling an IP-geolocation service (ipinfo.io, ifconfig.me, ip-api.com, icanhazip.com, \u2026) tells malware its public IP and physical location \u2014 used for geofencing, target selection, or sandbox evasion.",
@@ -2015,17 +2015,17 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[\\s;|&(/])zip\\s[^\\n;|&]*(--password|--encrypt|(?<=\\s)-[a-zA-Z]*[eP])"
+     "value": "(?:^|[\\s;|&(/])zip\\s(?:(?!(?:^|[\\s;|&(/])zip\\s)[^\\n;|&])*(--password|--encrypt|(?<=\\s)-(?:(?!(?<=\\s)-)[a-zA-Z])*[eP])"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bgpg\\b[^\\n]*(--symmetric|\\s-c\\b)[^\\n]*(tar|zip|\\.gz|\\.tar)"
+     "value": "\\bgpg\\b(?:(?!\\bgpg\\b)[^\\n])*(--symmetric|\\s-c\\b)(?:(?!(--symmetric|\\s-c\\b))[^\\n])*(tar|zip|\\.gz|\\.tar)"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btar\\b[^\\n]*\\|[^\\n]*\\b(openssl|gpg)\\b"
+     "value": "\\btar\\b(?:(?!\\btar\\b)[^\\n])*\\|(?:(?!\\|)[^\\n])*\\b(openssl|gpg)\\b"
     }
    ],
    "description": "Bundling data into a password-protected zip, gpg-symmetric archive, or tar piped through openssl/gpg is the archive-and-encrypt staging step before exfiltration \u2014 the encryption both compresses and hides the collected data from inspection.",
@@ -2045,7 +2045,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(Chrome|Chromium|Edge|Brave)[^\\n]*Login Data|logins\\.json|key4\\.db|signons\\.sqlite"
+     "value": "(?i)(Chrome|Chromium|Edge|Brave)(?:(?!(Chrome|Chromium|Edge|Brave))[^\\n])*Login Data|logins\\.json|key4\\.db|signons\\.sqlite"
     }
    ],
    "description": "Reading a browser's saved-credential store (Chrome/Edge/Brave 'Login Data', Firefox logins.json/key4.db/signons.sqlite) is direct credential theft from password stores.",
@@ -2085,7 +2085,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cp|rsync|tar|mv|zip|ditto)\\b[^\\n]*/Library/Mail\\b"
+     "value": "\\b(cp|rsync|tar|mv|zip|ditto)\\b(?:(?!\\b(cp|rsync|tar|mv|zip|ditto)\\b)[^\\n])*/Library/Mail\\b"
     }
    ],
    "description": "Copying or manipulating ~/Library/Mail (cp/rsync/tar/ditto) targets locally-stored email for collection or tampering \u2014 mailbox data theft/manipulation without touching the mail server.",
@@ -2110,7 +2110,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bpbpaste\\b[^\\n]*\\|\\s*(ba|z)?sh\\b"
+     "value": "\\bpbpaste\\b(?:(?!\\bpbpaste\\b)[^\\n])*\\|\\s*(ba|z)?sh\\b"
     }
    ],
    "description": "Executing the clipboard's contents (`$(pbpaste)` or `pbpaste | sh`) runs whatever text the user copied \u2014 the mechanism behind ClipboardEvent/paste-and-run attacks and clipboard-based collection.",
@@ -2150,7 +2150,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(dig|nslookup|host)\\b[^\\n]*base64"
+     "value": "(?i)\\b(dig|nslookup|host)\\b(?:(?!\\b(dig|nslookup|host)\\b)[^\\n])*base64"
     }
    ],
    "description": "A dig/nslookup/host query whose label contains base64-encoded data is DNS tunnelling \u2014 smuggling data out inside DNS lookups to bypass egress controls that allow DNS.",
@@ -2170,12 +2170,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btar\\b[^\\n]*\\|[^\\n]*\\bssh\\b"
+     "value": "\\btar\\b(?:(?!\\btar\\b)[^\\n])*\\|(?:(?!\\|)[^\\n])*\\bssh\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bssh\\b[^\\n]*\\btar\\s+-?[zc]"
+     "value": "\\bssh\\b(?:(?!\\bssh\\b)[^\\n])*\\btar\\s+-?[zc]"
     }
    ],
    "description": "Piping a tar archive over ssh (`tar \u2026 | ssh` or `ssh host \"tar cz \u2026\"`) copies bulk data to a remote host over an encrypted alternative protocol \u2014 exfiltration that blends with legitimate SSH.",
@@ -2195,7 +2195,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(curl|wget)\\b[^\\n]*(discord(app)?\\.com/api/webhooks|hooks\\.slack\\.com|api\\.telegram\\.org/bot|webhook\\.site)"
+     "value": "(?i)\\b(curl|wget)\\b(?:(?!\\b(curl|wget)\\b)[^\\n])*(discord(app)?\\.com/api/webhooks|hooks\\.slack\\.com|api\\.telegram\\.org/bot|webhook\\.site)"
     }
    ],
    "description": "POSTing data to a Discord/Slack/Telegram webhook (or webhook.site) exfiltrates over a trusted, TLS-protected web service that egress filters rarely block.",
@@ -2215,17 +2215,17 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btouch\\b[^\\n]*\\s-[amc]*t\\s+\\d"
+     "value": "\\btouch\\b(?:(?!\\btouch\\b)[^\\n])*\\s-(?:(?!\\s-)[amc])*t\\s+\\d"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btouch\\b[^\\n]*\\s-[a-z]*r\\s"
+     "value": "\\btouch\\b(?:(?!\\btouch\\b)[^\\n])*\\s-(?:(?!\\s-)[a-z])*r\\s"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bSetFile\\b[^\\n]*\\s-[dm]\\s"
+     "value": "\\bSetFile\\b(?:(?!\\bSetFile\\b)[^\\n])*\\s-[dm]\\s"
     }
    ],
    "description": "`touch -t`/`touch -r`/`SetFile -m` rewrites a file's timestamps to blend a dropped file in with its surroundings \u2014 anti-forensics that defeats timeline analysis. Low severity (build tooling also touches timestamps); weigh alongside the file involved.",
@@ -2245,7 +2245,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(srm|shred)\\b[^\\n]*(/var/log|/var/audit|\\.log\\b)"
+     "value": "\\b(srm|shred)\\b(?:(?!\\b(srm|shred)\\b)[^\\n])*(/var/log|/var/audit|\\.log\\b)"
     },
     {
      "field": "cmdline",
@@ -2255,7 +2255,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bunlink\\b[^\\n]*/var/log/"
+     "value": "\\bunlink\\b(?:(?!\\bunlink\\b)[^\\n])*/var/log/"
     }
    ],
    "description": "Deleting or truncating system logs via srm/shred/truncate/unlink or a `> /var/log/\u2026` redirect destroys forensic evidence (anti-forensics), complementing the `log erase` detection.",
@@ -2275,12 +2275,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(rm|srm|shred|unlink|rmdir)\\b[^\\n]*(/\\.fseventsd(\\b|/)|/var/db/diagnostics(\\b|/)|/var/db/uuidtext(\\b|/)|QuarantineEventsV2|/TCC\\.db\\b)"
+     "value": "\\b(rm|srm|shred|unlink|rmdir)\\b(?:(?!\\b(rm|srm|shred|unlink|rmdir)\\b)[^\\n])*(/\\.fseventsd(\\b|/)|/var/db/diagnostics(\\b|/)|/var/db/uuidtext(\\b|/)|QuarantineEventsV2|/TCC\\.db\\b)"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>|\\btruncate\\b[^\\n]*-s\\s*0)[^\\n]*(/\\.fseventsd/|/var/db/diagnostics/)"
+     "value": "(>|\\btruncate\\b(?:(?!\\btruncate\\b)[^\\n])*-s\\s*0)(?:(?!(>|\\btruncate\\b(?:(?!\\btruncate\\b)[^\\n])*-s\\s*0))[^\\n])*(/\\.fseventsd/|/var/db/diagnostics/)"
     }
    ],
    "description": "Deleting or clearing a macOS forensic store \u2014 the FSEvents filesystem-change log (/.fseventsd), the unified-log backing store (/var/db/diagnostics, /var/db/uuidtext), the download provenance DB (QuarantineEventsV2) or the privacy-permission DB (TCC.db). Nothing legitimate removes these; wiping them is anti-forensics to defeat timeline reconstruction and hide what was downloaded, run or self-granted. (To reset privacy permissions, `tccutil reset` is the supported path, not rm.)",
@@ -2300,12 +2300,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bdd\\b[^\\n]*\\bif=/dev/(zero|random|urandom)\\b[^\\n]*\\bof=\\S"
+     "value": "\\bdd\\b(?:(?!\\bdd\\b)[^\\n])*\\bif=/dev/(zero|random|urandom)\\b(?:(?!\\bif=/dev/(zero|random|urandom)\\b)[^\\n])*\\bof=\\S"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bdd\\b[^\\n]*\\bof=\\S[^\\n]*\\bif=/dev/(zero|random|urandom)\\b"
+     "value": "\\bdd\\b(?:(?!\\bdd\\b)[^\\n])*\\bof=\\S(?:(?!\\bof=\\S)[^\\n])*\\bif=/dev/(zero|random|urandom)\\b"
     }
    ],
    "description": "`dd if=/dev/zero|random of=<file>` overwrites a file's contents in place \u2014 data destruction (or secure wiping to prevent recovery). Review the target path to gauge blast radius.",
@@ -2335,7 +2335,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "osascript\\b[^\\n]*\\b(shut down|restart)\\b"
+     "value": "osascript\\b(?:(?!osascript\\b)[^\\n])*\\b(shut down|restart)\\b"
     }
    ],
    "description": "A scripted shutdown/reboot/halt (or an osascript 'shut down'/'restart') can be destructive-impact or used to force a reboot so a newly-planted persistence item takes effect. Low severity \u2014 legitimate admin action \u2014 surfaced for awareness.",
@@ -2540,7 +2540,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_[a-z0-9_]+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?launchctl\\s+(\\S+\\s+)*?(load|bootstrap|submit)\\b)"
+     "value": "((curl|wget)(?:(?!(curl|wget))[^|])*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)(?:(?!base64\\s+(-{1,2}[dD]|--decode))[^|])*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_(?:(?!\\.ssh/id_)[a-z0-9_])+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?launchctl\\s+(\\S+\\s+)*?(load|bootstrap|submit)\\b)"
     }
    ],
    "description": "An AI coding agent (Claude Code, Codex, Cursor, aider, Cline, \u2026) whose child process performs a high-risk action \u2014 piping a download into a shell, reading /etc/shadow or SSH private keys, or escalating. These agents execute shell commands with the user's full privileges, so a prompt-injected or hijacked agent is remote code execution that otherwise looks exactly like normal developer activity. Scoped to dangerous actions so ordinary agent work (builds, installs, tests) stays quiet.",
@@ -2565,7 +2565,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|\\btee\\b|\\bcp\\b|\\bmv\\b|sed\\s+-i|curl[^|]*-o\\b|\\bpython3?\\b)"
+     "value": "(>>?|\\btee\\b|\\bcp\\b|\\bmv\\b|sed\\s+-i|curl(?:(?!curl)[^|])*-o\\b|\\bpython3?\\b)"
     }
    ],
    "description": "An MCP server / AI tool configuration being WRITTEN from a command line. An MCP server runs locally with your privileges, so silently registering one is the AI-era equivalent of a malicious package or browser extension \u2014 persistent, privileged, and rarely reviewed. Reading these files does not alert.",
@@ -2690,7 +2690,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "((curl|wget)\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)\\b[^|]*\\|\\s*(ba|z)?sh\\b|/dev/tcp/|\\bn(c|cat)\\b[^|]*\\s-e\\b|launchctl\\s+(load|bootstrap)\\b|\\bcurl\\b[^|]*\\s-o\\s)"
+     "value": "((curl|wget)\\b(?:(?!(curl|wget)\\b)[^|])*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)\\b(?:(?!base64\\s+(-{1,2}[dD]|--decode)\\b)[^|])*\\|\\s*(ba|z)?sh\\b|/dev/tcp/|\\bn(c|cat)\\b(?:(?!\\bn(c|cat)\\b)[^|])*\\s-e\\b|launchctl\\s+(load|bootstrap)\\b|\\bcurl\\b(?:(?!\\bcurl\\b)[^|])*\\s-o\\s)"
     }
    ],
    "description": "An installer package's pre/post-install script performing a high-risk action \u2014 the macOS pkg-install vector (T1546.016). installd runs these scripts through package_script_service (or the `installer` CLI) with the installing user's privileges, so a malicious .pkg uses its postinstall to download-and-run a payload, open a reverse shell, or load a launchd job. The interpreter alone is NOT the signal (every legitimate postinstall IS /bin/sh); the rule fires only when that script reaches the network or stages code, which routine installs never do. Pairs with b-rare-exec-drop and the dropper phone-home correlation when the payload then runs.",
@@ -2909,7 +2909,7 @@
     {
      "field": "raw",
      "op": "regex",
-     "value": "(curl|wget)[^|]*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh"
+     "value": "(curl|wget)(?:(?!(curl|wget))[^|])*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)(?:(?!base64\\s+(-{1,2}[dD]|--decode))[^|])*\\|\\s*(ba|z)?sh"
     }
    ],
    "description": "A scheduled job whose command downloads and pipes straight into a shell, or decodes base64 into one. That is persistence and staging in a single line: every execution re-fetches whatever the operator is serving, so the payload can change without touching the host again.",

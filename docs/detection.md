@@ -33,7 +33,8 @@ severity, and each contributing reason carries an ATT&CK technique ID. A few exa
   to the feed's severity — `high` → 90, `medium` → 50, `low` → 25 — independent of VirusTotal.
 
 Apple-signed/system items are dampened so the graph isn't a sea of red — the colored
-nodes are the ones worth a look.
+nodes are the ones worth a look. On macOS, "Apple-signed" (`signature.category` `apple`) means Apple's own code, checked
+by macOS. Apps from other developers, including App Store apps, are `developer-id`, and are dampened less.
 
 ## Detection engineering
 
@@ -199,6 +200,11 @@ notifications for free, and the node's detail panel shows a "Matched detections"
 - Operators — `eq`, `ne`, `contains`, `icontains`, `startswith`, `endswith`, `regex`, `gt`,
   `lt`, `ge`, `le`, `in`, `exists`.
 - Match — `all` (AND) or `any` (OR) of the conditions.
+- Long fields — a `regex` condition reads at most the first and last 32 KB of a field, joined by a line break. A
+  command line longer than 64 KB is noted as a low finding of its own, so padding a command to push something out of
+  view shows up. The other operators read the whole field. Built-in patterns are written so a gap can't run past
+  another start of the word before it, which keeps them fast on long, repetitive text; `tests/test_rule_speed.py`
+  checks every one.
 
 Example — *AppleScript spawning a shell* (high, `T1059.002`): node type `process`, conditions
 `name eq osascript` and `cmdline icontains "do shell script"`. A rule can only *raise* a node's

@@ -48,6 +48,16 @@ replayed through this version. Each exclusion below is tested next to the attack
 - Closing alerts in bulk left them counted as open in the metrics and in the noisy-detections view. Earlier ones are
   corrected at the first start.
 - A certificate that only claims to be from Apple or an Apple-registered developer is no longer believed. (macOS)
+- **Apps from other developers were labeled Apple-signed.** Every Developer ID and App Store certificate is issued by
+  Apple, and the check looked for Apple's name anywhere in the chain. Chrome, VMware, ChatGPT and Claude were treated
+  like macOS's own programs, and their scores were cut by three quarters instead of 40 percent. Only Apple's own code is
+  Apple-signed now, confirmed by macOS. On one Mac that changed 51 of 463 running programs and added one low alert.
+  (macOS)
+- **Rules stay fast on very long command lines.** Many rule patterns slowed down sharply on a long command built from
+  their own words, and any user can start a program with a command line close to 1 MB. The patterns were rewritten to
+  match exactly the same commands in a fraction of the time: All of them together take about a second on a
+  100,000-character command, where some took minutes. Regex rules, your own included, now read at most the first and
+  last 32 KB of a field, and a command line longer than 64 KB is noted as a low finding.
 - Rules with nested AND / OR groups never matched on Linux.
 - `systemd` units in `/root/.config/systemd` count as persistence. (Linux)
 

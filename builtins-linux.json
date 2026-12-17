@@ -30,7 +30,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "mkfifo\\b[^\\n]*\\b(nc|sh|bash)\\b"
+     "value": "mkfifo\\b(?:(?!mkfifo\\b)[^\\n])*\\b(nc|sh|bash)\\b"
     }
    ],
    "description": "Matches classic interactive reverse-shell constructs in a command line \u2014 bash's /dev/tcp pseudo-device, `bash -i`, netcat with `-e`, or a mkfifo+nc/sh pipe. These hand an attacker an interactive shell back to their host and essentially never occur in legitimate software, so it's high-confidence.",
@@ -50,7 +50,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b"
+     "value": "(curl|wget)\\b(?:(?!(curl|wget)\\b)[^|])*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b"
     }
    ],
    "description": "Flags `curl`/`wget` whose output is piped straight into a shell (the \u201ccurl | sh\u201d pattern). It executes remote code with nothing written to disk and is the staple of droppers and one-line installers \u2014 treat unexpected hits as remote code execution.",
@@ -90,7 +90,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64|xxd)\\b[^|]*/etc/shadow\\b"
+     "value": "\\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64|xxd)\\b(?:(?!\\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64|xxd)\\b)[^|])*/etc/shadow\\b"
     },
     {
      "field": "cmdline",
@@ -195,7 +195,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b[^|]*\\bid_(rsa|dsa|ecdsa|ed25519)\\b"
+     "value": "\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b(?:(?!\\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\\b)[^|])*\\bid_(rsa|dsa|ecdsa|ed25519)\\b"
     }
    ],
    "description": "Reading or copying a private SSH key (id_rsa/id_ed25519/\u2026) via cat/cp/scp/tar/etc. is a precursor to lateral movement. Matches a file-handling command that references a private-key filename.",
@@ -220,7 +220,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(google-chrome|chromium|\\.mozilla)[^\\n]*(Cookies|cookies\\.sqlite)"
+     "value": "(google-chrome|chromium|\\.mozilla)(?:(?!(google-chrome|chromium|\\.mozilla))[^\\n])*(Cookies|cookies\\.sqlite)"
     }
    ],
    "description": "Launching Chrome/Chromium with `--remote-debugging-port`, or touching the browser cookie store (Chrome `Cookies` DB / Firefox `cookies.sqlite`), targets live session cookies \u2014 used for session hijacking and MFA-bypass.",
@@ -325,7 +325,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(systemctl\\s+(stop|disable|mask)|service\\s+\\S+\\s+stop|killall|pkill|kill)\\b[^\\n]*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)"
+     "value": "\\b(systemctl\\s+(stop|disable|mask)|service\\s+(?:(?!service\\s+)\\S)+\\s+stop|killall|pkill|kill)\\b(?:(?!\\b(systemctl\\s+(stop|disable|mask)|service\\s+(?:(?!service\\s+)\\S)+\\s+stop|killall|pkill|kill)\\b)[^\\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)"
     }
    ],
    "description": "Stopping, masking, or killing a known security agent (CrowdStrike/Falcon, SentinelOne, Wazuh, OSSEC, auditd, osquery, Falco/Tetragon, Defender/MDATP, Sophos, ESET\u2026) via systemctl/service/pkill is defense evasion aimed at blinding monitoring \u2014 high confidence.",
@@ -345,7 +345,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(cp|mv|tee|install)\\b[^\\n]*/usr/local/share/ca-certificates"
+     "value": "(cp|mv|tee|install)\\b(?:(?!(cp|mv|tee|install)\\b)[^\\n])*/usr/local/share/ca-certificates"
     },
     {
      "field": "cmdline",
@@ -375,17 +375,17 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btimeshift\\b[^\\n]*--delete"
+     "value": "\\btimeshift\\b(?:(?!\\btimeshift\\b)[^\\n])*--delete"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bbtrfs\\b[^\\n]*subvolume\\s+delete"
+     "value": "\\bbtrfs\\b(?:(?!\\bbtrfs\\b)[^\\n])*subvolume\\s+delete"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\blvremove\\b[^\\n]*snap"
+     "value": "\\blvremove\\b(?:(?!\\blvremove\\b)[^\\n])*snap"
     }
    ],
    "description": "Deleting Timeshift snapshots, btrfs subvolumes, or LVM snapshots removes the user's ability to recover files \u2014 a common precursor to ransomware or destructive attacks (inhibit system recovery).",
@@ -430,12 +430,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "journalctl\\b[^\\n]*--vacuum"
+     "value": "journalctl\\b(?:(?!journalctl\\b)[^\\n])*--vacuum"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(rm|truncate|shred)\\b[^\\n]*/var/log/(auth\\.log|syslog|wtmp|secure)"
+     "value": "\\b(rm|truncate|shred)\\b(?:(?!\\b(rm|truncate|shred)\\b)[^\\n])*/var/log/(auth\\.log|syslog|wtmp|secure)"
     }
    ],
    "description": "Vacuuming the journal (`journalctl --vacuum`) or removing/truncating /var/log/auth.log, syslog, or wtmp destroys forensic evidence (anti-forensics / defense evasion).",
@@ -455,12 +455,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bauditctl\\b[^\\n]*(\\s-D\\b|\\s-e\\s*0\\b)"
+     "value": "\\bauditctl\\b(?:(?!\\bauditctl\\b)[^\\n])*(\\s-D\\b|\\s-e\\s*0\\b)"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(rm|truncate|shred)\\b[^\\n]*/var/log/audit/|\\bauditctl\\b[^\\n]*-R\\s+/dev/null"
+     "value": "\\b(rm|truncate|shred)\\b(?:(?!\\b(rm|truncate|shred)\\b)[^\\n])*/var/log/audit/|\\bauditctl\\b(?:(?!\\bauditctl\\b)[^\\n])*-R\\s+/dev/null"
     }
    ],
    "description": "`auditctl -D` flushes every audit rule and `auditctl -e 0` disables auditing outright \u2014 the Linux audit subsystem is the forensic trail, and silencing it without stopping auditd (so the daemon still looks healthy) is deliberate anti-forensics. Also flags deletion/truncation of /var/log/audit/.",
@@ -525,7 +525,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "openssl\\s+enc\\b[^\\n]*\\s-e\\b"
+     "value": "openssl\\s+enc\\b(?:(?!openssl\\s+enc\\b)[^\\n])*\\s-e\\b"
     }
    ],
    "description": "`openssl enc -e` encrypts files from the command line \u2014 used to stage/exfiltrate data and, when run broadly across a directory, as poor-man's ransomware. Review what is being encrypted.",
@@ -595,7 +595,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "cloudflared\\b[^\\n]*tunnel"
+     "value": "cloudflared\\b(?:(?!cloudflared\\b)[^\\n])*tunnel"
     },
     {
      "field": "cmdline",
@@ -605,12 +605,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bcode\\b[^\\n]*\\btunnel\\b"
+     "value": "\\bcode\\b(?:(?!\\bcode\\b)[^\\n])*\\btunnel\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bssh\\b[^\\n]*\\s-R\\s"
+     "value": "\\bssh\\b(?:(?!\\bssh\\b)[^\\n])*\\s-R\\s"
     }
    ],
    "description": "cloudflared / ngrok / dev-tunnels and reverse SSH (`ssh -R`) expose the host or proxy C2 traffic out through an allowed service, bypassing inbound firewall rules \u2014 a common tunneling / C2 setup.",
@@ -880,7 +880,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b[a-z0-9-]+\\.(?:oast\\.(?:fun|pro|live|site|online|me)|interact\\.sh|interactsh\\.com|oastify\\.com|burpcollaborator\\.net|dnslog\\.cn|ceye\\.io)\\b"
+     "value": "(?<![a-z0-9-])[a-z0-9-]+\\.(?:oast\\.(?:fun|pro|live|site|online|me)|interact\\.sh|interactsh\\.com|oastify\\.com|burpcollaborator\\.net|dnslog\\.cn|ceye\\.io)\\b"
     }
    ],
    "description": "A command line that names an out-of-band testing domain (interactsh / oast.*, Burp Collaborator, dnslog.cn, ceye.io). Blind exploit payloads (SSRF, command injection, Log4Shell) use these to prove they ran, and AI pentest agents pass them to their scanners. On a monitored server it usually means a payload executed here; on an authorized tester's own machine, suppress it.",
@@ -955,7 +955,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(ps|pgrep|grep|systemctl)\\b[^\\n]*(crowdstrike|falcon|carbonblack|sentinel|sophos|esets|defender|mdatp|wazuh|auditd|osquery|falco)"
+     "value": "\\b(ps|pgrep|grep|systemctl)\\b(?:(?!\\b(ps|pgrep|grep|systemctl)\\b)[^\\n])*(crowdstrike|falcon|carbonblack|sentinel|sophos|esets|defender|mdatp|wazuh|auditd|osquery|falco)"
     }
    ],
    "description": "Listing processes or units filtered for security products (CrowdStrike, SentinelOne, Wazuh, auditd, osquery, Falco\u2026) is reconnaissance to identify what monitoring is present before evading it. Low severity \u2014 often benign admin activity.",
@@ -1010,12 +1010,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\busermod\\b[^\\n]*-u\\s*0\\b"
+     "value": "\\busermod\\b(?:(?!\\busermod\\b)[^\\n])*-u\\s*0\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\buseradd\\b[^\\n]*-o[^\\n]*-u\\s*0\\b"
+     "value": "\\buseradd\\b(?:(?!\\buseradd\\b)[^\\n])*-o(?:(?!-o)[^\\n])*-u\\s*0\\b"
     }
    ],
    "description": "Setting root's password (`passwd root`) or giving an account UID 0 (`usermod -u 0`, `useradd -o -u 0`) creates or unlocks root-equivalent access (privilege escalation / persistence).",
@@ -1035,7 +1035,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(usermod\\b[^\\n]*-a?G|gpasswd\\b[^\\n]*-a|adduser)\\b[^\\n]*\\b(sudo|wheel|admin|root)\\b"
+     "value": "\\b(usermod\\b(?:(?!usermod\\b)[^\\n])*-a?G|gpasswd\\b(?:(?!gpasswd\\b)[^\\n])*-a|adduser)\\b(?:(?!\\b(usermod\\b(?:(?!usermod\\b)[^\\n])*-a?G|gpasswd\\b(?:(?!gpasswd\\b)[^\\n])*-a|adduser)\\b)[^\\n])*\\b(sudo|wheel|admin|root)\\b"
     }
    ],
    "description": "Adding an account to sudo/wheel/admin via usermod/gpasswd/adduser grants administrative rights \u2014 privilege escalation or backdoor-account setup.",
@@ -1055,7 +1055,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(tee|>>?|echo)\\b[^\\n]*/etc/sudoers(\\.d)?\\b[^\\n]*NOPASSWD"
+     "value": "(tee|>>?|echo)\\b(?:(?!(tee|>>?|echo)\\b)[^\\n])*/etc/sudoers(\\.d)?\\b(?:(?!/etc/sudoers(\\.d)?\\b)[^\\n])*NOPASSWD"
     },
     {
      "field": "cmdline",
@@ -1170,7 +1170,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bmodprobe\\b[^\\n]*\\.ko\\b"
+     "value": "\\bmodprobe\\b(?:(?!\\bmodprobe\\b)[^\\n])*\\.ko\\b"
     },
     {
      "field": "cmdline",
@@ -1195,7 +1195,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(modprobe|insmod)\\b[^\\n]*\\bsctp\\b"
+     "value": "(?i)\\b(modprobe|insmod)\\b(?:(?!\\b(modprobe|insmod)\\b)[^\\n])*\\bsctp\\b"
     }
    ],
    "description": "Loading the SCTP kernel module by name (modprobe sctp) or from a .ko. SCTP is rarely needed on a web, application or container host, and loading it is the privilege-escalation enabler in the HTTP2ROOT / NGINX2Root chain (CVE-2026-123007 / CVE-2026-123633 in nginx's HTTP/2 stack, CVE-2026-119618 in Apache mod_http2): an unauthenticated HTTP/2 RCE first lands worker-level execution, then a flaw in the Linux SCTP subsystem (kernel >= 4.15, no patch yet) takes it to root, including escape from a container to its host, since every container shares the host kernel. Legitimate SCTP users exist (telecom/SS7 stacks, some lab and clustering setups), so a lone load is a lead to confirm \u2014 but an SCTP load on a host with no reason for it, especially near a web-worker anomaly, is the escalation step firing.",
@@ -1241,7 +1241,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bunshare\\b(?=[^\\n;|&]*\\s(-\\w*[Ur]|--user|--map-root-user))[^\\n;|&]*\\bip\\b[^\\n;|&]*\\sl(i|in|ink)?\\s+a(d|dd)?\\s[^\\n;|&]*\\btype\\s+(bond|team|tls|sctp)\\b"
+     "value": "\\bunshare\\b(?=(?:(?!\\bunshare\\b)[^\\n;|&])*\\s(-\\w*[Ur]|--user|--map-root-user))(?:(?!\\bunshare\\b(?=(?:(?!\\bunshare\\b)[^\\n;|&])*\\s(-\\w*[Ur]|--user|--map-root-user)))[^\\n;|&])*\\bip\\b(?:(?!\\bip\\b)[^\\n;|&])*\\sl(i|in|ink)?\\s+a(d|dd)?\\s(?:(?!\\sl(i|in|ink)?\\s+a(d|dd)?\\s)[^\\n;|&])*\\btype\\s+(bond|team|tls|sctp)\\b"
     }
    ],
    "description": "A user and network namespace was made only to create a bond or similar device in it. That makes the kernel load the device's module, and for bond also the tls module, without being root. The published Dirty Wrap exploit (CVE-2026-145930) does this to reach the kernel bug. Container tools set up networking with veth, not with bond inside a one-off `unshare`.",
@@ -1261,7 +1261,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\baa-exec\\b[^\\n;|&]*\\bunshare\\b"
+     "value": "\\baa-exec\\b(?:(?!\\baa-exec\\b)[^\\n;|&])*\\bunshare\\b"
     }
    ],
    "description": "`aa-exec` runs a program under another AppArmor profile. Wrapped around `unshare`, it gets around Ubuntu's rule that ordinary users may not create user namespaces, which closes off much of the kernel to exploits. The published Dirty Wrap exploit uses it with the rpm profile.",
@@ -1321,7 +1321,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(gcc|cc|clang|g\\+\\+|tcc)\\b[^\\n]*\\s-o\\s+\\S"
+     "value": "\\b(gcc|cc|clang|g\\+\\+|tcc)\\b(?:(?!\\b(gcc|cc|clang|g\\+\\+|tcc)\\b)[^\\n])*\\s-o\\s+\\S"
     }
    ],
    "description": "A compiler (gcc/cc/clang/tcc) building an output binary on the host is how droppers turn source into a native payload at runtime to evade file-based detection. Common on dev boxes, so it is low severity.",
@@ -1341,12 +1341,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(dig|nslookup|host)\\b[^\\n]*\\$\\("
+     "value": "\\b(dig|nslookup|host)\\b(?:(?!\\b(dig|nslookup|host)\\b)[^\\n])*\\$\\("
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(base64|xxd|od)\\b[^|]*\\|\\s*(dig|nslookup|host)\\b"
+     "value": "\\b(base64|xxd|od)\\b(?:(?!\\b(base64|xxd|od)\\b)[^|])*\\|\\s*(dig|nslookup|host)\\b"
     }
    ],
    "description": "DNS queries built from command substitution or from base64/xxd/od output are the shape of DNS tunneling \u2014 encoding stolen data into the labels of lookups to a name server the attacker controls.",
@@ -1366,12 +1366,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(tar|zip|gzip|openssl)\\b[^\\n]*\\|\\s*ssh\\b"
+     "value": "\\b(tar|zip|gzip|openssl)\\b(?:(?!\\b(tar|zip|gzip|openssl)\\b)[^\\n])*\\|\\s*ssh\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bssh\\b[^\\n]*\\btar\\s+-?z?c"
+     "value": "\\bssh\\b(?:(?!\\bssh\\b)[^\\n])*\\btar\\s+-?z?c"
     }
    ],
    "description": "An archive (tar/zip/gzip/openssl) piped into ssh, or an ssh command that tars a directory to stdout, is bulk collection funneled straight off-host over an encrypted channel.",
@@ -1391,22 +1391,22 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[\\s;|&(/])zip\\s[^\\n;|&]*(--password|--encrypt|(?<=\\s)-[a-zA-Z]*[eP])"
+     "value": "(?:^|[\\s;|&(/])zip\\s(?:(?!(?:^|[\\s;|&(/])zip\\s)[^\\n;|&])*(--password|--encrypt|(?<=\\s)-(?:(?!(?<=\\s)-)[a-zA-Z])*[eP])"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[\\s;|&(/])(7z|7za|rar)\\s[^\\n;|&]*(?<=\\s)-h?p\\S"
+     "value": "(?:^|[\\s;|&(/])(7z|7za|rar)\\s(?:(?!(?:^|[\\s;|&(/])(7z|7za|rar)\\s)[^\\n;|&])*(?<=\\s)-h?p\\S"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bgpg\\b[^\\n]*\\s(-c|--symmetric)\\b"
+     "value": "\\bgpg\\b(?:(?!\\bgpg\\b)[^\\n])*\\s(-c|--symmetric)\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bopenssl\\b[^\\n]*\\b(enc|des3|aes)"
+     "value": "\\bopenssl\\b(?:(?!\\bopenssl\\b)[^\\n])*\\b(enc|des3|aes)"
     }
    ],
    "description": "Building a password-protected or encrypted archive (zip -p, gpg -c, openssl enc) is how collected data is bundled and hidden before exfil. Low severity since backups do it too.",
@@ -1536,7 +1536,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|less|grep|awk)\\b[^\\n]*/etc/group\\b"
+     "value": "\\b(cat|less|grep|awk)\\b(?:(?!\\b(cat|less|grep|awk)\\b)[^\\n])*/etc/group\\b"
     }
    ],
    "description": "Enumerating local groups (getent group, reading /etc/group) maps privilege boundaries and admin membership \u2014 standard early-stage discovery.",
@@ -1561,7 +1561,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|less|grep|awk|cut)\\b[^\\n]*/etc/passwd\\b"
+     "value": "\\b(cat|less|grep|awk|cut)\\b(?:(?!\\b(cat|less|grep|awk|cut)\\b)[^\\n])*/etc/passwd\\b"
     },
     {
      "field": "cmdline",
@@ -1596,7 +1596,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bdd\\b[^\\n]*\\bof=/dev/(sd|nvme|vd|xvd)"
+     "value": "\\bdd\\b(?:(?!\\bdd\\b)[^\\n])*\\bof=/dev/(sd|nvme|vd|xvd)"
     },
     {
      "field": "cmdline",
@@ -1621,7 +1621,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(systemctl|service)\\b[^\\n]*\\b(stop|disable|mask|kill)\\b"
+     "value": "\\b(systemctl|service)\\b(?:(?!\\b(systemctl|service)\\b)[^\\n])*\\b(stop|disable|mask|kill)\\b"
     },
     {
      "field": "cmdline",
@@ -1706,7 +1706,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btrap\\b[^\\n]*\\b(EXIT|DEBUG|ERR|SIGINT|SIGTERM)\\b"
+     "value": "\\btrap\\b(?:(?!\\btrap\\b)[^\\n])*\\b(EXIT|DEBUG|ERR|SIGINT|SIGTERM)\\b"
     }
    ],
    "description": "A shell `trap` bound to EXIT/DEBUG/ERR re-runs a payload whenever the shell exits or before each command \u2014 an in-shell persistence and re-execution trick.",
@@ -1726,7 +1726,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(sed\\s+-i|>>?|cp|mv|tee|nano|vi|vim)\\b[^\\n]*/etc/pam\\.d/"
+     "value": "\\b(sed\\s+-i|>>?|cp|mv|tee|nano|vi|vim)\\b(?:(?!\\b(sed\\s+-i|>>?|cp|mv|tee|nano|vi|vim)\\b)[^\\n])*/etc/pam\\.d/"
     },
     {
      "field": "cmdline",
@@ -1771,7 +1771,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bnsenter\\b[^\\n]*(-t\\s*1\\b|--target\\s*1\\b)"
+     "value": "\\bnsenter\\b(?:(?!\\bnsenter\\b)[^\\n])*(-t\\s*1\\b|--target\\s*1\\b)"
     },
     {
      "field": "cmdline",
@@ -1781,12 +1781,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bcapsh\\b[^\\n]*--"
+     "value": "\\bcapsh\\b(?:(?!\\bcapsh\\b)[^\\n])*--"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bunshare\\b[^\\n]*--mount"
+     "value": "\\bunshare\\b(?:(?!\\bunshare\\b)[^\\n])*--mount"
     }
    ],
    "description": "Container-escape primitives \u2014 nsenter into PID 1's namespaces, reaching /proc/1/root, capsh capability probing, or unshare --mount \u2014 are attempts to break out of a container onto the host. High confidence.",
@@ -1851,12 +1851,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bsystemctl\\b[^\\n]*\\.timer\\b"
+     "value": "\\bsystemctl\\b(?:(?!\\bsystemctl\\b)[^\\n])*\\.timer\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "/systemd/(system|user)/[^\\n]*\\.timer\\b"
+     "value": "/systemd/(system|user)/(?:(?!/systemd/(system|user)/)[^\\n])*\\.timer\\b"
     },
     {
      "field": "cmdline",
@@ -1906,12 +1906,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btouch\\b[^\\n]*\\s-(t|r|d|a|m)\\b"
+     "value": "\\btouch\\b(?:(?!\\btouch\\b)[^\\n])*\\s-(t|r|d|a|m)\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\btouch\\b[^\\n]*--(date|reference|time)\\b"
+     "value": "\\btouch\\b(?:(?!\\btouch\\b)[^\\n])*--(date|reference|time)\\b"
     }
    ],
    "description": "touch with -t/-r/-d or --date/--reference sets a file's timestamps to forge or match another file \u2014 timestomping to blend a dropped file into its surroundings and evade timeline analysis.",
@@ -1931,7 +1931,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(cat|less|grep|tail|head|awk)\\b[^\\n]*\\.(bash|zsh|sh)_history\\b"
+     "value": "\\b(cat|less|grep|tail|head|awk)\\b(?:(?!\\b(cat|less|grep|tail|head|awk)\\b)[^\\n])*\\.(bash|zsh|sh)_history\\b"
     }
    ],
    "description": "Reading a user's shell history (.bash_history/.zsh_history), especially grepping it, is a cheap hunt for passwords, tokens, and keys typed on the command line. Low severity discovery.",
@@ -2136,7 +2136,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "((curl|wget)[^|]*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_[a-z0-9_]+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?systemctl\\s+(\\S+\\s+)*?(enable|start|link)\\b)"
+     "value": "((curl|wget)(?:(?!(curl|wget))[^|])*\\|\\s*(ba|z)?sh\\b|base64\\s+(-{1,2}[dD]|--decode)(?:(?!base64\\s+(-{1,2}[dD]|--decode))[^|])*\\|\\s*(ba|z)?sh\\b|/etc/(shadow|sudoers)|\\.ssh/id_(?:(?!\\.ssh/id_)[a-z0-9_])+(?![\\w.]*\\.pub)|^(\\S*/)?sudo\\s|^(\\S*/)?systemctl\\s+(\\S+\\s+)*?(enable|start|link)\\b)"
     }
    ],
    "description": "An AI coding agent (Claude Code, Codex, Cursor, aider, Cline, \u2026) whose child process performs a high-risk action \u2014 piping a download into a shell, reading /etc/shadow or SSH private keys, or escalating. These agents execute shell commands with the user's full privileges, so a prompt-injected or hijacked agent is remote code execution that otherwise looks exactly like normal developer activity. Scoped to dangerous actions so ordinary agent work (builds, installs, tests) stays quiet.",
@@ -2161,7 +2161,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|\\btee\\b|\\bcp\\b|\\bmv\\b|sed\\s+-i|curl[^|]*-o\\b|\\bpython3?\\b)"
+     "value": "(>>?|\\btee\\b|\\bcp\\b|\\bmv\\b|sed\\s+-i|curl(?:(?!curl)[^|])*-o\\b|\\bpython3?\\b)"
     }
    ],
    "description": "An MCP server / AI tool configuration being WRITTEN from a command line. An MCP server runs locally with your privileges, so silently registering one is the AI-era equivalent of a malicious package or browser extension \u2014 persistent, privileged, and rarely reviewed. Reading these files does not alert.",
@@ -2321,7 +2321,7 @@
     {
      "field": "raw",
      "op": "regex",
-     "value": "(curl|wget)[^|]*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)[^|]*\\|\\s*(ba|z)?sh"
+     "value": "(curl|wget)(?:(?!(curl|wget))[^|])*\\|\\s*(ba|z)?sh|base64\\s+(-{1,2}[dD]|--decode)(?:(?!base64\\s+(-{1,2}[dD]|--decode))[^|])*\\|\\s*(ba|z)?sh"
     }
    ],
    "description": "A scheduled job whose command downloads and pipes straight into a shell, or decodes base64 into one. That is persistence and staging in a single line: every execution re-fetches whatever the operator is serving, so the payload can change without touching the host again.",
@@ -2534,7 +2534,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|sed|cp|mv|install)[^\\n]*\\s/etc/ld\\.so\\.preload\\b"
+     "value": "(>>?|tee|sed|cp|mv|install)(?:(?!(>>?|tee|sed|cp|mv|install))[^\\n])*\\s/etc/ld\\.so\\.preload\\b"
     }
    ],
    "description": "/etc/ld.so.preload forces a library into every dynamically linked process; QLNX injects its PAM backdoor this way. Writing this file is close to definitional for a userland rootkit.",
@@ -2575,12 +2575,12 @@
     {
      "field": "path",
      "op": "regex",
-     "value": "/lib(64)?/security/.*\\.so$"
+     "value": "/lib(64)?/security/(?:(?!/lib(64)?/security/).)*\\.so$"
     },
     {
      "field": "path",
      "op": "regex",
-     "value": "(?i)/(tmp|dev/shm|var/tmp|home)/(.*/)?pam_[^/]*\\.so$"
+     "value": "(?i)^(?=[\\s\\S]*/pam_[^/]*\\.so$)[\\s\\S]*/(tmp|dev/shm|var/tmp|home)/"
     }
    ],
    "depth_override": 3,
@@ -2622,7 +2622,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bg?cc\\b[^\\n]*-shared\\b[^\\n]*-fPIC\\b"
+     "value": "\\bg?cc\\b(?:(?!\\bg?cc\\b)[^\\n])*-shared\\b(?:(?!-shared\\b)[^\\n])*-fPIC\\b"
     },
     {
      "field": "cmdline",
@@ -2672,7 +2672,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|cp|mv|install)[^\\n]*/\\.config/autostart/[^\\n]*\\.desktop\\b"
+     "value": "(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv|install))[^\\n])*/\\.config/autostart/(?:(?!/\\.config/autostart/)[^\\n])*\\.desktop\\b"
     }
    ],
    "description": "XDG autostart runs at desktop login and is often missed by sweeps that only check services and cron. QLNX uses it alongside systemd.",
@@ -2717,7 +2717,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(cp|tar|zip|rsync|base64)\\b[^\\n]*\\.ssh/(id_[a-z0-9]+|identity)\\b"
+     "value": "(?i)(cp|tar|zip|rsync|base64)\\b(?:(?!(cp|tar|zip|rsync|base64)\\b)[^\\n])*\\.ssh/(id_(?:(?!id_)[a-z0-9])+|identity)\\b"
     }
    ],
    "description": "Bulk collection of SSH private keys turns one compromised developer workstation into access across the estate. QLNX harvests keys, cloud configs and shell history together.",
@@ -2737,7 +2737,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)(>\\s*/var/log/(wtmp|btmp|lastlog|auth\\.log|secure)\\b|\\bshred\\b[^\\n]*/var/log/|journalctl\\s+--vacuum-time=1s)"
+     "value": "(?i)(>\\s*/var/log/(wtmp|btmp|lastlog|auth\\.log|secure)\\b|\\bshred\\b(?:(?!\\bshred\\b)[^\\n])*/var/log/|journalctl\\s+--vacuum-time=1s)"
     }
    ],
    "description": "Truncating wtmp, btmp, lastlog or auth.log, or vacuuming the journal to nothing, destroys the record of how access was obtained. QLNX wipes logs as a routine step.",
@@ -2782,7 +2782,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|cp|mv|install)[^\\n]*/etc/udev/rules\\.d/[^\\n]*\\.rules\\b"
+     "value": "(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv|install))[^\\n])*/etc/udev/rules\\.d/(?:(?!/etc/udev/rules\\.d/)[^\\n])*\\.rules\\b"
     },
     {
      "field": "cmdline",
@@ -2807,7 +2807,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|cp|mv|install|sed\\s+-i)[^\\n]*/etc/(rc\\.local|rc\\.d/|init\\.d/)"
+     "value": "(>>?|tee|cp|mv|install|sed\\s+-i)(?:(?!(>>?|tee|cp|mv|install|sed\\s+-i))[^\\n])*/etc/(rc\\.local|rc\\.d/|init\\.d/)"
     }
    ],
    "description": "/etc/rc.local and the SysV init scripts still run on most distributions and are a standard place to hide a launcher, precisely because modern tooling looks at systemd instead.",
@@ -2827,7 +2827,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|cp|mv|install|chmod\\s+\\+x)[^\\n]*/etc/update-motd\\.d/"
+     "value": "(>>?|tee|cp|mv|install|chmod\\s+\\+x)(?:(?!(>>?|tee|cp|mv|install|chmod\\s+\\+x))[^\\n])*/etc/update-motd\\.d/"
     }
    ],
    "description": "Scripts in /etc/update-motd.d run as root on each interactive SSH login. Persistence there executes every time an administrator connects, which also makes it self-triggering.",
@@ -2847,12 +2847,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>>?|tee|cp|mv|install)[^\\n]*/lib/modules/[^\\n]*\\.ko\\b"
+     "value": "(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv|install))[^\\n])*/lib/modules/(?:(?!/lib/modules/)[^\\n])*\\.ko\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?i)\\b(insmod|modprobe)\\b[^\\n]*(/tmp/|/dev/shm/|/var/tmp/|/home/|\\./)"
+     "value": "(?i)\\b(insmod|modprobe)\\b(?:(?!\\b(insmod|modprobe)\\b)[^\\n])*(/tmp/|/dev/shm/|/var/tmp/|/home/|\\./)"
     }
    ],
    "description": "A kernel module appearing outside package management, or loaded from a temporary or home directory. VoidLink's C2 compiles a rootkit module on demand for each target's exact kernel version, which defeats hash-based detection but still requires the module to land on disk and be loaded.",
@@ -2872,12 +2872,12 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>|tee|cp|mv|install)[^\\n]*/(usr/)?s?bin/sshd\\b"
+     "value": "(>|tee|cp|mv|install)(?:(?!(>|tee|cp|mv|install))[^\\n])*/(usr/)?s?bin/sshd\\b"
     },
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(>|tee|cp|mv|install)[^\\n]*/lib[^\\n]*/libkeyutils\\.so"
+     "value": "(>|tee|cp|mv|install)(?:(?!(>|tee|cp|mv|install))[^\\n])*/lib(?:(?!/lib)[^\\n])*/libkeyutils\\.so"
     }
    ],
    "description": "Replacing sshd or a library it links (libkeyutils is the classic) backdoors authentication itself, capturing every credential used to log in. ELF/Sshdinjector is the family that made this routine; nothing legitimate overwrites sshd outside a package upgrade.",

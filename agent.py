@@ -587,7 +587,7 @@ SHELL_RULES = [
      "stripping Gatekeeper quarantine", "T1553.001", 70),
     (re.compile(r"\bdscl\s+\.\s+-create\s+/Users\b|\bsysadminctl\b[^\n]*-addUser\b"),
      "creating a local account", "T1136.001", 70),
-    (re.compile(r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b"),
+    (re.compile(r"(curl|wget)\b(?:(?!(curl|wget)\b)[^|])*\|\s*(sudo\s+)?(ba|z)?sh\b"),
      "piping a download into a shell", "T1059.004", 65),
     (re.compile(r"\b(history\s+-c|rm\b[^\n]*\.(zsh|bash)_history|>\s*~?/?\.?(zsh|bash)_history)\b"),
      "clearing shell history", "T1070.003", 60),
@@ -605,9 +605,10 @@ SHELL_RULES = [
      "installing boot/event persistence", "T1546.014", 75),
     (re.compile(r"defaults\s+write\b[^\n]*com\.apple\.loginwindow[^\n]*(LoginHook|LogoutHook)"),
      "installing a loginwindow hook", "T1547.007", 70),
-    (re.compile(r"(>>|\btee\b)[^\n]*/?\.(bash_profile|bashrc|bash_login|zshrc|zshenv|zprofile|profile)(['\"\s]|$)"),
+    (re.compile(r"(>>|\btee\b)(?:(?!(>>|\btee\b))[^\n])*/?\.(bash_profile|bashrc|bash_login|zshrc|zshenv"
+                r"|zprofile|profile)(['\"\s]|$)"),
      "persistence via shell init file", "T1546.004", 55),
-    (re.compile(r"\bchmod\b[^\n]*\b([ug]\+[rwx]*s|[42][0-7]{3})\b"),
+    (re.compile(r"\bchmod\b(?:(?!\bchmod\b)[^\n])*\b([ug]\+(?:(?![ug]\+)[rwx])*s|[42][0-7]{3})\b"),
      "setting a setuid/setgid bit", "T1548.001", 55),
     (re.compile(r"(?i)\b(dig|nslookup|host)\b[^\n]*base64|\bsplit\b\s+-b\b"),
      "possible data exfiltration prep", "T1048.003", 45),
@@ -724,7 +725,7 @@ BUILTIN_RULES = [
        [_c("cmdline", "contains", "/dev/tcp/"), _c("cmdline", "regex", r"\bbash\s+-i\b"),
         _c("cmdline", "regex", r"\bn(c|cat)\b[^|]*\s-e\b")]),
     _b("b-curlpipe", "Download piped into a shell", "high", "T1059.004",
-       [_c("cmdline", "regex", r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b")]),
+       [_c("cmdline", "regex", r"(curl|wget)\b(?:(?!(curl|wget)\b)[^|])*\|\s*(sudo\s+)?(ba|z)?sh\b")]),
     _b("b-b64pipe", "Base64-decoded payload piped to a shell", "high", "T1140",
        [_c("cmdline", "regex", r"base64\s+(-{1,2}[dD]|--decode)\b[^|]*\|\s*(ba|z)?sh\b")]),
     _b("b-osa-cred", "AppleScript credential prompt (phishing)", "high", "T1056.002",
@@ -774,25 +775,29 @@ BUILTIN_RULES = [
        [_c("cmdline", "regex", r"com\.apple\.TCC/TCC\.db")]),
     _b("b-apfs-snapshot-mount", "APFS local snapshot mounted (TCC bypass for protected files)",
        "high", "T1006",
-       [_c("cmdline", "regex", r"\bmount_apfs\b[^\n]*(-s|snapshot)"),
+       [_c("cmdline", "regex", r"\bmount_apfs\b(?:(?!\bmount_apfs\b)[^\n])*(-s|snapshot)"),
         _c("cmdline", "regex", r"(?i)com\.apple\.TimeMachine[^\n]*local")]),
     _b("b-keychain-copy", "Login keychain file copied or archived", "critical", "T1555.001",
-       [_c("cmdline", "regex", r"(?i)(cp|ditto|rsync|zip|tar)\b[^\n]*login\.keychain(-db)?\b")]),
+       [_c("cmdline", "regex", r"(?i)(cp|ditto|rsync|zip|tar)\b(?:(?!(cp|ditto|rsync|zip"
+                               r"|tar)\b)[^\n])*login\.keychain(-db)?\b")]),
     _b("b-browser-profile-sweep", "Browser profile databases collected in bulk", "high", "T1539",
-       [_c("cmdline", "regex", r"(?i)(cp|ditto|rsync|zip|tar)\b[^\n]*(Cookies|Login Data|Local Storage|leveldb)"),
+       [_c("cmdline", "regex", r"(?i)(cp|ditto|rsync|zip|tar)\b(?:(?!(cp|ditto|rsync|zip"
+                               r"|tar)\b)[^\n])*(Cookies|Login Data|Local Storage|leveldb)"),
         _c("cmdline", "regex", r"(?i)(Chrome|Brave|Arc|Edge|Firefox|Opera)")], match="all"),
     # ---- Credential access ----
     _b("b-keychain-dump", "Keychain dumped via security CLI", "high", "T1555.001",
        [_c("cmdline", "contains", "dump-keychain")]),
     _b("b-keychain-find", "Keychain password queried via security CLI", "medium", "T1555.001",
-       [_c("cmdline", "regex", r"security\b[^\n]*find-(generic|internet)-password")]),
+       [_c("cmdline", "regex", r"security\b(?:(?!security\b)[^\n])*find-(generic|internet)-password")]),
     _b("b-lazagne", "LaZagne credential-harvesting tool", "high", "T1555",
        [_c("label", "icontains", "lazagne"), _c("cmdline", "icontains", "lazagne")]),
     _b("b-cloud-creds", "Cloud credential file access", "medium", "T1552.001",
        [_c("cmdline", "contains", ".aws/credentials"), _c("cmdline", "contains", ".config/gcloud"),
         _c("cmdline", "contains", ".oci/"), _c("cmdline", "contains", ".azure/")]),
     _b("b-ssh-keys", "SSH private-key access", "medium", "T1552.004",
-       [_c("cmdline", "regex", r"\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\b[^|]*\bid_(rsa|dsa|ecdsa|ed25519)\b")]),
+       [_c("cmdline", "regex", r"\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\b(?:(?!\b(cat|cp|scp"
+                               r"|rsync|tar|gpg|base64|grep|find|less|more)\b)[^|])*\bid_(rsa|dsa|ecdsa"
+                               r"|ed25519)\b")]),
     _b("b-cookies", "Browser cookie theft", "medium", "T1539",
        [_c("cmdline", "contains", "Cookies.binarycookies"), _c("cmdline", "contains", "--remote-debugging-port")]),
     # ---- Defense evasion ----
@@ -801,17 +806,19 @@ BUILTIN_RULES = [
     _b("b-gatekeeper-off", "Gatekeeper disabled", "high", "T1562.001",
        [_c("cmdline", "contains", "--master-disable")]),
     _b("b-fw-off", "Application firewall disabled", "medium", "T1562.004",
-       [_c("cmdline", "regex", r"socketfilterfw\b[^\n]*--setglobalstate\s+off")]),
+       [_c("cmdline", "regex", r"socketfilterfw\b(?:(?!socketfilterfw\b)[^\n])*--setglobalstate\s+off")]),
     _b("b-edr-tamper", "Security tool tampering (unload / kill EDR)", "high", "T1562.001",
-       [_c("cmdline", "regex", r"\b(launchctl\s+(unload|bootout|remove|disable)|kextunload|killall|pkill|kill)\b[^\n]*"
-                               r"(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\s?snitch|littlesnitch|"
-                               r"sentinel|wdav|mdatp|defender|umbrella|opendns|sophos|esets|santad?)")]),
+       [_c("cmdline", "regex", r"\b(launchctl\s+(unload|bootout|remove|disable)|kextunload|killall|pkill"
+                               r"|kill)\b(?:(?!\b(launchctl\s+(unload|bootout|remove|disable)|kextunload"
+                               r"|killall|pkill|kill)\b)[^\n])*(crowdstrike|falcon|csagent|carbonblack"
+                               r"|cbdaemon|little\s?snitch|littlesnitch|sentinel|wdav|mdatp|defender|umbrella"
+                               r"|opendns|sophos|esets|santad?)")]),
     _b("b-rootca", "Root CA certificate installed", "high", "T1553.004",
-       [_c("cmdline", "regex", r"security\b[^\n]*add-trusted-cert")]),
+       [_c("cmdline", "regex", r"security\b(?:(?!security\b)[^\n])*add-trusted-cert")]),
     _b("b-tmutil-off", "Time Machine backups disabled", "medium", "T1490",
        [_c("cmdline", "regex", r"tmutil\s+(disable|disablelocal|deletelocalsnapshots)")]),
     _b("b-quarantine-strip", "Gatekeeper quarantine attribute removed", "medium", "T1553.005",
-       [_c("cmdline", "regex", r"xattr\b[^\n]*com\.apple\.quarantine")]),
+       [_c("cmdline", "regex", r"xattr\b(?:(?!xattr\b)[^\n])*com\.apple\.quarantine")]),
     _b("b-log-erase", "Unified logs cleared", "medium", "T1070",
        [_c("cmdline", "regex", r"\blog\s+erase\b")]),
     _b("b-hist-off", "Shell history logging disabled", "medium", "T1070.003",
@@ -820,12 +827,12 @@ BUILTIN_RULES = [
     _b("b-screencap", "Silent screen capture", "medium", "T1113",
        [_c("cmdline", "icontains", "screencapture"), _c("cmdline", "regex", r"\s-x\b")], match="all"),
     _b("b-openssl-enc", "File encryption via openssl (staging / ransomware)", "medium", "T1486",
-       [_c("cmdline", "regex", r"openssl\s+enc\b[^\n]*\s-e\b")]),
+       [_c("cmdline", "regex", r"openssl\s+enc\b(?:(?!openssl\s+enc\b)[^\n])*\s-e\b")]),
     # ---- C2 / exfiltration ----
     _b("b-tunnel", "Tunneling / reverse-proxy tool", "high", "T1572",
        [_c("label", "eq", "cloudflared"), _c("label", "eq", "ngrok"), _c("label", "eq", "devtunnel"),
-        _c("cmdline", "regex", r"cloudflared\b[^\n]*tunnel"), _c("cmdline", "regex", r"\bngrok\b"),
-        _c("cmdline", "regex", r"\bcode\b[^\n]*\btunnel\b"), _c("cmdline", "regex", r"\bssh\b[^\n]*\s-R\s")]),
+        _c("cmdline", "regex", r"cloudflared\b(?:(?!cloudflared\b)[^\n])*tunnel"), _c("cmdline", "regex", r"\bngrok\b"),
+        _c("cmdline", "regex", r"\bcode\b(?:(?!\bcode\b)[^\n])*\btunnel\b"), _c("cmdline", "regex", r"\bssh\b(?:(?!\bssh\b)[^\n])*\s-R\s")]),
     _b("b-tor", "Tor anonymizing proxy", "medium", "T1090.003",
        [_c("label", "eq", "tor"), _c("cmdline", "regex", r"--SocksPort\b")]),
     # ---- Connection peer is anonymization / VPN infrastructure (needs Geo/ASN enrichment) ----
@@ -865,46 +872,56 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
                                r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
     _b("b-oast-callback", "Out-of-band testing domain in a command line", "medium", "T1071",
-       [_c("cmdline", "regex", r"\b[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)|interact\.sh|"
-                               r"interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b")]),
+       [_c("cmdline", "regex", r"(?<![a-z0-9-])[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)"
+                               r"|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn"
+                               r"|ceye\.io)\b")]),
     # ---- Discovery ----
     _b("b-nmap", "Network port scanner (nmap)", "medium", "T1046",
        [_c("label", "eq", "nmap"), _c("cmdline", "regex", r"\bnmap\b")]),
     _b("b-sniff", "Network packet sniffing", "medium", "T1040",
        [_c("label", "eq", "tcpdump"), _c("label", "eq", "tshark"), _c("cmdline", "regex", r"/dev/bpf")]),
     _b("b-secsw-disco", "Security-software discovery", "low", "T1518.001",
-       [_c("cmdline", "regex", r"(?i)\b(ps|pgrep|grep|mdfind|find|ls|cat)\b[^\n;&]*"
-                               r"(crowdstrike|falcon|csagent|carbonblack|cbdaemon|little\s?snitch|littlesnitch|"
-                               r"sentinel|sophos|(?<![a-z])eset|defender|mdatp|wdav|santa|jamf|kolide|nessus|osquery)")]),
+       [_c("cmdline", "regex", r"(?i)\b(ps|pgrep|grep|mdfind|find|ls|cat)\b(?:(?!\b(ps|pgrep|grep|mdfind|find"
+                               r"|ls|cat)\b)[^\n;&])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon"
+                               r"|little\s?snitch|littlesnitch|sentinel|sophos|(?<![a-z])eset|defender|mdatp"
+                               r"|wdav|santa|jamf|kolide|nessus|osquery)")]),
     _b("b-vm-disco", "Virtualization / sandbox detection", "low", "T1497.001",
-       [_c("cmdline", "regex", r"(?i)(ioreg|system_profiler|sysctl)\b[^\n]*(VirtualBox|VMware|Parallels|QEMU|hypervisor)")]),
+       [_c("cmdline", "regex", r"(?i)(ioreg|system_profiler|sysctl)\b(?:(?!(ioreg|system_profiler"
+                               r"|sysctl)\b)[^\n])*(VirtualBox|VMware|Parallels|QEMU|hypervisor)")]),
     # ---- Privilege / account manipulation ----
     _b("b-root-enable", "Root account enabled", "high", "T1078.003",
        [_c("cmdline", "regex", r"\bdsenableroot\b")]),
     _b("b-admin-add", "User added to admin group", "high", "T1078.003",
-       [_c("cmdline", "regex", r"dseditgroup\b[^\n]*\sadmin\b")]),
+       [_c("cmdline", "regex", r"dseditgroup\b(?:(?!dseditgroup\b)[^\n])*\sadmin\b")]),
     _b("b-user-create", "Local user created (dscl / sysadminctl)", "medium", "T1136.001",
-       [_c("cmdline", "regex", r"dscl\s+\.\s+-create\s+/Users"), _c("cmdline", "regex", r"sysadminctl\b[^\n]*-addUser")]),
+       [_c("cmdline", "regex", r"dscl\s+\.\s+-create\s+/Users"), _c("cmdline", "regex", r"sysadminctl\b(?:(?!sysadminctl\b)[^\n])*"
+                                                                                        r"-addUser")]),
     _b("b-user-delete", "Local user deleted (account access removal)", "medium", "T1531",
-       [_c("cmdline", "regex", r"dscl\s+\.\s+-delete\s+/Users"), _c("cmdline", "regex", r"sysadminctl\b[^\n]*-deleteUser")]),
+       [_c("cmdline", "regex", r"dscl\s+\.\s+-delete\s+/Users"), _c("cmdline", "regex", r"sysadminctl\b(?:(?!sysadminctl\b)[^\n])*"
+                                                                                        r"-deleteUser")]),
     # ---- Remote access enablement ----
     _b("b-ard-enable", "Apple Remote Desktop / screen sharing enabled", "medium", "T1021.005",
-       [_c("cmdline", "regex", r"kickstart\b[^\n]*-activate"), _c("cmdline", "regex", r"launchctl\b[^\n]*com\.apple\.screensharing")]),
+       [_c("cmdline", "regex", r"kickstart\b(?:(?!kickstart\b)[^\n])*-activate"), _c("cmdline", "regex", r"launchctl\b(?:(?!launchctl\b)[^\n])*com"
+                                                                                      r"\.apple\.screensharing")]),
     _b("b-guest-enable", "Guest account enabled", "medium", "T1078.001",
-       [_c("cmdline", "regex", r"sysadminctl\b[^\n]*-guestAccount\s+on\b")]),
+       [_c("cmdline", "regex", r"sysadminctl\b(?:(?!sysadminctl\b)[^\n])*-guestAccount\s+on\b")]),
     # ---- Persistence / autostart (surfaces the ART atomics the cron+launchd walk misses) ----
     _b("b-rc-common", "Persistence via /etc/rc.common", "high", "T1037.004",
-       [_c("cmdline", "regex", r"(>>?|\btee\b)[^\n]*/etc/rc\.common\b")]),
+       [_c("cmdline", "regex", r"(>>?|\btee\b)(?:(?!(>>?|\btee\b))[^\n])*/etc/rc\.common\b")]),
     _b("b-startupitems", "Legacy StartupItems persistence", "medium", "T1037.005",
-       [_c("cmdline", "regex", r"\b(cp|mv|touch|tee|install|ln)\b[^\n]*/Library/StartupItems/")]),
+       [_c("cmdline", "regex", r"\b(cp|mv|touch|tee|install|ln)\b(?:(?!\b(cp|mv|touch|tee|install"
+                               r"|ln)\b)[^\n])*/Library/StartupItems/")]),
     _b("b-shellrc-persist", "Persistence via shell init file", "medium", "T1546.004",
-       [_c("cmdline", "regex", r"(>>|\btee\b)[^\n]*/?\.(bash_profile|bashrc|bash_login|zshrc|zshenv|zprofile|profile)(['\"\s]|$)")]),
+       [_c("cmdline", "regex", r"(>>|\btee\b)(?:(?!(>>|\btee\b))[^\n])*/?\.(bash_profile|bashrc|bash_login"
+                               r"|zshrc|zshenv|zprofile|profile)(['\"\s]|$)")]),
     _b("b-trap-persist", "Bash trap handler (persistence / command logging)", "medium", "T1546.005",
-       [_c("cmdline", "regex", r"\btrap\b[^\n]*\b(EXIT|DEBUG|SIGINT|ERR)\b")]),
+       [_c("cmdline", "regex", r"\btrap\b(?:(?!\btrap\b)[^\n])*\b(EXIT|DEBUG|SIGINT|ERR)\b")]),
     _b("b-emond", "Persistence via emond event monitor", "high", "T1546.014",
        [_c("cmdline", "regex", r"/etc/emond\.d/|/private/var/db/emondClients")]),
     _b("b-python-hook", "Python startup-hook persistence", "medium", "T1546.018",
-       [_c("cmdline", "regex", r"\.pth\b[^\n]*(site-packages|site\.getusersitepackages)|(site-packages|getusersitepackages)[^\n]*\.pth\b"),
+       [_c("cmdline", "regex", r"\.pth\b(?:(?!\.pth\b)[^\n])*(site-packages|site\.getusersitepackages)"
+                               r"|(site-packages|getusersitepackages)(?:(?!(site-packages"
+                               r"|getusersitepackages))[^\n])*\.pth\b"),
         _c("cmdline", "regex", r"\b(user|site)customize\.py\b")]),
     _b("b-loginhook", "loginwindow LoginHook / re-opened-apps persistence", "high", "T1547.007",
        [_c("cmdline", "regex", r"defaults\s+write\b[^\n]*com\.apple\.loginwindow[^\n]*(LoginHook|LogoutHook)"),
@@ -915,73 +932,87 @@ BUILTIN_RULES = [
     _b("b-dyld-inject", "Dylib injection via DYLD_INSERT_LIBRARIES", "high", "T1574.006",
        [_c("cmdline", "regex", r"\bDYLD_INSERT_LIBRARIES\s*=")]),
     _b("b-compile-drop", "Compile-after-delivery from a temp/staging path", "low", "T1027.004",
-       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:\S*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s[^\n;|&]*(-o\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
+       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+"
+                               r"|clang\+\+)\s(?:(?!(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+"
+                               r"|clang\+\+)\s)[^\n;|&])*(-o\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
         _c("cmdline", "regex", r"\bgo\s+run\b[^\n]*(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)")]),
     _b("b-upx", "UPX-packed binary", "low", "T1027.002",
        [_c("label", "eq", "upx"), _c("cmdline", "regex", r"\bupx\b\s+(-|--)")]),
     # ---- Privilege escalation ----
     _b("b-setuid", "SetUID/SetGID bit set on a file", "medium", "T1548.001",
-       [_c("cmdline", "regex", r"\bchmod\b[^\n]*\b([ug]\+[rwx]*s|[42][0-7]{3})\b")]),
+       [_c("cmdline", "regex", r"\bchmod\b(?:(?!\bchmod\b)[^\n])*\b([ug]\+(?:(?![ug]\+)[rwx])*s|[42][0-7]{3})\b")]),
     # ---- Discovery ----
     _b("b-kext-disco", "Kernel-extension / driver discovery", "low", "T1652",
        [_c("label", "eq", "kextstat"), _c("label", "eq", "kextfind"),
         _c("cmdline", "regex", r"\bkext(stat|find)\b|\bkmutil\s+showloaded\b")]),
     _b("b-bookmark-disco", "Browser bookmark discovery", "low", "T1217",
-       [_c("cmdline", "regex", r"\b(find|cat|grep|ls|strings)\b[^\n]*(places\.sqlite|/Bookmarks\b|Bookmarks\.plist)")]),
+       [_c("cmdline", "regex", r"\b(find|cat|grep|ls|strings)\b(?:(?!\b(find|cat|grep|ls"
+                               r"|strings)\b)[^\n])*(places\.sqlite|/Bookmarks\b|Bookmarks\.plist)")]),
     _b("b-pwpolicy-disco", "Password-policy discovery", "low", "T1201",
-       [_c("cmdline", "regex", r"\bpwpolicy\b[^\n]*getaccountpolicies")]),
+       [_c("cmdline", "regex", r"\bpwpolicy\b(?:(?!\bpwpolicy\b)[^\n])*getaccountpolicies")]),
     _b("b-account-disco", "Local account / group enumeration", "low", "T1087.001",
        [_c("cmdline", "regex", r"\bdscl\s+\.\s+-?list\s+/(Users|Groups)\b"),
         _c("cmdline", "regex", r"\bdscacheutil\s+-q\s+(user|group)\b")]),
     _b("b-geo-disco", "Host geolocation via IP-lookup service", "low", "T1614",
-       [_c("cmdline", "regex", r"(?i)\b(curl|wget)\b[^\n]*(ipinfo\.io|ifconfig\.me|ip-api\.com|ipapi\.co|icanhazip\.com|ident\.me|checkip\.\w|wtfismyip|myexternalip|api\.myip)")]),
+       [_c("cmdline", "regex", r"(?i)\b(curl|wget)\b(?:(?!\b(curl|wget)\b)[^\n])*(ipinfo\.io|ifconfig\.me"
+                               r"|ip-api\.com|ipapi\.co|icanhazip\.com|ident\.me|checkip\.\w|wtfismyip"
+                               r"|myexternalip|api\.myip)")]),
     _b("b-proxy-config", "System web/SOCKS proxy configured", "medium", "T1090.001",
        [_c("cmdline", "regex", r"networksetup\s+-set(web|secureweb|socksfirewall)proxy\b")]),
     # ---- Collection / staging ----
     _b("b-archive-enc", "Collected data archived + encrypted (staging)", "medium", "T1560.001",
-       [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s[^\n;|&]*(--password|--encrypt|(?<=\s)-[a-zA-Z]*[eP])"),
-        _c("cmdline", "regex", r"\bgpg\b[^\n]*(--symmetric|\s-c\b)[^\n]*(tar|zip|\.gz|\.tar)"),
-        _c("cmdline", "regex", r"\btar\b[^\n]*\|[^\n]*\b(openssl|gpg)\b")]),
+       [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s(?:(?!(?:^|[\s;|&(/])zip\s)[^\n;|&])*(--password"
+                               r"|--encrypt|(?<=\s)-(?:(?!(?<=\s)-)[a-zA-Z])*[eP])"),
+        _c("cmdline", "regex", r"\bgpg\b(?:(?!\bgpg\b)[^\n])*(--symmetric|\s-c\b)(?:(?!(--symmetric"
+                               r"|\s-c\b))[^\n])*(tar|zip|\.gz|\.tar)"),
+        _c("cmdline", "regex", r"\btar\b(?:(?!\btar\b)[^\n])*\|(?:(?!\|)[^\n])*\b(openssl|gpg)\b")]),
     _b("b-browser-creds", "Browser saved-credential store access", "medium", "T1555.003",
-       [_c("cmdline", "regex", r"(?i)(Chrome|Chromium|Edge|Brave)[^\n]*Login Data|logins\.json|key4\.db|signons\.sqlite")]),
+       [_c("cmdline", "regex", r"(?i)(Chrome|Chromium|Edge|Brave)(?:(?!(Chrome|Chromium|Edge"
+                               r"|Brave))[^\n])*Login Data|logins\.json|key4\.db|signons\.sqlite")]),
     _b("b-notes-db", "Apple Notes database access", "medium", "T1005",
        [_c("cmdline", "regex", r"group\.com\.apple\.notes|NoteStore\.sqlite")]),
     _b("b-mailbox", "Local mailbox data copied / manipulated", "medium", "T1070.008",
-       [_c("cmdline", "regex", r"\b(cp|rsync|tar|mv|zip|ditto)\b[^\n]*/Library/Mail\b")]),
+       [_c("cmdline", "regex", r"\b(cp|rsync|tar|mv|zip|ditto)\b(?:(?!\b(cp|rsync|tar|mv|zip"
+                               r"|ditto)\b)[^\n])*/Library/Mail\b")]),
     _b("b-clipboard-exec", "Command executed straight from the clipboard", "medium", "T1115",
        [_c("cmdline", "regex", r"\$\(\s*pbpaste\s*\)"),
-        _c("cmdline", "regex", r"\bpbpaste\b[^\n]*\|\s*(ba|z)?sh\b")]),
+        _c("cmdline", "regex", r"\bpbpaste\b(?:(?!\bpbpaste\b)[^\n])*\|\s*(ba|z)?sh\b")]),
     # ---- Exfiltration ----
     _b("b-split-exfil", "File split into size-limited chunks (exfil prep)", "low", "T1030",
        [_c("cmdline", "regex", r"\bsplit\b\s+-b\b")]),
     _b("b-dns-exfil", "DNS-tunnelled exfiltration", "medium", "T1048.003",
-       [_c("cmdline", "regex", r"(?i)\b(dig|nslookup|host)\b[^\n]*base64")]),
+       [_c("cmdline", "regex", r"(?i)\b(dig|nslookup|host)\b(?:(?!\b(dig|nslookup|host)\b)[^\n])*base64")]),
     _b("b-ssh-exfil", "Data piped out over SSH (alternative-protocol exfil)", "medium", "T1048",
-       [_c("cmdline", "regex", r"\btar\b[^\n]*\|[^\n]*\bssh\b"),
-        _c("cmdline", "regex", r"\bssh\b[^\n]*\btar\s+-?[zc]")]),
+       [_c("cmdline", "regex", r"\btar\b(?:(?!\btar\b)[^\n])*\|(?:(?!\|)[^\n])*\bssh\b"),
+        _c("cmdline", "regex", r"\bssh\b(?:(?!\bssh\b)[^\n])*\btar\s+-?[zc]")]),
     _b("b-webhook-exfil", "Exfiltration to a chat/webhook endpoint", "medium", "T1567.004",
-       [_c("cmdline", "regex", r"(?i)\b(curl|wget)\b[^\n]*(discord(app)?\.com/api/webhooks|hooks\.slack\.com|api\.telegram\.org/bot|webhook\.site)")]),
+       [_c("cmdline", "regex", r"(?i)\b(curl|wget)\b(?:(?!\b(curl|wget)\b)[^\n])*(discord(app)?\.com/api/webhoo"
+                               r"ks|hooks\.slack\.com|api\.telegram\.org/bot|webhook\.site)")]),
     # ---- Anti-forensics / defense evasion ----
     _b("b-timestomp", "Timestomping (file timestamp manipulation)", "low", "T1070.006",
-       [_c("cmdline", "regex", r"\btouch\b[^\n]*\s-[amc]*t\s+\d"), _c("cmdline", "regex", r"\btouch\b[^\n]*\s-[a-z]*r\s"),
-        _c("cmdline", "regex", r"\bSetFile\b[^\n]*\s-[dm]\s")]),
+       [_c("cmdline", "regex", r"\btouch\b(?:(?!\btouch\b)[^\n])*\s-(?:(?!\s-)[amc])*t\s+\d"), _c("cmdline", "regex", r"\btouch\b(?:(?!\btouch\b)[^\n])*\s-(?:(?"
+                                                                                          r"!\s-)[a-z])*r\s"),
+        _c("cmdline", "regex", r"\bSetFile\b(?:(?!\bSetFile\b)[^\n])*\s-[dm]\s")]),
     _b("b-log-clear", "System log files deleted / truncated", "medium", "T1685.006",
-       [_c("cmdline", "regex", r"\b(srm|shred)\b[^\n]*(/var/log|/var/audit|\.log\b)"),
+       [_c("cmdline", "regex", r"\b(srm|shred)\b(?:(?!\b(srm|shred)\b)[^\n])*(/var/log|/var/audit|\.log\b)"),
         _c("cmdline", "regex", r"\b(truncate\s+-s\s*0|:\s*>|>\s*)\s*/var/log/"),
-        _c("cmdline", "regex", r"\bunlink\b[^\n]*/var/log/")]),
+        _c("cmdline", "regex", r"\bunlink\b(?:(?!\bunlink\b)[^\n])*/var/log/")]),
     _b("b-forensic-wipe", "macOS forensic store deleted or cleared (anti-forensics)", "high", "T1070.004",
        [_c("cmdline", "regex",
-           r"\b(rm|srm|shred|unlink|rmdir)\b[^\n]*(/\.fseventsd(\b|/)|/var/db/diagnostics(\b|/)|"
-           r"/var/db/uuidtext(\b|/)|QuarantineEventsV2|/TCC\.db\b)"),
+           r"\b(rm|srm|shred|unlink|rmdir)\b(?:(?!\b(rm|srm|shred|unlink|rmdir)\b)[^\n])*(/\.fseventsd(\b|/)"
+           r"|/var/db/diagnostics(\b|/)|/var/db/uuidtext(\b|/)|QuarantineEventsV2|/TCC\.db\b)"),
         _c("cmdline", "regex",
-           r"(>|\btruncate\b[^\n]*-s\s*0)[^\n]*(/\.fseventsd/|/var/db/diagnostics/)")]),
+           r"(>|\btruncate\b(?:(?!\btruncate\b)[^\n])*-s\s*0)(?:(?!(>"
+           r"|\btruncate\b(?:(?!\btruncate\b)[^\n])*-s\s*0))[^\n])*(/\.fseventsd/|/var/db/diagnostics/)")]),
     # ---- Impact ----
     _b("b-data-destroy", "File overwritten with dd (data destruction)", "medium", "T1485",
-       [_c("cmdline", "regex", r"\bdd\b[^\n]*\bif=/dev/(zero|random|urandom)\b[^\n]*\bof=\S"),
-        _c("cmdline", "regex", r"\bdd\b[^\n]*\bof=\S[^\n]*\bif=/dev/(zero|random|urandom)\b")]),
+       [_c("cmdline", "regex", r"\bdd\b(?:(?!\bdd\b)[^\n])*\bif=/dev/(zero|random"
+                               r"|urandom)\b(?:(?!\bif=/dev/(zero|random|urandom)\b)[^\n])*\bof=\S"),
+        _c("cmdline", "regex", r"\bdd\b(?:(?!\bdd\b)[^\n])*\bof=\S(?:(?!\bof=\S)[^\n])*\bif=/dev/(zero|random"
+                               r"|urandom)\b")]),
     _b("b-shutdown", "System shutdown / reboot", "low", "T1529",
        [_c("cmdline", "regex", r"\bshutdown\s+-[rhk]\b"), _c("cmdline", "regex", r"\b(reboot|halt)\b\s*$"),
-        _c("cmdline", "regex", r"osascript\b[^\n]*\b(shut down|restart)\b")]),
+        _c("cmdline", "regex", r"osascript\b(?:(?!osascript\b)[^\n])*\b(shut down|restart)\b")]),
     # ---- Lineage, rarity, C2 and AI-surface pack (behavioural; see _BUILTIN_DESC) ----
     _b("b-lin-doc-shell", "Shell spawned by a browser or document app", "high", "T1203",
        [_c("ancestry", "regex", r"(Safari|Google Chrome|Firefox|Microsoft Edge|Brave Browser|Opera|Preview|Mail|Microsoft Word|Microsoft Excel|Microsoft PowerPoint|Adobe Acrobat|Slack|Discord|zoom\.us)"),
@@ -1010,12 +1041,13 @@ BUILTIN_RULES = [
     # something on another machine (ssh host "sudo …") or writes about it. Run here, they are their own process.
     _b("b-ai-agent-risky", "AI coding agent performing a high-risk action", "medium", "T1059",
        [_c("ancestry", "regex", r"\b(claude|codex|cursor|aider|windsurf|cline|ollama|copilot|opencode|gemini-cli)\b"),
-        _c("cmdline", "regex", r"((curl|wget)[^|]*\|\s*(ba|z)?sh\b|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh\b"
-                               r"|/etc/(shadow|sudoers)|\.ssh/id_[a-z0-9_]+(?![\w.]*\.pub)"
+        _c("cmdline", "regex", r"((curl|wget)(?:(?!(curl|wget))[^|])*\|\s*(ba|z)?sh\b|base64\s+(-{1,2}[dD]"
+                               r"|--decode)(?:(?!base64\s+(-{1,2}[dD]|--decode))[^|])*\|\s*(ba|z)?sh\b"
+                               r"|/etc/(shadow|sudoers)|\.ssh/id_(?:(?!\.ssh/id_)[a-z0-9_])+(?![\w.]*\.pub)"
                                r"|^(\S*/)?sudo\s|^(\S*/)?launchctl\s+(\S+\s+)*?(load|bootstrap|submit)\b)")], match="all"),
     _b("b-ai-mcp-tamper", "AI tool/MCP configuration modified from the command line", "medium", "T1195.002",
        [_c("cmdline", "regex", r"(mcp\.json|claude_desktop_config\.json|\.mcp\.json|mcp_settings\.json)"),
-        _c("cmdline", "regex", r"(>>?|\btee\b|\bcp\b|\bmv\b|sed\s+-i|curl[^|]*-o\b|\bpython3?\b)")], match="all"),
+        _c("cmdline", "regex", r"(>>?|\btee\b|\bcp\b|\bmv\b|sed\s+-i|curl(?:(?!curl)[^|])*-o\b|\bpython3?\b)")], match="all"),
     _b("b-ai-key-theft", "AI provider API key targeted", "high", "T1552.001",
        [_c("cmdline", "regex", r"(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENAI_KEY|GEMINI_API_KEY|XAI_API_KEY|GROQ_API_KEY|MISTRAL_API_KEY|DEEPSEEK_API_KEY|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)")]),
     _b("b-ai-exfil", "File uploaded to an AI API endpoint", "medium", "T1567",
@@ -1033,7 +1065,10 @@ BUILTIN_RULES = [
     # a genuinely malicious action (download→shell, base64→shell, reverse shell, launchd load, curl-to-disk).
     _b("b-pkg-script-risky", "Installer package script performing a high-risk action", "high", "T1546.016",
        [_c("ancestry", "regex", r"\b(package_script_service|installd|[Ii]nstaller)\b"),
-        _c("cmdline", "regex", r"((curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b|base64\s+(-{1,2}[dD]|--decode)\b[^|]*\|\s*(ba|z)?sh\b|/dev/tcp/|\bn(c|cat)\b[^|]*\s-e\b|launchctl\s+(load|bootstrap)\b|\bcurl\b[^|]*\s-o\s)")],
+        _c("cmdline", "regex", r"((curl|wget)\b(?:(?!(curl|wget)\b)[^|])*\|\s*(sudo\s+)?(ba|z)?sh\b"
+                               r"|base64\s+(-{1,2}[dD]|--decode)\b(?:(?!base64\s+(-{1,2}[dD]|--decode)\b)[^"
+                               r"|])*\|\s*(ba|z)?sh\b|/dev/tcp/|\bn(c|cat)\b(?:(?!\bn(c|cat)\b)[^|])*\s-e\b"
+                               r"|launchctl\s+(load|bootstrap)\b|\bcurl\b(?:(?!\bcurl\b)[^|])*\s-o\s)")],
        match="all"),
     # ---- Coverage-debt pass: rules on the NON-PROCESS nodes the collectors already emit. These
     # ---- techniques previously had telemetry (depth 1) but nothing that ever fired.
@@ -1059,7 +1094,8 @@ BUILTIN_RULES = [
     _b("b-job-droppath", "Scheduled job runs from a drop location", "high", "T1543.001",
        [_c("program", "regex", r"^/(private/)?(tmp|var/tmp|var/folders)/|/Users/[^/]+/(Downloads|Public|Library/Caches)/|/\.[^/]+/|^/Volumes/")], nt="job"),
     _b("b-job-download-exec", "Scheduled job downloads and executes", "critical", "T1053.003",
-       [_c("raw", "regex", r"(curl|wget)[^|]*\|\s*(ba|z)?sh|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh")],
+       [_c("raw", "regex", r"(curl|wget)(?:(?!(curl|wget))[^|])*\|\s*(ba|z)?sh|base64\s+(-{1,2}[dD]"
+                           r"|--decode)(?:(?!base64\s+(-{1,2}[dD]|--decode))[^|])*\|\s*(ba|z)?sh")],
        nt="job"),
     _b("b-job-masquerade", "Scheduled job masquerades as an Apple component", "high", "T1036.005",
        [_c("path", "regex", r"^(?!/System/)[^\n]*com\.apple\.[^/\n]*\.plist$"),
@@ -3085,6 +3121,51 @@ def collect_persistence():
 # Code-signature checks (cached, threaded)
 # ---------------------------------------------------------------------------
 
+_APP_STORE_SIGNERS = ("Apple Mac OS Application Signing", "Apple iPhone OS Application Signing")
+
+
+def classify_codesign(text, verify):
+    """Sort one program by who signed it, from `codesign -dvvv` output and a check that runs
+    `codesign --verify` (verify(requirement) returns its exit status; None means no requirement).
+
+    Only the program's own certificate counts, the first Authority line. Every Developer ID and
+    App Store certificate is issued by Apple, so "Apple Root CA" sits at the end of their chains
+    too: until 1.18.4 that made Chrome, VMware or ChatGPT "Apple-signed" and gave them the score
+    cut meant for macOS's own programs. "apple" now means Apple's own code, and macOS confirms it
+    with `anchor apple`, which a Developer ID or App Store certificate never passes. The names are
+    only text a certificate can carry, so each category is also checked against what Apple issued."""
+    if "not signed at all" in text or "No such file" in text:
+        return {"category": "unsigned", "trusted": False, "detail": "not signed"}
+    team = re.search(r"TeamIdentifier=(\S+)", text)
+    team = " (Team %s)" % team.group(1) if team and team.group(1) != "not" else ""
+    leaf = re.search(r"Authority=([^\n]+)", text)
+    leaf = leaf.group(1).strip() if leaf else ""
+    if re.search(r"Signature=adhoc", text):
+        category, trusted, detail, req = "adhoc", False, "ad-hoc signature (no identity)", None
+    elif leaf == "Software Signing":
+        category, trusted, detail, req = "apple", True, "Apple-signed", "anchor apple"
+    elif leaf.startswith("Developer ID Application:"):
+        category, trusted, detail, req = "developer-id", True, "Developer ID signed" + team, "anchor apple generic"
+    elif leaf in _APP_STORE_SIGNERS:
+        category, trusted, detail, req = "developer-id", True, "App Store app" + team, "anchor apple generic"
+    else:
+        category, trusted, detail, req = "signed", True, leaf or "signed", None
+
+    # Verify integrity (catches tampered/invalid signatures), and that Apple really issued what the
+    # certificate claims: anyone can put these words in a certificate of their own.
+    vrc = verify(req)
+    if req and vrc != 0:
+        if req == "anchor apple" and verify("anchor apple generic") == 0:
+            category, detail, vrc = "developer-id", "signed with a certificate from Apple, but not Apple's own" + team, 0
+        else:
+            vrc = verify(None)
+            if vrc == 0:
+                category, detail = "signed", "signed, but not by Apple or an Apple-registered developer"
+    if vrc != 0:
+        category, trusted, detail = "invalid", False, "signature failed verification"
+    return {"category": category, "trusted": trusted, "detail": detail}
+
+
 class SignatureChecker:
     def __init__(self, enabled=True):
         self.enabled = enabled
@@ -3102,36 +3183,8 @@ class SignatureChecker:
                 return self.cache[key]
 
         rc, _, err = run(["codesign", "-dvvv", "--verbose=4", path], timeout=6)
-        text = err or ""
-        category, trusted, detail = "signed", True, ""
-        if "not signed at all" in text or "No such file" in text:
-            category, trusted, detail = "unsigned", False, "not signed"
-        elif re.search(r"Signature=adhoc", text):
-            category, trusted, detail = "adhoc", False, "ad-hoc signature (no identity)"
-        elif "Apple Root CA" in text or "Software Signing" in text or "Apple Worldwide" in text and "Developer ID" not in text:
-            category, trusted, detail = "apple", True, "Apple-signed"
-        elif "Developer ID Application" in text:
-            category, trusted, detail = "developer-id", True, "Developer ID signed"
-            m = re.search(r"TeamIdentifier=(\S+)", text)
-            if m:
-                detail += f" (Team {m.group(1)})"
-        else:
-            m = re.search(r"Authority=([^\n]+)", text)
-            detail = m.group(1).strip() if m else "signed"
-
-        # Verify integrity (catches tampered/invalid signatures).
-        # For one that names Apple, also that Apple really issued it: anyone can put these words in a certificate.
-        apple = category in ("apple", "developer-id")
-        vrc = run(["codesign", "--verify", "--no-strict"] + (["-R=anchor apple generic"] if apple else [])
-                  + [path], timeout=6)[0]
-        if apple and vrc != 0:
-            vrc = run(["codesign", "--verify", "--no-strict", path], timeout=6)[0]
-            if vrc == 0:
-                category, detail = "signed", "signed, but not by Apple or an Apple-registered developer"
-        if category not in ("unsigned", "missing") and vrc != 0:
-            category, trusted, detail = "invalid", False, "signature failed verification"
-
-        result = {"category": category, "trusted": trusted, "detail": detail}
+        result = classify_codesign(err or "", lambda req: run(
+            ["codesign", "--verify", "--no-strict"] + (["-R=" + req] if req else []) + [path], timeout=6)[0])
         with self.lock:
             self.cache[key] = result
         return result
@@ -18784,7 +18837,7 @@ def _rule_op(op, actual, val):
             # default filesystem is case-insensitive (so `LaunchCtl`, `Curl`, `CrowdStrike` all run and
             # would otherwise evade a case-sensitive rule). A rule that truly needs case-sensitivity can
             # scope it back with an inline `(?-i:…)`.
-            return re.search(sv[:500], s, re.IGNORECASE) is not None
+            return re.search(sv[:500], rule_text(s), re.IGNORECASE) is not None
     except (ValueError, TypeError, re.error):
         return False
     return False
@@ -19213,6 +19266,27 @@ def _rule_view(node):
         return node
     cmd = command_text(raw)
     return node if cmd is raw else dict(node, detail=dict(d, cmdline=cmd))
+
+# Rules look at the first and last 32 KB of a longer field. A command line can be close to 1 MB, and a pattern
+# that has to try every start on text that size can hold up the whole scan. The cut is marked with a line break,
+# so a rule can't join text from both sides, and a command line this long is itself noted (LONG_COMMAND).
+RULE_TEXT_MAX = 64 * 1024
+LONG_COMMAND = "Command line is unusually long (%d KB); rules checked its first and last 32 KB"
+
+
+def rule_text(s):
+    """What a regex rule is run on: the whole text, or its two ends when it's longer than RULE_TEXT_MAX."""
+    if len(s) <= RULE_TEXT_MAX:
+        return s
+    half = RULE_TEXT_MAX // 2
+    return s[:half] + "\n" + s[-half:]
+
+
+def long_command_reason(cmd):
+    """A reason for a command line too long for the rules to read whole, or None."""
+    if isinstance(cmd, str) and len(cmd) > RULE_TEXT_MAX:
+        return reason(LONG_COMMAND % (len(cmd) // 1024), "T1027", 20)
+    return None
 # <<< command text for rules
 
 
@@ -27814,6 +27888,7 @@ ALERT_REASON_TITLES = [
     (r"The memory matches the disk again", "Program was altered in memory, since restored", ""),
     (r"Packaged binary modified since install", "Packaged binary modified since install", ""),
     (r"Process name '.*' differs from executable", "Process name doesn't match its executable", ""),
+    (r"Command line is unusually long", "Unusually long command line", ""),
     (r"Interpreter \(.*\) has an outbound network connection", "Script interpreter with an outbound connection", ""),
     (r"Network tool \(.*\) is talking to a remote host", "Network tool talking to a remote host", ""),
     (r"Recently added/modified", "Recently added or changed scheduled job", ""),
@@ -28819,6 +28894,10 @@ def score_process(p, sig, homes, conns):
         score = int(score * 0.25)  # trusted OS binary — strong dampener
     elif sig.get("category") == "developer-id":
         score = int(score * 0.6)
+    long_cmd = long_command_reason(cmd)
+    if long_cmd:                           # after the dampener: the padding is the point, whoever signed the program
+        reasons.append(long_cmd)
+        score = max(score, 20)
     return min(score, 100), reasons
 
 

@@ -580,7 +580,7 @@ SHELL_RULES = [
      "setting an immutable/setuid bit", "T1548.001", 60),
     (re.compile(r"(echo|cat)\b[^\n]*\|\s*crontab\b|\bcrontab\s+-\b"),
      "installing a cron job from stdin", "T1053.003", 60),
-    (re.compile(r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b"),
+    (re.compile(r"(curl|wget)\b(?:(?!(curl|wget)\b)[^|])*\|\s*(sudo\s+)?(ba|z)?sh\b"),
      "piping a download into a shell", "T1059.004", 65),
     (re.compile(r"\b(history\s+-c|rm\b[^\n]*\.(zsh|bash|sh)_history|>\s*~?/?\.?(zsh|bash)_history|"
                 r"unset\s+HISTFILE|export\s+HISTSIZE=0|journalctl\b[^\n]*--vacuum)\b"),
@@ -688,14 +688,16 @@ BUILTIN_RULES = [
     _b("b-revshell", "Reverse shell in command line", "high", "T1059.004",
        [_c("cmdline", "contains", "/dev/tcp/"), _c("cmdline", "regex", r"\bbash\s+-i\b"),
         _c("cmdline", "regex", r"\bn(c|cat)\b[^|]*\s-e\b"),
-        _c("cmdline", "regex", r"mkfifo\b[^\n]*\b(nc|sh|bash)\b")]),
+        _c("cmdline", "regex", r"mkfifo\b(?:(?!mkfifo\b)[^\n])*\b(nc|sh|bash)\b")]),
     _b("b-curlpipe", "Download piped into a shell", "high", "T1059.004",
-       [_c("cmdline", "regex", r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b")]),
+       [_c("cmdline", "regex", r"(curl|wget)\b(?:(?!(curl|wget)\b)[^|])*\|\s*(sudo\s+)?(ba|z)?sh\b")]),
     _b("b-b64pipe", "Base64-decoded payload piped to a shell", "high", "T1140",
        [_c("cmdline", "regex", r"base64\s+(-{1,2}[dD]|--decode)\b[^|]*\|\s*(ba|z)?sh\b")]),
     # ---- Credential access ----
     _b("b-shadow-read", "Reading the shadow password store", "high", "T1003.008",
-       [_c("cmdline", "regex", r"\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64|xxd)\b[^|]*/etc/shadow\b"),
+       [_c("cmdline", "regex", r"\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64"
+                               r"|xxd)\b(?:(?!\b(cat|cp|less|tail|head|grep|nano|vi|vim|awk|strings|base64"
+                               r"|xxd)\b)[^|])*/etc/shadow\b"),
         _c("cmdline", "icontains", "unshadow")]),
     _b("b-cred-harvester", "Credential-harvesting tool", "high", "T1555",
        [_c("label", "icontains", "lazagne"), _c("cmdline", "icontains", "lazagne"),
@@ -706,10 +708,13 @@ BUILTIN_RULES = [
         _c("cmdline", "contains", ".oci/"), _c("cmdline", "contains", ".azure/"),
         _c("cmdline", "contains", ".kube/config")]),
     _b("b-ssh-keys", "SSH private-key access", "medium", "T1552.004",
-       [_c("cmdline", "regex", r"\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\b[^|]*\bid_(rsa|dsa|ecdsa|ed25519)\b")]),
+       [_c("cmdline", "regex", r"\b(cat|cp|scp|rsync|tar|gpg|base64|grep|find|less|more)\b(?:(?!\b(cat|cp|scp"
+                               r"|rsync|tar|gpg|base64|grep|find|less|more)\b)[^|])*\bid_(rsa|dsa|ecdsa"
+                               r"|ed25519)\b")]),
     _b("b-cookies", "Browser cookie / session theft", "medium", "T1539",
        [_c("cmdline", "contains", "--remote-debugging-port"),
-        _c("cmdline", "regex", r"(google-chrome|chromium|\.mozilla)[^\n]*(Cookies|cookies\.sqlite)")]),
+        _c("cmdline", "regex", r"(google-chrome|chromium|\.mozilla)(?:(?!(google-chrome|chromium"
+                               r"|\.mozilla))[^\n])*(Cookies|cookies\.sqlite)")]),
     # ---- Defense evasion ----
     _b("b-selinux-off", "SELinux set to permissive/disabled", "high", "T1562.001",
        [_c("cmdline", "regex", r"\bsetenforce\s+0\b"), _c("cmdline", "regex", r"SELINUX\s*=\s*(disabled|permissive)")]),
@@ -721,39 +726,45 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\bnft\s+flush\s+ruleset\b"),
         _c("cmdline", "regex", r"systemctl\s+(stop|disable|mask)\s+\S*(firewalld|ufw)")]),
     _b("b-edr-tamper", "Security tool tampering (stop / kill EDR)", "high", "T1562.001",
-       [_c("cmdline", "regex", r"\b(systemctl\s+(stop|disable|mask)|service\s+\S+\s+stop|killall|pkill|kill)\b[^\n]*"
-                               r"(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|"
-                               r"ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)")]),
+       [_c("cmdline", "regex", r"\b(systemctl\s+(stop|disable|mask)|service\s+(?:(?!service\s+)\S)+\s+stop"
+                               r"|killall|pkill|kill)\b(?:(?!\b(systemctl\s+(stop|disable|mask)"
+                               r"|service\s+(?:(?!service\s+)\S)+\s+stop|killall|pkill"
+                               r"|kill)\b)[^\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel"
+                               r"|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender"
+                               r"|tetragon|falco)")]),
     _b("b-rootca", "Root CA certificate installed", "high", "T1553.004",
-       [_c("cmdline", "regex", r"(cp|mv|tee|install)\b[^\n]*/usr/local/share/ca-certificates"),
+       [_c("cmdline", "regex", r"(cp|mv|tee|install)\b(?:(?!(cp|mv|tee|install)\b)[^\n])*/usr/local/share/ca-ce"
+                               r"rtificates"),
         _c("cmdline", "icontains", "update-ca-certificates"), _c("cmdline", "regex", r"\btrust\s+anchor\b")]),
     _b("b-backup-wipe", "Backups / snapshots destroyed", "medium", "T1490",
-       [_c("cmdline", "regex", r"\btimeshift\b[^\n]*--delete"),
-        _c("cmdline", "regex", r"\bbtrfs\b[^\n]*subvolume\s+delete"),
-        _c("cmdline", "regex", r"\blvremove\b[^\n]*snap")]),
+       [_c("cmdline", "regex", r"\btimeshift\b(?:(?!\btimeshift\b)[^\n])*--delete"),
+        _c("cmdline", "regex", r"\bbtrfs\b(?:(?!\bbtrfs\b)[^\n])*subvolume\s+delete"),
+        _c("cmdline", "regex", r"\blvremove\b(?:(?!\blvremove\b)[^\n])*snap")]),
     _b("b-immutable-setuid", "Immutable or setuid bit set", "medium", "T1548.001",
        [_c("cmdline", "regex", r"\bchattr\s+[+]i\b"), _c("cmdline", "regex", r"\bchmod\s+(\+s|u\+s|[0-7]?[4-7][0-7]{3})\b")]),
     _b("b-log-erase", "System logs cleared", "medium", "T1070.002",
-       [_c("cmdline", "regex", r"journalctl\b[^\n]*--vacuum"),
-        _c("cmdline", "regex", r"\b(rm|truncate|shred)\b[^\n]*/var/log/(auth\.log|syslog|wtmp|secure)")]),
+       [_c("cmdline", "regex", r"journalctl\b(?:(?!journalctl\b)[^\n])*--vacuum"),
+        _c("cmdline", "regex", r"\b(rm|truncate|shred)\b(?:(?!\b(rm|truncate"
+                               r"|shred)\b)[^\n])*/var/log/(auth\.log|syslog|wtmp|secure)")]),
     _b("b-audit-tamper", "Audit rules flushed or auditing disabled (auditctl)", "high", "T1562.001",
-       [_c("cmdline", "regex", r"\bauditctl\b[^\n]*(\s-D\b|\s-e\s*0\b)"),
-        _c("cmdline", "regex", r"\b(rm|truncate|shred)\b[^\n]*/var/log/audit/|\bauditctl\b[^\n]*-R\s+/dev/null")]),
+       [_c("cmdline", "regex", r"\bauditctl\b(?:(?!\bauditctl\b)[^\n])*(\s-D\b|\s-e\s*0\b)"),
+        _c("cmdline", "regex", r"\b(rm|truncate|shred)\b(?:(?!\b(rm|truncate|shred)\b)[^\n])*/var/log/audit/"
+                               r"|\bauditctl\b(?:(?!\bauditctl\b)[^\n])*-R\s+/dev/null")]),
     _b("b-hist-off", "Shell history logging disabled", "medium", "T1070.003",
        [_c("cmdline", "regex", r"unset\s+HISTFILE|HISTFILE=/dev/null|HISTSIZE=0|set\s+\+o\s+history")]),
     _b("b-ld-preload", "Dynamic-linker preload tampering", "high", "T1574.006",
        [_c("cmdline", "regex", r"/etc/ld\.so\.preload"), _c("cmdline", "regex", r"\bLD_PRELOAD=")]),
     # ---- Impact ----
     _b("b-openssl-enc", "File encryption via openssl (staging / ransomware)", "medium", "T1486",
-       [_c("cmdline", "regex", r"openssl\s+enc\b[^\n]*\s-e\b")]),
+       [_c("cmdline", "regex", r"openssl\s+enc\b(?:(?!openssl\s+enc\b)[^\n])*\s-e\b")]),
     _b("b-screencap", "Screen capture utility", "low", "T1113",
        [_c("label", "eq", "scrot"), _c("label", "eq", "grim"), _c("label", "eq", "import"),
         _c("label", "eq", "gnome-screenshot")]),
     # ---- C2 / exfiltration ----
     _b("b-tunnel", "Tunneling / reverse-proxy tool", "high", "T1572",
        [_c("label", "eq", "cloudflared"), _c("label", "eq", "ngrok"), _c("label", "eq", "devtunnel"),
-        _c("cmdline", "regex", r"cloudflared\b[^\n]*tunnel"), _c("cmdline", "regex", r"\bngrok\b"),
-        _c("cmdline", "regex", r"\bcode\b[^\n]*\btunnel\b"), _c("cmdline", "regex", r"\bssh\b[^\n]*\s-R\s")]),
+        _c("cmdline", "regex", r"cloudflared\b(?:(?!cloudflared\b)[^\n])*tunnel"), _c("cmdline", "regex", r"\bngrok\b"),
+        _c("cmdline", "regex", r"\bcode\b(?:(?!\bcode\b)[^\n])*\btunnel\b"), _c("cmdline", "regex", r"\bssh\b(?:(?!\bssh\b)[^\n])*\s-R\s")]),
     _b("b-tor", "Tor anonymizing proxy", "medium", "T1090.003",
        [_c("label", "eq", "tor"), _c("cmdline", "regex", r"--SocksPort\b")]),
     _b("b-rclone", "rclone (cloud exfiltration tool)", "medium", "T1567.002",
@@ -786,28 +797,35 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
                                r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
     _b("b-oast-callback", "Out-of-band testing domain in a command line", "medium", "T1071",
-       [_c("cmdline", "regex", r"\b[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)|interact\.sh|"
-                               r"interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b")]),
+       [_c("cmdline", "regex", r"(?<![a-z0-9-])[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)"
+                               r"|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn"
+                               r"|ceye\.io)\b")]),
     # ---- Discovery ----
     _b("b-nmap", "Network port scanner (nmap)", "medium", "T1046",
        [_c("label", "eq", "nmap"), _c("cmdline", "regex", r"\bnmap\b")]),
     _b("b-sniff", "Network packet sniffing", "medium", "T1040",
        [_c("label", "eq", "tcpdump"), _c("label", "eq", "tshark"), _c("label", "eq", "dumpcap")]),
     _b("b-secsw-disco", "Security-software discovery", "low", "T1518.001",
-       [_c("cmdline", "regex", r"\b(ps|pgrep|grep|systemctl)\b[^\n]*"
-                               r"(crowdstrike|falcon|carbonblack|sentinel|sophos|esets|defender|mdatp|wazuh|auditd|osquery|falco)")]),
+       [_c("cmdline", "regex", r"\b(ps|pgrep|grep|systemctl)\b(?:(?!\b(ps|pgrep|grep"
+                               r"|systemctl)\b)[^\n])*(crowdstrike|falcon|carbonblack|sentinel|sophos|esets"
+                               r"|defender|mdatp|wazuh|auditd|osquery|falco)")]),
     _b("b-vm-disco", "Virtualization / sandbox detection", "low", "T1497.001",
        [_c("cmdline", "regex", r"\bsystemd-detect-virt\b"),
         _c("cmdline", "regex", r"(dmidecode|/sys/class/dmi/id)\b[^\n]*"),
         _c("cmdline", "regex", r"(VirtualBox|VMware|QEMU|KVM|hypervisor)")]),
     # ---- Privilege / account manipulation ----
     _b("b-passwd-root", "Root password / UID-0 manipulation", "high", "T1078.003",
-       [_c("cmdline", "regex", r"\bpasswd\s+root\b"), _c("cmdline", "regex", r"\busermod\b[^\n]*-u\s*0\b"),
-        _c("cmdline", "regex", r"\buseradd\b[^\n]*-o[^\n]*-u\s*0\b")]),
+       [_c("cmdline", "regex", r"\bpasswd\s+root\b"), _c("cmdline", "regex", r"\busermod\b(?:(?!\busermod\b)[^\n])*-u\s"
+                                                                             r"*0\b"),
+        _c("cmdline", "regex", r"\buseradd\b(?:(?!\buseradd\b)[^\n])*-o(?:(?!-o)[^\n])*-u\s*0\b")]),
     _b("b-sudo-add", "User added to a privileged group", "high", "T1098",
-       [_c("cmdline", "regex", r"\b(usermod\b[^\n]*-a?G|gpasswd\b[^\n]*-a|adduser)\b[^\n]*\b(sudo|wheel|admin|root)\b")]),
+       [_c("cmdline", "regex", r"\b(usermod\b(?:(?!usermod\b)[^\n])*-a?G|gpasswd\b(?:(?!gpasswd\b)[^\n])*-a"
+                               r"|adduser)\b(?:(?!\b(usermod\b(?:(?!usermod\b)[^\n])*-a?G"
+                               r"|gpasswd\b(?:(?!gpasswd\b)[^\n])*-a|adduser)\b)[^\n])*\b(sudo|wheel|admin"
+                               r"|root)\b")]),
     _b("b-sudoers-edit", "Sudoers NOPASSWD rule added", "high", "T1548.003",
-       [_c("cmdline", "regex", r"(tee|>>?|echo)\b[^\n]*/etc/sudoers(\.d)?\b[^\n]*NOPASSWD"),
+       [_c("cmdline", "regex", r"(tee|>>?|echo)\b(?:(?!(tee|>>?|echo)\b)[^\n])*/etc/sudoers(\.d)?\b(?:(?!/etc/s"
+                               r"udoers(\.d)?\b)[^\n])*NOPASSWD"),
         _c("cmdline", "regex", r"/etc/sudoers\.d/")]),
     _b("b-user-create", "Local user created", "medium", "T1136.001",
        [_c("cmdline", "regex", r"\b(useradd|adduser)\b")]),
@@ -820,36 +838,43 @@ BUILTIN_RULES = [
        [_c("cmdline", "regex", r"systemctl\s+(enable|--now)\s+\S*(ssh|sshd|xrdp|vnc)")]),
     # ---- Atomic Red Team gap-fill (behavioral Linux coverage) ----
     _b("b-lkm-load", "Kernel module loaded (possible rootkit)", "medium", "T1547.006",
-       [_c("cmdline", "regex", r"\binsmod\b"), _c("cmdline", "regex", r"\bmodprobe\b[^\n]*\.ko\b"),
+       [_c("cmdline", "regex", r"\binsmod\b"), _c("cmdline", "regex", r"\bmodprobe\b(?:(?!\bmodprobe\b)[^\n])*\."
+                                                                      r"ko\b"),
         _c("cmdline", "regex", r"\bmodprobe\s+\./")]),
     _b("b-sctp-lpe", "SCTP kernel module load (NGINX2Root / HTTP2ROOT privilege-escalation enabler)", "high", "T1068",
-       [_c("cmdline", "regex", r"(?i)\b(modprobe|insmod)\b[^\n]*\bsctp\b")]),
+       [_c("cmdline", "regex", r"(?i)\b(modprobe|insmod)\b(?:(?!\b(modprobe|insmod)\b)[^\n])*\bsctp\b")]),
     _b("b-pagecache-altered", "Program altered in memory but not on disk (Dirty Wrap / Dirty Pipe class)", "critical",
        "T1068", [_c("category", "eq", "pagecache"), _c("state", "eq", "altered")], match="all", nt="config",
        depth_override=4),
     _b("b-userns-module-load", "Network device created in a throwaway namespace to load a kernel module", "high",
        "T1068",
-       [_c("cmdline", "regex", r"\bunshare\b(?=[^\n;|&]*\s(-\w*[Ur]|--user|--map-root-user))[^\n;|&]*\bip\b[^\n;|&]*"
-                               r"\sl(i|in|ink)?\s+a(d|dd)?\s[^\n;|&]*\btype\s+(bond|team|tls|sctp)\b")]),
+       [_c("cmdline", "regex", r"\bunshare\b(?=(?:(?!\bunshare\b)[^\n;|&])*\s(-\w*[Ur]|--user"
+                               r"|--map-root-user))(?:(?!\bunshare\b(?=(?:(?!\bunshare\b)[^\n;|&])*\s(-\w*[Ur]"
+                               r"|--user|--map-root-user)))[^\n;|&])*\bip\b(?:(?!\bip\b)[^\n;|&])*\sl(i|in"
+                               r"|ink)?\s+a(d|dd)?\s(?:(?!\sl(i|in|ink)?\s+a(d|dd)?\s)[^\n;|&])*\btype\s+(bond"
+                               r"|team|tls|sctp)\b")]),
     _b("b-aa-exec-userns", "AppArmor profile borrowed to get a user namespace", "high", "T1068",
-       [_c("cmdline", "regex", r"\baa-exec\b[^\n;|&]*\bunshare\b")]),
+       [_c("cmdline", "regex", r"\baa-exec\b(?:(?!\baa-exec\b)[^\n;|&])*\bunshare\b")]),
     _b("b-dirtywrap-name", "Dirty Wrap exploit by name", "high", "T1068",
        [_c("cmdline", "regex", r"(?i)(^|[\s/])dirty[_-]?wrap(\.(py|c|sh|elf))?(\s|$)")]),
     _b("b-upx", "UPX-packed executable", "medium", "T1027.002",
        [_c("cmdline", "regex", r"\bupx\b")]),
     _b("b-compile-drop", "Compiler building a binary on-host", "low", "T1027.004",
-       [_c("cmdline", "regex", r"\b(gcc|cc|clang|g\+\+|tcc)\b[^\n]*\s-o\s+\S")]),
+       [_c("cmdline", "regex", r"\b(gcc|cc|clang|g\+\+|tcc)\b(?:(?!\b(gcc|cc|clang|g\+\+"
+                               r"|tcc)\b)[^\n])*\s-o\s+\S")]),
     _b("b-dns-exfil", "Possible DNS-tunneled exfiltration", "medium", "T1048.003",
-       [_c("cmdline", "regex", r"\b(dig|nslookup|host)\b[^\n]*\$\("),
-        _c("cmdline", "regex", r"\b(base64|xxd|od)\b[^|]*\|\s*(dig|nslookup|host)\b")]),
+       [_c("cmdline", "regex", r"\b(dig|nslookup|host)\b(?:(?!\b(dig|nslookup|host)\b)[^\n])*\$\("),
+        _c("cmdline", "regex", r"\b(base64|xxd|od)\b(?:(?!\b(base64|xxd|od)\b)[^|])*\|\s*(dig|nslookup|host)\b")]),
     _b("b-ssh-exfil", "Archive piped to ssh/scp (exfil)", "medium", "T1048",
-       [_c("cmdline", "regex", r"\b(tar|zip|gzip|openssl)\b[^\n]*\|\s*ssh\b"),
-        _c("cmdline", "regex", r"\bssh\b[^\n]*\btar\s+-?z?c")]),
+       [_c("cmdline", "regex", r"\b(tar|zip|gzip|openssl)\b(?:(?!\b(tar|zip|gzip|openssl)\b)[^\n])*\|\s*ssh\b"),
+        _c("cmdline", "regex", r"\bssh\b(?:(?!\bssh\b)[^\n])*\btar\s+-?z?c")]),
     _b("b-archive-enc", "Password/encrypted archive of files", "low", "T1560.001",
-       [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s[^\n;|&]*(--password|--encrypt|(?<=\s)-[a-zA-Z]*[eP])"),
-        _c("cmdline", "regex", r"(?:^|[\s;|&(/])(7z|7za|rar)\s[^\n;|&]*(?<=\s)-h?p\S"),
-        _c("cmdline", "regex", r"\bgpg\b[^\n]*\s(-c|--symmetric)\b"),
-        _c("cmdline", "regex", r"\bopenssl\b[^\n]*\b(enc|des3|aes)")]),
+       [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s(?:(?!(?:^|[\s;|&(/])zip\s)[^\n;|&])*(--password"
+                               r"|--encrypt|(?<=\s)-(?:(?!(?<=\s)-)[a-zA-Z])*[eP])"),
+        _c("cmdline", "regex", r"(?:^|[\s;|&(/])(7z|7za|rar)\s(?:(?!(?:^|[\s;|&(/])(7z|7za|rar)\s)[^\n;"
+                               r"|&])*(?<=\s)-h?p\S"),
+        _c("cmdline", "regex", r"\bgpg\b(?:(?!\bgpg\b)[^\n])*\s(-c|--symmetric)\b"),
+        _c("cmdline", "regex", r"\bopenssl\b(?:(?!\bopenssl\b)[^\n])*\b(enc|des3|aes)")]),
     _b("b-clipboard", "Clipboard access", "low", "T1115",
        [_c("cmdline", "regex", r"\b(xclip|xsel|wl-paste|wl-copy)\b")]),
     _b("b-pwpolicy-disco", "Password-policy discovery", "low", "T1201",
@@ -865,17 +890,19 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"/etc/(timezone|localtime)\b")]),
     _b("b-group-disco", "Local group enumeration", "low", "T1069.001",
        [_c("cmdline", "regex", r"\bgetent\s+group\b"),
-        _c("cmdline", "regex", r"\b(cat|less|grep|awk)\b[^\n]*/etc/group\b")]),
+        _c("cmdline", "regex", r"\b(cat|less|grep|awk)\b(?:(?!\b(cat|less|grep|awk)\b)[^\n])*/etc/group\b")]),
     _b("b-account-disco", "Local account enumeration", "low", "T1087.001",
        [_c("cmdline", "regex", r"\bgetent\s+passwd\b"),
-        _c("cmdline", "regex", r"\b(cat|less|grep|awk|cut)\b[^\n]*/etc/passwd\b"),
+        _c("cmdline", "regex", r"\b(cat|less|grep|awk|cut)\b(?:(?!\b(cat|less|grep|awk"
+                               r"|cut)\b)[^\n])*/etc/passwd\b"),
         _c("cmdline", "regex", r"\b(lastlog|pinky)\b")]),
     _b("b-data-destroy", "Destructive file/disk wipe", "high", "T1485",
        [_c("cmdline", "regex", r"\bshred\b"), _c("cmdline", "regex", r"\bwipefs\b"),
-        _c("cmdline", "regex", r"\bdd\b[^\n]*\bof=/dev/(sd|nvme|vd|xvd)"),
+        _c("cmdline", "regex", r"\bdd\b(?:(?!\bdd\b)[^\n])*\bof=/dev/(sd|nvme|vd|xvd)"),
         _c("cmdline", "regex", r"\brm\s+-[rf]{1,2}\b[^\n]*(--no-preserve-root|\s/(\s|$|\*))")]),
     _b("b-service-stop", "Stopping or disabling services", "medium", "T1489",
-       [_c("cmdline", "regex", r"\b(systemctl|service)\b[^\n]*\b(stop|disable|mask|kill)\b"),
+       [_c("cmdline", "regex", r"\b(systemctl|service)\b(?:(?!\b(systemctl|service)\b)[^\n])*\b(stop|disable"
+                               r"|mask|kill)\b"),
         _c("cmdline", "regex", r"\bkillall\b")]),
     _b("b-shutdown", "System shutdown or reboot", "low", "T1529",
        [_c("cmdline", "regex", r"(?<![\w.-])(shutdown|reboot|poweroff|halt)(?![\w.-])"),
@@ -885,31 +912,33 @@ BUILTIN_RULES = [
        [_c("cmdline", "regex", r">>?\s*(~|/root|/home/[^/ ]+)?/\.(bashrc|bash_profile|profile|zshrc|bash_login)\b"),
         _c("cmdline", "regex", r">>?\s*/etc/(profile|bash\.bashrc)\b"), _c("cmdline", "regex", r"/etc/profile\.d/")]),
     _b("b-trap-persist", "Trap-based persistence", "medium", "T1546.005",
-       [_c("cmdline", "regex", r"\btrap\b[^\n]*\b(EXIT|DEBUG|ERR|SIGINT|SIGTERM)\b")]),
+       [_c("cmdline", "regex", r"\btrap\b(?:(?!\btrap\b)[^\n])*\b(EXIT|DEBUG|ERR|SIGINT|SIGTERM)\b")]),
     _b("b-pam-mod", "PAM configuration modification", "high", "T1556.003",
-       [_c("cmdline", "regex", r"\b(sed\s+-i|>>?|cp|mv|tee|nano|vi|vim)\b[^\n]*/etc/pam\.d/"),
+       [_c("cmdline", "regex", r"\b(sed\s+-i|>>?|cp|mv|tee|nano|vi|vim)\b(?:(?!\b(sed\s+-i|>>?|cp|mv|tee|nano"
+                               r"|vi|vim)\b)[^\n])*/etc/pam\.d/"),
         _c("cmdline", "regex", r"pam_(unix|exec|python)\.so\b")]),
     _b("b-systemd-run", "Ad-hoc systemd execution", "medium", "T1569.002",
        [_c("cmdline", "regex", r"\bsystemd-run\b")]),
     _b("b-container-escape", "Container escape attempt", "high", "T1611",
-       [_c("cmdline", "regex", r"\bnsenter\b[^\n]*(-t\s*1\b|--target\s*1\b)"),
-        _c("cmdline", "regex", r"/proc/1/root\b"), _c("cmdline", "regex", r"\bcapsh\b[^\n]*--"),
-        _c("cmdline", "regex", r"\bunshare\b[^\n]*--mount")]),
+       [_c("cmdline", "regex", r"\bnsenter\b(?:(?!\bnsenter\b)[^\n])*(-t\s*1\b|--target\s*1\b)"),
+        _c("cmdline", "regex", r"/proc/1/root\b"), _c("cmdline", "regex", r"\bcapsh\b(?:(?!\bcapsh\b)[^\n])*--"),
+        _c("cmdline", "regex", r"\bunshare\b(?:(?!\bunshare\b)[^\n])*--mount")]),
     _b("b-procmem-write", "Writing to process memory", "high", "T1055.009",
        [_c("cmdline", "regex", r"/proc/(self|\d+)/mem\b")]),
     _b("b-kmod-disco", "Kernel module / driver discovery", "low", "T1652",
        [_c("cmdline", "regex", r"\b(lsmod|modinfo)\b"), _c("cmdline", "regex", r"/proc/modules\b")]),
     _b("b-systemd-timer", "Systemd timer persistence", "medium", "T1053.006",
-       [_c("cmdline", "regex", r"\bsystemctl\b[^\n]*\.timer\b"),
-        _c("cmdline", "regex", r"/systemd/(system|user)/[^\n]*\.timer\b"), _c("cmdline", "regex", r"/\.config/systemd/user\b")]),
+       [_c("cmdline", "regex", r"\bsystemctl\b(?:(?!\bsystemctl\b)[^\n])*\.timer\b"),
+        _c("cmdline", "regex", r"/systemd/(system|user)/(?:(?!/systemd/(system|user)/)[^\n])*\.timer\b"), _c("cmdline", "regex", r"/\.config/systemd/user\b")]),
     _b("b-at-schedule", "Job scheduled via at", "medium", "T1053.002",
        [_c("cmdline", "regex", r"\bat\s+(now\b|-f\b|-m\b|\d{1,2}:\d{2}\b|noon\b|midnight\b|teatime\b)"),
         _c("cmdline", "regex", r"\|\s*at\s+")]),
     _b("b-timestomp", "Timestamp manipulation (timestomp)", "medium", "T1070.006",
-       [_c("cmdline", "regex", r"\btouch\b[^\n]*\s-(t|r|d|a|m)\b"),
-        _c("cmdline", "regex", r"\btouch\b[^\n]*--(date|reference|time)\b")]),
+       [_c("cmdline", "regex", r"\btouch\b(?:(?!\btouch\b)[^\n])*\s-(t|r|d|a|m)\b"),
+        _c("cmdline", "regex", r"\btouch\b(?:(?!\btouch\b)[^\n])*--(date|reference|time)\b")]),
     _b("b-history-cred-read", "Reading shell history (possible cred hunt)", "low", "T1552.003",
-       [_c("cmdline", "regex", r"\b(cat|less|grep|tail|head|awk)\b[^\n]*\.(bash|zsh|sh)_history\b")]),
+       [_c("cmdline", "regex", r"\b(cat|less|grep|tail|head|awk)\b(?:(?!\b(cat|less|grep|tail|head"
+                               r"|awk)\b)[^\n])*\.(bash|zsh|sh)_history\b")]),
     # ---- Lineage, rarity, C2 and AI-surface pack (behavioural; see _BUILTIN_DESC) ----
     _b("b-lin-doc-shell", "Shell spawned by a browser or document app", "high", "T1203",
        [_c("ancestry", "regex", r"\b(firefox|chrome|chromium|thunderbird|evolution|libreoffice|soffice|evince|okular|slack|discord)\b"),
@@ -938,12 +967,13 @@ BUILTIN_RULES = [
     # something on another machine (ssh host "sudo …") or writes about it. Run here, they are their own process.
     _b("b-ai-agent-risky", "AI coding agent performing a high-risk action", "medium", "T1059",
        [_c("ancestry", "regex", r"\b(claude|codex|cursor|aider|windsurf|cline|ollama|copilot|opencode|gemini-cli)\b"),
-        _c("cmdline", "regex", r"((curl|wget)[^|]*\|\s*(ba|z)?sh\b|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh\b"
-                               r"|/etc/(shadow|sudoers)|\.ssh/id_[a-z0-9_]+(?![\w.]*\.pub)"
+        _c("cmdline", "regex", r"((curl|wget)(?:(?!(curl|wget))[^|])*\|\s*(ba|z)?sh\b|base64\s+(-{1,2}[dD]"
+                               r"|--decode)(?:(?!base64\s+(-{1,2}[dD]|--decode))[^|])*\|\s*(ba|z)?sh\b"
+                               r"|/etc/(shadow|sudoers)|\.ssh/id_(?:(?!\.ssh/id_)[a-z0-9_])+(?![\w.]*\.pub)"
                                r"|^(\S*/)?sudo\s|^(\S*/)?systemctl\s+(\S+\s+)*?(enable|start|link)\b)")], match="all"),
     _b("b-ai-mcp-tamper", "AI tool/MCP configuration modified from the command line", "medium", "T1195.002",
        [_c("cmdline", "regex", r"(mcp\.json|claude_desktop_config\.json|\.mcp\.json|mcp_settings\.json)"),
-        _c("cmdline", "regex", r"(>>?|\btee\b|\bcp\b|\bmv\b|sed\s+-i|curl[^|]*-o\b|\bpython3?\b)")], match="all"),
+        _c("cmdline", "regex", r"(>>?|\btee\b|\bcp\b|\bmv\b|sed\s+-i|curl(?:(?!curl)[^|])*-o\b|\bpython3?\b)")], match="all"),
     _b("b-ai-key-theft", "AI provider API key targeted", "high", "T1552.001",
        [_c("cmdline", "regex", r"(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENAI_KEY|GEMINI_API_KEY|XAI_API_KEY|GROQ_API_KEY|MISTRAL_API_KEY|DEEPSEEK_API_KEY|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)")]),
     _b("b-ai-exfil", "File uploaded to an AI API endpoint", "medium", "T1567",
@@ -961,7 +991,8 @@ BUILTIN_RULES = [
     _b("b-job-droppath", "Scheduled job runs from a drop location", "high", "T1543.001",
        [_c("program", "regex", r"^/(tmp|var/tmp|dev/shm|run/user/\d+)/|/home/[^/]+/(Downloads|\.cache)/|/\.[^/]+/")], nt="job"),
     _b("b-job-download-exec", "Scheduled job downloads and executes", "critical", "T1053.003",
-       [_c("raw", "regex", r"(curl|wget)[^|]*\|\s*(ba|z)?sh|base64\s+(-{1,2}[dD]|--decode)[^|]*\|\s*(ba|z)?sh")],
+       [_c("raw", "regex", r"(curl|wget)(?:(?!(curl|wget))[^|])*\|\s*(ba|z)?sh|base64\s+(-{1,2}[dD]"
+                           r"|--decode)(?:(?!base64\s+(-{1,2}[dD]|--decode))[^|])*\|\s*(ba|z)?sh")],
        nt="job"),
     _b("b-job-masquerade", "Scheduled job masquerades as a system component", "high", "T1036.005",
        [_c("path", "regex", r"/(systemd|cron\.[a-z]+|init\.d)/[^\n]*(systemd|kworker|kthread|dbus|udev)"),
@@ -988,50 +1019,61 @@ BUILTIN_RULES = [
     # backdoor, and compiling the rootkit on the host with the victim's own toolchain.
     _b("b-ldso-preload-write", "/etc/ld.so.preload created or modified (preload rootkit)", "critical",
        "T1574.006",
-       [_c("cmdline", "regex", r"(>>?|tee|sed|cp|mv|install)[^\n]*\s/etc/ld\.so\.preload\b")]),
+       [_c("cmdline", "regex", r"(>>?|tee|sed|cp|mv|install)(?:(?!(>>?|tee|sed|cp|mv"
+                               r"|install))[^\n])*\s/etc/ld\.so\.preload\b")]),
     _b("b-ldso-preload-file", "/etc/ld.so.preload present on disk", "high", "T1574.006",
        [_c("path", "eq", "/etc/ld.so.preload")], nt="file", depth_override=3),
     _b("b-pam-module-drop", "PAM module written outside package management (PAM backdoor)", "critical",
        "T1556.003",
-       [_c("path", "regex", r"/lib(64)?/security/.*\.so$"),
-        _c("path", "regex", r"(?i)/(tmp|dev/shm|var/tmp|home)/(.*/)?pam_[^/]*\.so$")], match="any", nt="file",
+       [_c("path", "regex", r"/lib(64)?/security/(?:(?!/lib(64)?/security/).)*\.so$"),
+        _c("path", "regex", r"(?i)^(?=[\s\S]*/pam_[^/]*\.so$)[\s\S]*/(tmp|dev/shm|var/tmp|home)/")], match="any", nt="file",
        depth_override=3),
     _b("b-qlnx-credlog", "Hidden credential log in /var/log (.ICE-unix pattern)", "critical", "T1552.001",
        [_c("path", "regex", r"^/var/log/\.[A-Za-z0-9_-]+")], nt="file", depth_override=3),
     _b("b-rootkit-selfbuild", "Shared object compiled on the host from an inline source string", "high",
        "T1027.004",
-       [_c("cmdline", "regex", r"\bg?cc\b[^\n]*-shared\b[^\n]*-fPIC\b"),
+       [_c("cmdline", "regex", r"\bg?cc\b(?:(?!\bg?cc\b)[^\n])*-shared\b(?:(?!-shared\b)[^\n])*-fPIC\b"),
         _c("cmdline", "regex", r"(?i)(dlsym|RTLD_NEXT|/tmp/|/dev/shm/)")], match="all"),
     _b("b-ebpf-hide", "eBPF program loaded by a non-observability process", "high", "T1562.001",
        [_c("cmdline", "regex", r"\bbpftool\b\s+prog\s+(load|loadall)\b"),
         _c("cmdline", "regex", r"(?i)\b(bpf_probe_write_user|bpf_override_return)\b")]),
     _b("b-xdg-autostart-drop", "XDG autostart entry written outside a package install", "medium",
        "T1547.013",
-       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)[^\n]*/\.config/autostart/[^\n]*\.desktop\b")]),
+       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv"
+                               r"|install))[^\n])*/\.config/autostart/(?:(?!/\.config/autostart/)[^\n])*\.deskt"
+                               r"op\b")]),
     _b("b-bashrc-persist", "Shell profile appended with a launcher", "medium", "T1546.004",
        [_c("cmdline", "regex", r">>\s*(~|/home/[^/ ]+|/root)/\.(bashrc|bash_profile|profile|zshrc)\b"),
         _c("cmdline", "regex", r"(?i)(curl|wget|nc\b|bash -i|/dev/tcp/|base64)")], match="all"),
     _b("b-ssh-key-harvest", "SSH private keys collected in bulk", "high", "T1552.004",
-       [_c("cmdline", "regex", r"(?i)(cp|tar|zip|rsync|base64)\b[^\n]*\.ssh/(id_[a-z0-9]+|identity)\b")]),
+       [_c("cmdline", "regex", r"(?i)(cp|tar|zip|rsync|base64)\b(?:(?!(cp|tar|zip|rsync"
+                               r"|base64)\b)[^\n])*\.ssh/(id_(?:(?!id_)[a-z0-9])+|identity)\b")]),
     _b("b-logwipe", "System logs truncated or wiped", "high", "T1070.002",
-       [_c("cmdline", "regex", r"(?i)(>\s*/var/log/(wtmp|btmp|lastlog|auth\.log|secure)\b|\bshred\b[^\n]*/var/log/|journalctl\s+--vacuum-time=1s)")]),
+       [_c("cmdline", "regex", r"(?i)(>\s*/var/log/(wtmp|btmp|lastlog|auth\.log|secure)\b"
+                               r"|\bshred\b(?:(?!\bshred\b)[^\n])*/var/log/|journalctl\s+--vacuum-time=1s)")]),
     # ---- Persistence surfaces a service-only sweep misses, plus RMM as a RAT substitute ----
     _b("b-rmm-remote", "Remote-management agent (RMM) installed or started", "high", "T1219",
        [_c("label", "regex", r"(?i)^(screenconnect|anydesk|teamviewer|rustdesk|splashtop|ateraagent|meshagent|rport)"),
         _c("cmdline", "regex", r"(?i)(ScreenConnect|AnyDesk|TeamViewer|RustDesk|Splashtop|AteraAgent|MeshAgent|\brport\b)")]),
     _b("b-udev-persist", "udev rule that executes a program", "high", "T1546.017",
-       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)[^\n]*/etc/udev/rules\.d/[^\n]*\.rules\b"),
+       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv"
+                               r"|install))[^\n])*/etc/udev/rules\.d/(?:(?!/etc/udev/rules\.d/)[^\n])*\.rules\b"),
         _c("cmdline", "regex", r'(?i)udevadm\s+control\s+--reload')]),
     _b("b-initrc-persist", "rc.local or SysV init script modified", "medium", "T1037.004",
-       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install|sed\s+-i)[^\n]*/etc/(rc\.local|rc\.d/|init\.d/)")]),
+       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install|sed\s+-i)(?:(?!(>>?|tee|cp|mv|install"
+                               r"|sed\s+-i))[^\n])*/etc/(rc\.local|rc\.d/|init\.d/)")]),
     _b("b-motd-persist", "update-motd.d script modified", "medium", "T1546.004",
-       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install|chmod\s+\+x)[^\n]*/etc/update-motd\.d/")]),
+       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install|chmod\s+\+x)(?:(?!(>>?|tee|cp|mv|install"
+                               r"|chmod\s+\+x))[^\n])*/etc/update-motd\.d/")]),
     _b("b-kmod-drop", "Kernel module written or installed outside package management", "high", "T1547.006",
-       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)[^\n]*/lib/modules/[^\n]*\.ko\b"),
-        _c("cmdline", "regex", r"(?i)\b(insmod|modprobe)\b[^\n]*(/tmp/|/dev/shm/|/var/tmp/|/home/|\./)")]),
+       [_c("cmdline", "regex", r"(>>?|tee|cp|mv|install)(?:(?!(>>?|tee|cp|mv"
+                               r"|install))[^\n])*/lib/modules/(?:(?!/lib/modules/)[^\n])*\.ko\b"),
+        _c("cmdline", "regex", r"(?i)\b(insmod|modprobe)\b(?:(?!\b(insmod|modprobe)\b)[^\n])*(/tmp/|/dev/shm/"
+                               r"|/var/tmp/|/home/|\./)")]),
     _b("b-sshd-inject", "sshd binary or an sshd-linked library replaced", "critical", "T1554",
-       [_c("cmdline", "regex", r"(>|tee|cp|mv|install)[^\n]*/(usr/)?s?bin/sshd\b"),
-        _c("cmdline", "regex", r"(>|tee|cp|mv|install)[^\n]*/lib[^\n]*/libkeyutils\.so")]),
+       [_c("cmdline", "regex", r"(>|tee|cp|mv|install)(?:(?!(>|tee|cp|mv|install))[^\n])*/(usr/)?s?bin/sshd\b"),
+        _c("cmdline", "regex", r"(>|tee|cp|mv|install)(?:(?!(>|tee|cp|mv"
+                               r"|install))[^\n])*/lib(?:(?!/lib)[^\n])*/libkeyutils\.so")]),
 ]
 
 # ---- detection CONFIDENCE ---------------------------------------------------------------------
@@ -19498,7 +19540,7 @@ def _rule_op(op, actual, val):
         if op == "endswith":
             return s.endswith(sv)
         if op == "regex":
-            return re.search(sv[:500], s) is not None
+            return re.search(sv[:500], rule_text(s)) is not None
     except (ValueError, TypeError, re.error):
         return False
     return False
@@ -19927,6 +19969,27 @@ def _rule_view(node):
         return node
     cmd = command_text(raw)
     return node if cmd is raw else dict(node, detail=dict(d, cmdline=cmd))
+
+# Rules look at the first and last 32 KB of a longer field. A command line can be close to 1 MB, and a pattern
+# that has to try every start on text that size can hold up the whole scan. The cut is marked with a line break,
+# so a rule can't join text from both sides, and a command line this long is itself noted (LONG_COMMAND).
+RULE_TEXT_MAX = 64 * 1024
+LONG_COMMAND = "Command line is unusually long (%d KB); rules checked its first and last 32 KB"
+
+
+def rule_text(s):
+    """What a regex rule is run on: the whole text, or its two ends when it's longer than RULE_TEXT_MAX."""
+    if len(s) <= RULE_TEXT_MAX:
+        return s
+    half = RULE_TEXT_MAX // 2
+    return s[:half] + "\n" + s[-half:]
+
+
+def long_command_reason(cmd):
+    """A reason for a command line too long for the rules to read whole, or None."""
+    if isinstance(cmd, str) and len(cmd) > RULE_TEXT_MAX:
+        return reason(LONG_COMMAND % (len(cmd) // 1024), "T1027", 20)
+    return None
 # <<< command text for rules
 
 
@@ -27564,6 +27627,7 @@ ALERT_REASON_TITLES = [
     (r"The memory matches the disk again", "Program was altered in memory, since restored", ""),
     (r"Packaged binary modified since install", "Packaged binary modified since install", ""),
     (r"Process name '.*' differs from executable", "Process name doesn't match its executable", ""),
+    (r"Command line is unusually long", "Unusually long command line", ""),
     (r"Interpreter \(.*\) has an outbound network connection", "Script interpreter with an outbound connection", ""),
     (r"Network tool \(.*\) is talking to a remote host", "Network tool talking to a remote host", ""),
     (r"Recently added/modified", "Recently added or changed scheduled job", ""),
@@ -28530,6 +28594,10 @@ def score_process(p, sig, homes, conns):
         reasons.append(reason("Root shell that still has an ordinary user's group, started by that user's program. sudo "
                               "and su set the group too. A kernel or setuid exploit often doesn't", "T1068", 90))
         score = max(score, 90)
+    long_cmd = long_command_reason(cmd)
+    if long_cmd:                           # after the dampener: the padding is the point, whoever signed the program
+        reasons.append(long_cmd)
+        score = max(score, 20)
     return min(score, 100), reasons
 
 

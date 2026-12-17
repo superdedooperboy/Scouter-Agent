@@ -48,6 +48,7 @@ import collections
 import csv
 import fcntl
 import getpass
+import fnmatch
 import glob
 import gzip
 import errno
@@ -10500,18 +10501,56 @@ def _read_mounts():
     return out
 
 
+def _absent(e):
+    """Does this error say that nothing is there? Anything else (I/O error, no access) says we couldn't look."""
+    return e.errno in (errno.ENOENT, errno.ENOTDIR)
+
+
+def _is_absent(path):
+    try:
+        os.lstat(path)
+    except OSError as e:
+        return _absent(e)
+    return False
+
+
+def _matching(pattern, failed):
+    """Paths that match `pattern`, like glob.iglob, except that a folder that can't be listed is passed to `failed`."""
+    folder, name = os.path.split(pattern)
+    for d in (_matching(folder, failed) if "*" in folder else (folder,)):
+        if "*" not in name:
+            yield os.path.join(d, name)
+            continue
+        try:
+            names = os.listdir(d)
+        except OSError as e:
+            failed(d, e)
+            continue
+        for n in names:
+            if fnmatch.fnmatchcase(n, name) and not n.startswith("."):
+                yield os.path.join(d, n)
+
+
 def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limit=40000, owner=0, mounts=None):
-    """({real path: is setuid/setgid}, {folder: why it wasn't searched to the end}) for what to compare: a fixed list,
+    """({real path: is setuid/setgid}, {folder: what couldn't be looked at in it}) for what to compare: a fixed list,
     and root's setuid and setgid programs. Each folder has its own budget and the list has none to share with them,
     so a folder full of files can't push anything else out."""
-    out, gaps, seen = {}, {}, set()
+    out, gaps, seen, lost = {}, {}, set(), {}
     closed = {p: t for p, t in (_read_mounts() if mounts is None else mounts)
               if t in PAGECACHE_NET_FS or t.split(".")[0] == "fuse"}
+
+    def failed(path, e):
+        if not _absent(e):                                   # an optional file or folder may well not exist
+            gaps[path] = "folder unreadable (%s)" % (e.strerror or e)
 
     def add(path, need_suid):
         try:
             st = os.lstat(path)
-        except OSError:
+            if not need_suid and stat.S_ISLNK(st.st_mode):   # realpath() gave up on it without a word
+                raise OSError(errno.ELOOP, "link can't be followed")
+        except OSError as e:
+            if not _absent(e):
+                lost.setdefault(os.path.dirname(path), []).append(e.strerror or str(e))
             return
         suid = bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID))
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or (need_suid and not suid)
@@ -10521,19 +10560,15 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
         out[path] = suid
 
     for pat in files:
-        found = list(itertools.islice(glob.iglob(pat), PAGECACHE_LIST_MAX + 1))
+        found = list(itertools.islice(_matching(pat, failed), PAGECACHE_LIST_MAX + 1))
         if len(found) > PAGECACHE_LIST_MAX:
             gaps[os.path.dirname(pat)] = "not searched to the end: more than %d files" % PAGECACHE_LIST_MAX
         for p in found[:PAGECACHE_LIST_MAX]:
             add(os.path.realpath(p), False)
 
-    def failed(e):
-        if not isinstance(e, FileNotFoundError):
-            gaps[e.filename or "?"] = "folder unreadable (%s)" % (e.strerror or e)
-
     for top in dict.fromkeys(os.path.realpath(d) for d in suid_dirs):
         left = limit
-        for folder, dirs, names in os.walk(top, onerror=failed):
+        for folder, dirs, names in os.walk(top, onerror=lambda e: failed(e.filename or "?", e)):
             if folder in closed:                             # the top itself is a network disk
                 gaps[folder] = "folder on %s, not searched" % closed[folder]
                 break
@@ -10548,6 +10583,9 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
                 gaps[top] = "not searched to the end: more than %d files" % limit
                 break
             left -= len(names)
+    for folder, errors in lost.items():
+        text = "%d file(s) couldn't be looked up (%s)" % (len(errors), errors[0])
+        gaps[folder] = "; ".join(x for x in (gaps.get(folder), text) if x)
     return out, gaps
 
 
@@ -10667,7 +10705,7 @@ class PageCacheCollector:
         self.lock = threading.Lock()
         self._wake = threading.Event()
         self._urgent = set()
-        self._targets, self._gaps, self._targets_at = {}, {}, 0
+        self._targets, self._gaps, self._targets_at = {}, {}, float("-inf")
         self.items = {}
         self._busy = {}                          # path -> how many passes in a row it was changing
         self.checked, self.skipped, self.last_ok, self.error = 0, {}, None, None
@@ -10715,7 +10753,8 @@ class PageCacheCollector:
 
     def collect_once(self):
         now = self._clock()
-        if not self._targets or now - self._targets_at > 3600:
+        # every hour, and sooner while part of the search is missing: an I/O error may have passed
+        if not self._targets or now - self._targets_at > (600 if self._gaps else 3600):
             t, gaps = self._targets_of()
             with self.lock:
                 self._targets, self._gaps, self._targets_at = t, gaps, now
@@ -10744,12 +10783,12 @@ class PageCacheCollector:
             if state in ("same", "altered"):
                 checked += 1
             elif state != "changing":
-                if os.path.lexists(path):
+                if not _is_absent(path):
                     skipped[path] = info.get("why") or "unreadable"
                 else:
                     state = "missing"
                     if path in self._targets:
-                        self._targets_at = 0                 # the list is out of date
+                        self._targets_at = float("-inf")     # the list is out of date
             with self.lock:
                 old = self.items.get(path)
                 if state == "altered":
@@ -10795,9 +10834,13 @@ class PageCacheCollector:
 
     def summary(self):
         with self.lock:
-            why = sorted("%s: %s" % g for g in self._gaps.items()) + sorted(set(self.skipped.values()))
+            skipped = dict(self.skipped)
+            for p, n in self.items.items():                  # an open finding that can't be followed up is a gap too
+                if n["detail"].get("not_checked_since") and not n["detail"].get("restored_at"):
+                    skipped[p] = "open finding not checked: " + n["detail"]["not_checked_why"]
+            why = sorted("%s: %s" % g for g in self._gaps.items()) + sorted(set(skipped.values()))
             out = {"enabled": self.enabled, "interval": self.interval, "checked": self.checked,
-                   "skipped": len(self.skipped) + len(self._gaps), "skipped_why": why[:4],
+                   "skipped": len(skipped) + len(self._gaps), "skipped_why": why[:4],
                    "folders_not_searched": len(self._gaps),
                    "altered": sum(1 for n in self.items.values() if not n["detail"].get("restored_at")),
                    "flagged": len(self.items), "last_ok": self.last_ok}

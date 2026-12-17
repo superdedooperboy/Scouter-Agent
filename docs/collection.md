@@ -229,7 +229,7 @@ the hour. Setuid programs are looked for up to three folders deep in `/usr/bin`,
   ext3, ext4, xfs and btrfs. Files that are compressed, encrypted or stored inline, and disks that journal file data,
   can't be read directly. Those files, files over 64 MB, and files on network or other filesystems are counted as
   "can't be compared" on the Sensor Health card, never as clean. So is a folder with more than 40,000 files, which isn't
-  searched to the end. With any such gap the sensor reports partial coverage, here and on a managing server. Files inside containers aren't compared. An attacker who is already root can restore the
+  searched to the end, a file or folder that returns an error, and a file with an open finding that can't be followed up. With any such gap the sensor reports partial coverage, here and on a managing server. Files inside containers aren't compared. An attacker who is already root can restore the
   memory or stop the agent.
 
 Three more signs cover the same attack:

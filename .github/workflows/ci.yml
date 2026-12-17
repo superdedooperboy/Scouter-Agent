@@ -40,6 +40,14 @@ jobs:
           cd linux
           python -m unittest discover -s tests -v
 
+      # The memory-versus-disk check against a real disk image on the runner's own kernel. It needs root to
+      # mount the image. Nothing is exploited: the image is changed underneath a mounted file.
+      - name: Memory check on a real disk (as root)
+        run: |
+          uname -rm
+          cd linux
+          sudo env SCOUTER_DISK_TEST=1 "$(which python)" -m unittest discover -s tests -p test_dirtywrap.py -v
+
   test-macos:
     name: compile + agent tests (macOS)
     runs-on: macos-latest

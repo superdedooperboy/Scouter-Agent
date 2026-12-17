@@ -2351,6 +2351,7 @@ function renderDetail(id){
             ['stealth mode',det.stealth===undefined?'':(det.stealth?'on':'off')]);
     if(det.category==='pagecache') kv.push(['file',det.path],['bytes changed',det.changed],['first at offset',det.offset],
             ['in memory',det.memory_bytes],['on disk',det.disk_bytes],
+            ['not checked since',det.not_checked_since?(new Date(det.not_checked_since*1000).toLocaleString()+' ('+(det.not_checked_why||'')+')'):''],
             ['matches again since',det.restored_at?new Date(det.restored_at*1000).toLocaleString():''],['what to do',det.fix]);
   } else if(n.type==='shell'){
     kv.push(['user',det.user],['matched',det.matched],['history file',det.file]);

@@ -56,6 +56,7 @@ import http.client
 import hmac
 import io
 import ipaddress
+import itertools
 import mmap
 import json
 import os
@@ -6562,14 +6563,28 @@ ADVISORY_HUNTS = [
                     "WHERE CommandLine =~ '(?i)(unshare.+type (bond|team)|aa-exec.+unshare|dirty[_-]?wrap)'\n"
                     "LIMIT 200"},
             {"name": "A root shell started by an ordinary user's program",
-             "why": "The result of the exploit: su turns into a shell, started directly by the user's own process. A shell "
-                    "opened with sudo has sudo as its parent, so it doesn't show here. The live-shell query lists every "
-                    "root shell running now.",
-             "sql": "SELECT datetime(c.ts,'unixepoch','localtime') AS t, c.exe AS root_shell, c.cmdline, p.exe AS started_by, p.uid AS parent_uid\n"
-                    "FROM exec_events c JOIN exec_events p ON p.pid = c.ppid AND p.ts <= c.ts AND p.ts > c.ts - 86400\n"
-                    "WHERE c.uid = 0 AND p.uid >= 1000 AND p.uid < 65534\n"
-                    "  AND (c.exe LIKE '%/sh' OR c.exe LIKE '%/dash' OR c.exe LIKE '%/bash' OR c.exe LIKE '%/zsh' OR c.exe LIKE '%/busybox')\n"
-                    "ORDER BY c.ts DESC LIMIT 200",
+             "why": "The result of the exploit: su turns into a shell, started directly by the user's own process. Shells "
+                    "opened by sudo, su, pkexec and doas are left out. Treat a result as a lead: history identifies the "
+                    "parent by process ID, which Linux reuses, so this takes the last program that ID ran before the "
+                    "shell. The live-shell query lists every root shell running now.",
+             "sql": "WITH ex AS (   -- numbered in the order things happened: by second, then as they were recorded\n"
+                    "  SELECT id, pid, ppid, uid, exe, cmdline, ts, ts * 1000000000 + rowid AS seq\n"
+                    "  FROM exec_events WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 2592000),\n"
+                    "latest AS (   -- one row per shell: the last thing its parent's process ID ran before it\n"
+                    "  SELECT c.ts, c.exe, c.cmdline, p.pid AS parent_pid, p.exe AS parent_exe, p.uid AS parent_uid,\n"
+                    "         p.ts AS parent_ts, MAX(p.seq) AS parent_seq\n"
+                    "  FROM ex c JOIN ex p ON p.pid = c.ppid AND p.seq < c.seq AND p.ts > c.ts - 86400\n"
+                    "  WHERE c.uid = 0\n"
+                    "    AND (c.exe LIKE '%/sh' OR c.exe LIKE '%/dash' OR c.exe LIKE '%/bash' OR c.exe LIKE '%/zsh' OR c.exe LIKE '%/busybox')\n"
+                    "  GROUP BY c.id)\n"
+                    "SELECT datetime(ts,'unixepoch','localtime') AS t, exe AS root_shell, cmdline, parent_exe AS started_by, parent_uid,\n"
+                    "       CASE WHEN parent_ts = ts OR (SELECT COUNT(*) FROM ex o WHERE o.pid = parent_pid AND o.ts = parent_ts) > 1\n"
+                    "            THEN 'unsure: several events in one second' ELSE 'likely' END AS parent_match\n"
+                    "FROM latest\n"
+                    "WHERE parent_uid >= 1000 AND parent_uid < 65534\n"
+                    "  AND parent_exe NOT IN ('/usr/bin/sudo','/usr/bin/sudo-rs','/usr/bin/su','/usr/bin/pkexec','/usr/bin/doas',\n"
+                    "                         '/bin/sudo','/bin/su')\n"
+                    "ORDER BY ts DESC LIMIT 200",
              "vql": "SELECT Pid, Ppid, Name, Username, CommandLine FROM pslist()\n"
                     "WHERE Username = 'root' AND Name =~ '^(sh|dash|bash|zsh|busybox)$'\n"
                     "LIMIT 200"},
@@ -10460,6 +10475,7 @@ PAGECACHE_SUID_DIRS = ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sb
                        "/usr/lib", "/usr/lib64", "/opt")
 PAGECACHE_FS = ("ext2", "ext3", "ext4", "xfs", "btrfs")   # a direct read there comes from the disk
 PAGECACHE_NET_FS = ("nfs", "nfs4", "cifs", "smb3", "ceph", "afs", "9p", "autofs")   # never walked: they can hang
+PAGECACHE_LIST_MAX = 2000                 # files one pattern of the fixed list may match
 PAGECACHE_MAX_FILE = 64 * 1024 * 1024
 PAGECACHE_CHUNK = 1024 * 1024
 PAGECACHE_KEEP = 6 * 3600                 # a finding stays this long after the memory was restored
@@ -10485,10 +10501,11 @@ def _read_mounts():
 
 
 def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limit=40000, owner=0, mounts=None):
-    """{real path: is setuid/setgid} of what to compare: root's setuid and setgid programs, and a fixed list.
-    A folder on a network or FUSE disk isn't entered. It is listed itself, so it shows up as a gap."""
-    out, seen, left = {}, set(), limit
-    closed = {p for p, t in (_read_mounts() if mounts is None else mounts)
+    """({real path: is setuid/setgid}, {folder: why it wasn't searched to the end}) for what to compare: a fixed list,
+    and root's setuid and setgid programs. Each folder has its own budget and the list has none to share with them,
+    so a folder full of files can't push anything else out."""
+    out, gaps, seen = {}, {}, set()
+    closed = {p: t for p, t in (_read_mounts() if mounts is None else mounts)
               if t in PAGECACHE_NET_FS or t.split(".")[0] == "fuse"}
 
     def add(path, need_suid):
@@ -10503,26 +10520,35 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
         seen.add((st.st_dev, st.st_ino))
         out[path] = suid
 
-    for top in suid_dirs:
-        top = os.path.realpath(top)
-        for folder, dirs, names in os.walk(top):
-            if folder in closed:
-                dirs[:], names = [], []
-                out[folder] = False
+    for pat in files:
+        found = list(itertools.islice(glob.iglob(pat), PAGECACHE_LIST_MAX + 1))
+        if len(found) > PAGECACHE_LIST_MAX:
+            gaps[os.path.dirname(pat)] = "not searched to the end: more than %d files" % PAGECACHE_LIST_MAX
+        for p in found[:PAGECACHE_LIST_MAX]:
+            add(os.path.realpath(p), False)
+
+    def failed(e):
+        if not isinstance(e, FileNotFoundError):
+            gaps[e.filename or "?"] = "folder unreadable (%s)" % (e.strerror or e)
+
+    for top in dict.fromkeys(os.path.realpath(d) for d in suid_dirs):
+        left = limit
+        for folder, dirs, names in os.walk(top, onerror=failed):
+            if folder in closed:                             # the top itself is a network disk
+                gaps[folder] = "folder on %s, not searched" % closed[folder]
+                break
             for d in [d for d in dirs if os.path.join(folder, d) in closed]:
                 dirs.remove(d)
-                out[os.path.join(folder, d)] = False
+                gaps[os.path.join(folder, d)] = "folder on %s, not searched" % closed[os.path.join(folder, d)]
             if folder[len(top):].count("/") >= 3:
                 dirs[:] = []
-            for n in names:
-                left -= 1
-                if left < 0:
-                    return out
+            for n in names[:left]:
                 add(os.path.join(folder, n), True)
-    for pat in files:
-        for p in glob.glob(pat):
-            add(os.path.realpath(p), False)
-    return out
+            if len(names) > left:
+                gaps[top] = "not searched to the end: more than %d files" % limit
+                break
+            left -= len(names)
+    return out, gaps
 
 
 def _direct_is_buffered(fd, ioctl=None):
@@ -10599,21 +10625,25 @@ def pagecache_compare(path, read_at=None, nap=time.sleep, layout=None):
             return "unreadable", {"why": why}
         with mmap.mmap(-1, PAGECACHE_CHUNK) as a, mmap.mmap(-1, PAGECACHE_CHUNK) as b:
             for off in range(0, size, PAGECACHE_CHUNK):
+                want = min(PAGECACHE_CHUNK, size - off)
                 for look in range(3):
                     in_mem = read_at(mem, PAGECACHE_CHUNK, off, a)
                     on_disk = read_at(disk, PAGECACHE_CHUNK, off, b)
-                    if in_mem == on_disk:
+                    if len(in_mem) == want and in_mem == on_disk:
                         break
                     nap(0.05)
                     if ident(mem) != first:
                         return "changing", {}
                 else:
-                    if len(in_mem) != len(on_disk):
-                        return "unreadable", {"why": "a direct read ended early"}
+                    if len(in_mem) != want or len(on_disk) != want:
+                        return "unreadable", {"why": "a read ended early"}
                     diff = [i for i in range(len(in_mem)) if in_mem[i] != on_disk[i]]
                     i = diff[0]
                     return "altered", {"offset": off + i, "changed": len(diff), "memory_bytes": in_mem[i:i + 64].hex(),
                                        "disk_bytes": on_disk[i:i + 64].hex()}
+        now = os.lstat(path)
+        if ident(mem) != first or (now.st_dev, now.st_ino) != first[:2]:
+            return "changing", {}                # only a file that stood still and is still there counts as the same
         return "same", {}
     except OSError as e:
         return "unreadable", {"why": e.strerror or str(e)}
@@ -10637,7 +10667,7 @@ class PageCacheCollector:
         self.lock = threading.Lock()
         self._wake = threading.Event()
         self._urgent = set()
-        self._targets, self._targets_at = {}, 0
+        self._targets, self._gaps, self._targets_at = {}, {}, 0
         self.items = {}
         self._busy = {}                          # path -> how many passes in a row it was changing
         self.checked, self.skipped, self.last_ok, self.error = 0, {}, None, None
@@ -10686,43 +10716,58 @@ class PageCacheCollector:
     def collect_once(self):
         now = self._clock()
         if not self._targets or now - self._targets_at > 3600:
-            t = self._targets_of()
+            t, gaps = self._targets_of()
             with self.lock:
-                self._targets, self._targets_at = t, now
-        self.check(sorted(self._targets), full=True)
+                self._targets, self._gaps, self._targets_at = t, gaps, now
+        self.check(sorted(set(self._targets) | set(self.items)), full=True)      # a finding is followed up to the end
 
     def check(self, paths, full=False):
+        """Compare `paths`. Only an actual match ends a finding: A file that is gone, changing or can't be read keeps
+        its finding open, marked as not checked since."""
         now, mounts = self._clock(), self._mounts()
         checked, skipped = 0, {}
         for path in paths:
             fstype = _mount_fstype(path, mounts)
             if fstype not in PAGECACHE_FS:
-                skipped[path] = "on %s, which can't be compared" % (fstype or "an unknown filesystem")
-                continue
-            for _ in range(3):
-                state, info = self._compare(path)
-                if state != "changing":
-                    self._busy.pop(path, None)
-                    break
+                state, info = "unreadable", {"why": "on %s, which can't be compared" % (fstype or "an unknown filesystem")}
+            else:
+                for _ in range(3):
+                    state, info = self._compare(path)
+                    if state != "changing":
+                        break
             if state == "changing":
                 self._busy[path] = self._busy.get(path, 0) + 1
                 if self._busy[path] > 2:
                     skipped[path] = "kept changing"
-                continue
-            if state != "unreadable":
+            else:
+                self._busy.pop(path, None)
+            if state in ("same", "altered"):
                 checked += 1
-            elif os.path.lexists(path):
-                skipped[path] = info.get("why") or "unreadable"
-                continue
+            elif state != "changing":
+                if os.path.lexists(path):
+                    skipped[path] = info.get("why") or "unreadable"
+                else:
+                    state = "missing"
+                    if path in self._targets:
+                        self._targets_at = 0                 # the list is out of date
             with self.lock:
                 old = self.items.get(path)
                 if state == "altered":
                     self.items[path] = self._node(path, info, (old or {}).get("first_seen") or now, now)
                 elif old and not old["detail"].get("restored_at"):
-                    old = dict(old, detail=dict(old["detail"], restored_at=int(now)))
-                    old["reasons"] = old["reasons"] + [reason("The memory matches the disk again since the last check. "
-                                                              "Anyone who ran it before that may have become root", None, 0)]
-                    self.items[path] = old
+                    d = dict(old["detail"])
+                    if state == "same":
+                        d.pop("not_checked_since", None)
+                        d.pop("not_checked_why", None)
+                        d["restored_at"] = int(now)
+                        old = dict(old, reasons=old["reasons"] + [reason(
+                            "The memory matches the disk again since the last check. Anyone who ran it before that may "
+                            "have become root", None, 0)])
+                    else:
+                        d.setdefault("not_checked_since", int(now))
+                        d["not_checked_why"] = {"missing": "the file is gone", "changing": "the file kept changing"}.get(
+                            state) or skipped.get(path) or "unreadable"
+                    self.items[path] = dict(old, detail=d)
         with self.lock:
             self.items = {p: n for p, n in self.items.items()
                           if now - (n["detail"].get("restored_at") or now) < PAGECACHE_KEEP}
@@ -10750,8 +10795,10 @@ class PageCacheCollector:
 
     def summary(self):
         with self.lock:
+            why = sorted("%s: %s" % g for g in self._gaps.items()) + sorted(set(self.skipped.values()))
             out = {"enabled": self.enabled, "interval": self.interval, "checked": self.checked,
-                   "skipped": len(self.skipped), "skipped_why": sorted(set(self.skipped.values()))[:4],
+                   "skipped": len(self.skipped) + len(self._gaps), "skipped_why": why[:4],
+                   "folders_not_searched": len(self._gaps),
                    "altered": sum(1 for n in self.items.values() if not n["detail"].get("restored_at")),
                    "flagged": len(self.items), "last_ok": self.last_ok}
             if not self.enabled:
@@ -10768,6 +10815,9 @@ class PageCacheCollector:
             elif not self.checked:
                 out.update(health_state="failed", status="no file could be compared: "
                            + ("; ".join(out["skipped_why"]) or "none found"))
+            elif out["skipped"]:
+                out.update(health_state="partial", status="partial: %d file(s) or folder(s) not covered (%s)"
+                           % (out["skipped"], "; ".join(out["skipped_why"])))
             else:
                 out["health_state"] = "live"
             return out

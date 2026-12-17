@@ -215,18 +215,21 @@ changes, so its hash, package check and timestamps stay clean.
 The Linux agent compares the two copies. A normal read returns the one in memory, and a direct read returns the disk.
 It covers root's setuid and setgid programs and a list of files that root runs or trusts (`/etc/passwd`, the PAM, cron
 and login-shell files, `sshd`, the C library and loader, `systemd`, common shells and `runc`). New programs join within
-the hour. It only reads.
+the hour. Setuid programs are looked for up to three folders deep in `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`,
+`/usr/local` and `/opt`. It only reads.
 
 - **When:** Every 60 seconds (`--memory-check-interval`), and right after any setuid program runs.
 - **What you get:** A critical detection (`T1068`) when a difference shows three times on a file nobody is writing. It
-  names the file, the place, and the bytes on both sides. It stays for 6 hours after the memory matches again.
+  names the file, the place, and the bytes on both sides. It ends only when a check finds both copies
+  equal, and stays visible for 6 hours after that. A file that is gone or can't be read keeps its finding open.
 - **What else causes it:** Failing memory or a failing disk, usually as a single changed byte.
 - **What to do:** `sync; echo 3 > /proc/sys/vm/drop_caches` as root reloads the files from disk. Then update the kernel
   and treat the computer as compromised.
 - **What it can't see:** The check runs after the fact, so it doesn't stop the exploit. It needs root. It covers ext2,
   ext3, ext4, xfs and btrfs. Files that are compressed, encrypted or stored inline, and disks that journal file data,
   can't be read directly. Those files, files over 64 MB, and files on network or other filesystems are counted as
-  "can't be compared" on the Sensor Health card, never as clean. Files inside containers aren't compared. An attacker who is already root can restore the
+  "can't be compared" on the Sensor Health card, never as clean. So is a folder with more than 40,000 files, which isn't
+  searched to the end. With any such gap the sensor reports partial coverage, here and on a managing server. Files inside containers aren't compared. An attacker who is already root can restore the
   memory or stop the agent.
 
 Three more signs cover the same attack:

@@ -8,12 +8,16 @@ What is covered here:
 
 The exploit itself is never run. Pure stdlib. From linux/:  python3 -m unittest discover -s tests -p test_dirtywrap.py
 """
+import hashlib
 import os
 import re
 import sqlite3
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -72,8 +76,39 @@ class Compare(unittest.TestCase):
                 f.write(b"more")
         self.assertEqual(self.compare(memory=lambda n: b"x" * len(real), nap=nap)[0], "changing")
 
-    def test_a_short_direct_read_is_not_an_alarm(self):
-        self.assertEqual(self.compare(disk=lambda n: b"\x7fELF")[0], "unreadable")
+    def test_short_reads_are_neither_an_alarm_nor_an_all_clear(self):
+        short = lambda n: b"\x7fELF"  # noqa: E731
+        for kw in ({"disk": short}, {"memory": short}, {"memory": short, "disk": short},
+                   {"memory": lambda n: b"", "disk": lambda n: b""}):
+            self.assertEqual(self.compare(**kw)[0], "unreadable", kw)
+
+    def test_a_short_read_that_fills_up_on_the_next_look(self):
+        self.assertEqual(self.compare(memory=lambda n: self.real[:9] if n < 2 else self.real,
+                                      disk=lambda n: self.real[:9] if n < 2 else self.real)[0], "same")
+
+    def test_sizes_around_a_chunk(self):
+        for size in (0, 1, 4095, 4097, 9000):
+            with mock.patch.object(agent, "PAGECACHE_CHUNK", 4096):
+                with open(self.path, "wb") as f:
+                    f.write(b"z" * size)
+                data = b"z" * size
+                self.assertEqual(self.compare(memory=lambda n, d=data: d, disk=lambda n, d=data: d)[0], "same", size)
+
+    def test_a_file_cut_short_or_replaced_while_both_reads_agree(self):
+        def cut(n):
+            with open(self.path, "r+b") as f:
+                f.truncate(4)
+            return self.real[:4]
+        self.assertEqual(self.compare(memory=cut, disk=lambda n: self.real[:4])[0], "changing")
+        with open(self.path, "wb") as f:
+            f.write(self.real)
+
+        def replace(n):
+            with open(self.path + ".new", "wb") as f:
+                f.write(self.real)
+            os.replace(self.path + ".new", self.path)
+            return self.real
+        self.assertEqual(self.compare(memory=replace)[0], "changing")
 
     def test_a_file_the_disk_read_cannot_bypass_is_never_called_the_same(self):
         state, info = self.compare(layout=lambda fd: "stored compressed")
@@ -140,10 +175,13 @@ class Collector(unittest.TestCase):
     MOUNTS = [("/", "ext4"), ("/snap/x", "squashfs"), ("/data", "overlay")]
 
     def setUp(self):
-        self.now, self.state = 1000.0, {}
+        self.now, self.state, self.gaps = 1000.0, {}, {}
+        there = mock.patch.object(agent.os.path, "lexists", lambda p: True)      # these paths are made up
+        there.start()
+        self.addCleanup(there.stop)
         self.targets = {"/usr/bin/su": True, "/etc/passwd": False, "/snap/x/su": True}
         self.c = agent.PageCacheCollector(
-            targets=lambda: dict(self.targets), mounts=lambda: self.MOUNTS, euid=0, clock=lambda: self.now,
+            targets=lambda: (dict(self.targets), dict(self.gaps)), mounts=lambda: self.MOUNTS, euid=0, clock=lambda: self.now,
             compare=lambda p: self.state.get(p, ("same", {})))
 
     ALTERED = ("altered", {"offset": 10, "changed": 34, "memory_bytes": "31ff", "disk_bytes": "7f45"})
@@ -151,8 +189,23 @@ class Collector(unittest.TestCase):
     def test_clean(self):
         self.c.collect_once()
         s = self.c.summary()
-        self.assertEqual((s["health_state"], s["checked"], s["skipped"], self.c.snapshot()), ("live", 2, 1, []))
-        self.assertIn("squashfs", s["skipped_why"][0])
+        self.assertEqual((s["health_state"], s["checked"], s["skipped"], self.c.snapshot()), ("partial", 2, 1, []))
+        self.assertIn("squashfs", s["status"])
+        del self.targets["/snap/x/su"]
+        self.now += 3601
+        self.c.collect_once()
+        self.assertEqual(self.c.summary()["health_state"], "live")
+
+    def test_a_search_that_stopped_early_is_partial_here_and_in_the_fleet(self):
+        del self.targets["/snap/x/su"]
+        self.gaps = {"/opt": "not searched to the end: more than 40000 files"}
+        self.c.collect_once()
+        s = self.c.summary()
+        self.assertEqual((s["health_state"], s["checked"], s["folders_not_searched"]), ("partial", 2, 1))
+        rep = agent.MeshReporter.__new__(agent.MeshReporter)
+        item, = rep._sensor_health({"epoch": 1, "pagecache": s})["items"]
+        self.assertEqual((item["name"], item["state"]), ("Programs in memory", "blind"))
+        self.assertIn("/opt: not searched to the end", item["detail"])
 
     def test_altered_is_a_critical_detection_that_says_what_to_do(self):
         self.state["/usr/bin/su"] = self.ALTERED
@@ -179,14 +232,33 @@ class Collector(unittest.TestCase):
         self.c.collect_once()
         self.assertEqual(self.c.snapshot(), [])
 
+    def test_a_missing_file_is_not_a_restored_one(self):
+        self.state["/usr/bin/su"] = self.ALTERED
+        self.c.collect_once()
+        self.state["/usr/bin/su"] = ("unreadable", {"why": "No such file or directory"})
+        del self.targets["/usr/bin/su"]                       # it also leaves the list at the next rebuild
+        with mock.patch.object(agent.os.path, "lexists", lambda p: p != "/usr/bin/su"):
+            for wait in (60, 60, agent.PAGECACHE_KEEP, 3600):
+                self.now += wait
+                self.c.collect_once()
+                d = self.c.snapshot()[0]["detail"]
+                self.assertEqual((self.c.summary()["altered"], d.get("restored_at"), d["not_checked_since"],
+                                  d["not_checked_why"]), (1, None, 1060, "the file is gone"))
+        self.state.clear()
+        self.now += 60
+        self.c.collect_once()
+        d = self.c.snapshot()[0]["detail"]
+        self.assertEqual((d["restored_at"], d.get("not_checked_since"), self.c.summary()["altered"]),
+                         (int(self.now), None, 0))
+
     def test_a_file_that_can_no_longer_be_read_does_not_clear_its_finding(self):
         self.state["/usr/bin/su"] = self.ALTERED
         self.c.collect_once()
         for state in ("unreadable", "changing"):
             self.state["/usr/bin/su"] = (state, {})
-            with mock.patch.object(agent.os.path, "lexists", lambda p: True):
-                self.c.collect_once()
+            self.c.collect_once()
             self.assertEqual(self.c.summary()["altered"], 1, state)
+            self.assertTrue(self.c.snapshot()[0]["detail"]["not_checked_why"], state)
 
     def test_nothing_comparable_is_a_failure_not_an_all_clear(self):
         self.targets = {"/data/su": True}
@@ -222,9 +294,36 @@ class Collector(unittest.TestCase):
                 os.chmod(os.path.join(d, name), mode)
             os.link(os.path.join(d, "su"), os.path.join(d, "su-again"))
             os.symlink("su", os.path.join(d, "link"))
-            got = agent.pagecache_targets((d,), (os.path.join(d, "pass*"),), owner=os.getuid())
+            if not os.stat(os.path.join(d, "su")).st_mode & 0o4000:
+                self.skipTest("setuid bits don't persist here")
+            got, gaps = agent.pagecache_targets((d,), (os.path.join(d, "pass*"),), owner=os.getuid(), mounts=[])
+            self.assertEqual(gaps, {})
             self.assertEqual(sorted(os.path.basename(p).split("-")[0] for p in got), ["passwd", "su", "wall"])
-            self.assertEqual(agent.pagecache_targets((d,), (), owner=os.getuid() + 1), {})
+            self.assertEqual(agent.pagecache_targets((d,), (), owner=os.getuid() + 1, mounts=[]), ({}, {}))
+
+    def test_the_budget_never_touches_the_fixed_list_and_running_out_is_a_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for name in ("one/a", "one/b", "two/a", "fixed"):
+                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("x")
+            tops = (os.path.join(d, "one"), os.path.join(d, "two"))
+            fixed = os.path.join(d, "fixed")
+            for limit, want in ((0, {"one", "two"}), (1, {"one"}), (2, set()), (3, set())):
+                got, gaps = agent.pagecache_targets(tops, (fixed,), limit=limit, owner=os.getuid(), mounts=[])
+                self.assertEqual((got, {os.path.basename(g) for g in gaps}), ({fixed: False}, want), limit)
+            with mock.patch.object(agent, "PAGECACHE_LIST_MAX", 1):
+                _, gaps = agent.pagecache_targets((), (os.path.join(d, "one", "*"),), owner=os.getuid(), mounts=[])
+            self.assertEqual(list(gaps), [tops[0]])
+
+    def test_a_folder_that_cannot_be_listed_is_a_gap_and_an_absent_one_is_not(self):
+        def walk(top, onerror):
+            onerror(OSError(5, "Input/output error", top) if top.endswith("bad") else FileNotFoundError(2, "no", top))
+            return iter(())
+        with mock.patch.object(agent.os, "walk", walk):
+            _, gaps = agent.pagecache_targets(("/x/bad", "/x/absent"), (), mounts=[])
+        self.assertEqual(list(gaps), ["/x/bad"])
 
     def test_a_network_folder_is_not_entered_but_is_a_gap(self):
         with tempfile.TemporaryDirectory() as d:
@@ -236,8 +335,9 @@ class Collector(unittest.TestCase):
             os.chmod(os.path.join(share, "su"), 0o4755)
             for kind in ("nfs4", "fuse.sshfs"):
                 for top in (d, share):
-                    self.assertEqual(agent.pagecache_targets((top,), (), owner=os.getuid(), mounts=[(share, kind)]),
-                                     {share: False}, (kind, top))
+                    got, gaps = agent.pagecache_targets((top,), (), owner=os.getuid(), mounts=[(share, kind)])
+                    self.assertEqual((got, list(gaps)), ({}, [share]), (kind, top))
+                    self.assertIn(kind, gaps[share])
 
     def test_a_file_that_keeps_changing_becomes_a_gap(self):
         self.state["/usr/bin/su"] = ("changing", {})
@@ -364,8 +464,7 @@ class Hunts(unittest.TestCase):
     ADV = next(a for a in agent.ADVISORY_HUNTS if a["id"] == "dirtywrap-2026-12")
 
     def test_the_queries_find_the_exploit_and_not_sudo(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE exec_events (id INTEGER PRIMARY KEY, pid, ppid, uid, exe, cmdline, ts)")
+        db = self.db()
         db.execute("CREATE TABLE processes (name, exe, cmdline, user, ppid_name, last_seen)")
         now = int(time.time())
         for pid, ppid, uid, exe, cmd in (
@@ -373,15 +472,190 @@ class Hunts(unittest.TestCase):
                 (42, 41, 1002, "/usr/bin/unshare", EXPLOIT), (43, 41, 0, "/usr/bin/dash", "/bin/sh"),
                 (50, 40, 0, "/usr/bin/sudo", "sudo -s"), (51, 50, 0, "/usr/bin/bash", "/bin/bash"),
                 (60, 1, 0, "/usr/sbin/modprobe", "modprobe tls")):
-            db.execute("INSERT INTO exec_events (pid,ppid,uid,exe,cmdline,ts) VALUES (?,?,?,?,?,?)",
-                       (pid, ppid, uid, exe, cmd, now))
+            self.ran(db, pid, ppid, uid, exe, now - 100 + pid, cmd)
         got = [db.execute(h["sql"]).fetchall() for h in self.ADV["hunts"]]
         self.assertEqual([len(g) for g in got], [1, 1, 1])
         self.assertEqual(got[1][0][1:4], ("/usr/bin/dash", "/bin/sh", "/usr/bin/python3"))
 
+    def db(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE exec_events (id TEXT PRIMARY KEY, ts INTEGER, pid INTEGER, ppid INTEGER, exe TEXT,"
+                   " cmdline TEXT, uid INTEGER)")
+        return db
+
+    def ran(self, db, pid, ppid, uid, exe, ts, cmd=""):
+        """As the agent stores it: a hash for an ID, whole seconds, in the order things happened."""
+        n = db.execute("SELECT COUNT(*) FROM exec_events").fetchone()[0]
+        db.execute("INSERT INTO exec_events (id,ts,pid,ppid,exe,cmdline,uid) VALUES (?,?,?,?,?,?,?)",
+                   (hashlib.sha1(b"%d" % n).hexdigest()[:16], ts, pid, ppid, exe, cmd, uid))
+
+    def test_a_shell_is_matched_to_the_last_program_its_parent_ran(self):
+        sql = self.ADV["hunts"][1]["sql"]
+        t = int(time.time()) - 1000
+        user, sudo, root = (1000, "/usr/bin/python3"), (1000, "/usr/bin/sudo"), (0, "/usr/sbin/cron")
+        for name, before, after, want in (
+                ("an ordinary parent", [(0, user)], [], "likely"),
+                ("the same ID ran something as root since", [(0, user), (100, root)], [], None),
+                ("the ID was root's and then a user's", [(0, root), (100, user)], [], "likely"),
+                ("it ran several programs", [(0, user), (50, (1000, "/bin/bash")), (90, user)], [], "likely"),
+                ("the parent's next program came after the shell", [(0, root)], [(300, user)], None),
+                ("the same, within the second", [(0, root)], [(199, user)], None),
+                ("sudo, which history records under its caller", [(0, user), (100, sudo)], [], None),
+                ("a command that became sudo within the second", [(199, user), (199, sudo)], [], None),
+                ("setpriv that became a user's program", [(100, root), (100, user)], [], "unsure"),
+                ("a parent from the shell's own second", [(199, user)], [], "unsure"),
+                ("too long ago", [(199 - 86400, user)], [], None)):
+            db = self.db()
+            for at, (uid, exe) in before:
+                self.ran(db, 41, 1, uid, exe, t + at)
+            self.ran(db, 42, 41, 0, "/usr/bin/bash", t + 199)
+            for at, (uid, exe) in after:
+                self.ran(db, 41, 1, uid, exe, t + at)
+            rows = db.execute(sql).fetchall()
+            self.assertEqual([r[5].split(":")[0] for r in rows], [want] if want else [], name)
+
+    def test_it_runs_on_the_agents_own_history(self):
+        """Against the real table, written by the real recorder."""
+        with tempfile.TemporaryDirectory() as d:
+            h = agent.HistoryDB(path=os.path.join(d, "h.db"))
+            rt = agent.RealtimeEvents(history=h, enabled=False)
+            for pid, proc in ((41, ("/usr/bin/setpriv", "setpriv", 1, 0)), (41, ("/usr/bin/bash", "bash", 1, 1000)),
+                              (42, ("/usr/bin/dash", "/bin/sh", 41, 0))):
+                with mock.patch.object(rt, "_proc_read", lambda _pid, p=proc: p):
+                    rt._on_exec(pid)
+            rt._flush()
+            rows = h.conn.execute(self.ADV["hunts"][1]["sql"]).fetchall()
+            h.conn.close()
+        self.assertEqual([(r[1], r[3]) for r in rows], [("/usr/bin/dash", "/usr/bin/bash")])
+
     def test_every_hunt_has_its_velociraptor_twin(self):
         for h in self.ADV["hunts"]:
             self.assertTrue(re.search(r"\bSELECT\b", h["vql"]))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux")
+class RealDisk(unittest.TestCase):
+    """The real reads on this computer's own disk: no stand-ins and no root."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.path = os.path.join(self.dir, "program")
+        self.write(b"x" * 70000)
+        state, info = agent.pagecache_compare(self.path)
+        if agent._mount_fstype(os.path.realpath(self.dir), agent._read_mounts()) not in agent.PAGECACHE_FS \
+                or state == "unreadable":
+            self.skipTest("this disk can't be compared: %s" % info)
+
+    def write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def test_sizes(self):
+        mb = 1024 * 1024
+        for size in (0, 4095, 4096, 4097, 70001, mb - 1, mb, mb + 1, 3 * mb + 777):
+            self.write(os.urandom(size))
+            self.assertEqual(agent.pagecache_compare(self.path), ("same", {}), size)
+
+    def test_a_file_that_is_written_all_the_time_never_alarms(self):
+        stop = threading.Event()
+
+        def replace():
+            while not stop.is_set():
+                with open(self.path + ".n", "wb") as f:
+                    f.write(os.urandom(90001))
+                os.replace(self.path + ".n", self.path)
+
+        def rewrite():
+            while not stop.is_set():
+                self.write(os.urandom(50001))
+        for job in (replace, rewrite):
+            stop.clear()
+            t = threading.Thread(target=job)
+            t.start()
+            try:
+                end = time.time() + 2
+                seen = {agent.pagecache_compare(self.path)[0] for _ in iter(lambda: time.time() < end, False)}
+            finally:
+                stop.set()
+                t.join()
+            self.assertLessEqual(seen, {"same", "changing"}, job.__name__)
+
+
+@unittest.skipUnless(os.environ.get("SCOUTER_DISK_TEST") == "1" and sys.platform.startswith("linux")
+                     and os.geteuid() == 0, "changes a scratch disk image: needs root and SCOUTER_DISK_TEST=1")
+class RealDifference(unittest.TestCase):
+    """Memory and disk really differ: a scratch disk image is changed underneath a mounted file. Nothing is exploited."""
+    MARK = b"ORIGINAL-ENTRY-POINT-BYTES-0123456"
+
+    def sh(self, *cmd):
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+    def mounted(self, *mkfs, opts="loop"):
+        if not shutil.which(mkfs[0]):
+            self.skipTest(mkfs[0] + " isn't installed")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        img, at = os.path.join(d, "img"), os.path.join(d, "at")
+        os.mkdir(at)
+        with open(img, "wb") as f:
+            f.truncate(600 * 1024 * 1024)
+        self.sh(*mkfs, img)
+        self.sh("mount", "-o", opts, img, at)
+        self.addCleanup(self.sh, "umount", at)
+        return img, at
+
+    def program(self, at):
+        path = os.path.join(at, "su-lab")
+        with open(path, "wb") as f:
+            f.write(b"A" * 6000 + self.MARK + b"B" * 70001)
+        os.chmod(path, 0o4755)
+        return path
+
+    def reload(self):
+        os.sync()
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("3")
+
+    def alter(self, img, path):
+        self.reload()
+        with open(path, "rb") as f:
+            f.read()
+        with open(img, "r+b") as f, agent.mmap.mmap(f.fileno(), 0) as m:
+            i = m.find(self.MARK)
+            self.assertGreater(i, 0)
+            m[i:i + 34] = b"X" * 34
+            m.flush()
+
+    def test_the_whole_way_to_the_operator(self):
+        for mkfs in (("mkfs.ext4", "-q", "-F"), ("mkfs.xfs", "-q", "-f")):
+            if not shutil.which(mkfs[0]):
+                continue
+            img, at = self.mounted(*mkfs)
+            path = self.program(at)
+            c = agent.PageCacheCollector(targets=lambda a=at: agent.pagecache_targets((a,), ()))
+            c.collect_once()
+            self.assertEqual((c.summary()["checked"], c.summary()["altered"], c.summary()["health_state"]), (1, 0, "live"))
+            self.alter(img, path)
+            c.collect_once()
+            node, = c.snapshot()
+            self.assertEqual((node["detail"]["offset"], node["detail"]["changed"]), (6000, 34), mkfs)
+            self.assertTrue(agent.rule_node_matches(RULES["b-pagecache-altered"], node))
+            os.rename(path, path + ".away")
+            c.collect_once()
+            self.assertEqual((c.summary()["altered"], c.snapshot()[0]["detail"]["not_checked_why"]), (1, "the file is gone"))
+            os.rename(path + ".away", path)
+            c.collect_once()
+            self.assertEqual(c.summary()["altered"], 1)
+            self.reload()
+            c.collect_once()
+            self.assertEqual((c.summary()["altered"], c.summary()["flagged"]), (0, 1))
+
+    def test_a_disk_that_journals_file_data_is_never_called_the_same(self):
+        img, at = self.mounted("mkfs.ext4", "-q", "-F", opts="loop,data=journal")
+        path = self.program(at)
+        self.alter(img, path)
+        self.assertEqual(agent.pagecache_compare(path)[0], "unreadable")
 
 
 if __name__ == "__main__":

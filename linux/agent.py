@@ -1234,7 +1234,8 @@ _BUILTIN_DESC = {
     "b-pagecache-altered": "The copy of this program or file in memory differs from the one on disk. Programs run from the "
         "copy in memory, so the change is live while the file, its hash and its package all look untouched. Kernel "
         "exploits such as Dirty Wrap (CVE-2026-145930), Dirty Pipe and Copy Fail do exactly this to a setuid program "
-        "like su and then run it as root. The agent saw the same difference three times on a file nobody was writing.",
+        "like su and then run it as root. The agent saw the same difference three times on a file nobody was writing. "
+        "Failing memory or a failing disk can also cause it, usually as a single changed byte.",
     "b-userns-module-load": "A user and network namespace was made only to create a bond or similar device in it. That makes "
         "the kernel load the device's module, and for bond also the tls module, without being root. The published Dirty "
         "Wrap exploit (CVE-2026-145930) does this to reach the kernel bug. Container tools set up networking with veth, "
@@ -10448,15 +10449,17 @@ class SecurityPostureCollector:
 # ---------------------------------------------------------------------------
 PAGECACHE_FILES = (                       # not setuid, but root runs or trusts them
     "/etc/passwd", "/etc/group", "/etc/crontab", "/etc/sudoers", "/etc/ld.so.preload", "/etc/ld.so.cache",
-    "/etc/profile", "/etc/pam.d/*", "/usr/sbin/sshd", "/usr/sbin/cron", "/usr/sbin/crond",
+    "/etc/profile", "/etc/profile.d/*", "/etc/bash.bashrc", "/etc/bashrc", "/etc/environment", "/etc/pam.d/*",
+    "/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*", "/etc/cron.weekly/*", "/usr/sbin/sshd", "/usr/sbin/cron", "/usr/sbin/crond",
     "/usr/bin/bash", "/usr/bin/dash", "/usr/lib/systemd/systemd", "/usr/bin/login",
-    "/usr/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/bin/containerd-shim-runc-v2", "/usr/bin/dockerd",
+    "/usr/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/bin/containerd-shim-runc-v2",
     "/lib/*/ld-linux*.so*", "/lib64/ld-linux*.so*", "/lib/*/libc.so.6", "/lib64/libc.so.6",
     "/lib/*/libpam.so.0", "/lib64/libpam.so.0", "/lib/*/security/pam_unix.so", "/lib64/security/pam_unix.so",
 )
 PAGECACHE_SUID_DIRS = ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/libexec",
                        "/usr/lib", "/usr/lib64", "/opt")
 PAGECACHE_FS = ("ext2", "ext3", "ext4", "xfs", "btrfs")   # a direct read there comes from the disk
+PAGECACHE_NET_FS = ("nfs", "nfs4", "cifs", "smb3", "ceph", "afs", "9p", "autofs")   # never walked: they can hang
 PAGECACHE_MAX_FILE = 64 * 1024 * 1024
 PAGECACHE_CHUNK = 1024 * 1024
 PAGECACHE_KEEP = 6 * 3600                 # a finding stays this long after the memory was restored
@@ -10481,9 +10484,12 @@ def _read_mounts():
     return out
 
 
-def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limit=40000, owner=0):
-    """{real path: is setuid/setgid} of what to compare: root's setuid and setgid programs, and a fixed list."""
+def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limit=40000, owner=0, mounts=None):
+    """{real path: is setuid/setgid} of what to compare: root's setuid and setgid programs, and a fixed list.
+    A folder on a network or FUSE disk isn't entered. It is listed itself, so it shows up as a gap."""
     out, seen, left = {}, set(), limit
+    closed = {p for p, t in (_read_mounts() if mounts is None else mounts)
+              if t in PAGECACHE_NET_FS or t.split(".")[0] == "fuse"}
 
     def add(path, need_suid):
         try:
@@ -10500,6 +10506,12 @@ def pagecache_targets(suid_dirs=PAGECACHE_SUID_DIRS, files=PAGECACHE_FILES, limi
     for top in suid_dirs:
         top = os.path.realpath(top)
         for folder, dirs, names in os.walk(top):
+            if folder in closed:
+                dirs[:], names = [], []
+                out[folder] = False
+            for d in [d for d in dirs if os.path.join(folder, d) in closed]:
+                dirs.remove(d)
+                out[os.path.join(folder, d)] = False
             if folder[len(top):].count("/") >= 3:
                 dirs[:] = []
             for n in names:
@@ -10566,13 +10578,16 @@ def pagecache_compare(path, read_at=None, nap=time.sleep, layout=None):
     read_at = read_at or _read_at
     fds = []
     try:
-        fds.append(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW))
-        fds.append(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | getattr(os, "O_DIRECT", 0)))
+        how = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK      # a pipe put there must not hang this
+        fds.append(os.open(path, how))
+        if not stat.S_ISREG(os.fstat(fds[0]).st_mode):
+            return "changing", {}
+        fds.append(os.open(path, how | getattr(os, "O_DIRECT", 0)))
         mem, disk = fds
 
         def ident(fd):
             s = os.fstat(fd)
-            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns       # not ctime: adding a link changes that
         first = ident(mem)
         if ident(disk) != first:
             return "changing", {}
@@ -10624,6 +10639,7 @@ class PageCacheCollector:
         self._urgent = set()
         self._targets, self._targets_at = {}, 0
         self.items = {}
+        self._busy = {}                          # path -> how many passes in a row it was changing
         self.checked, self.skipped, self.last_ok, self.error = 0, {}, None, None
         self.started = False
 
@@ -10645,8 +10661,8 @@ class PageCacheCollector:
                 if urgent:
                     self.check(sorted(urgent))
                 if time.monotonic() >= due:
+                    due = time.monotonic() + self.interval       # first, so a failing pass isn't retried at once
                     self.collect_once()
-                    due = time.monotonic() + self.interval
             except Exception as e:  # noqa: BLE001 — a collector bug must not kill the thread
                 with self.lock:
                     self.error = "check failed: %s" % str(e)[:160]
@@ -10683,8 +10699,15 @@ class PageCacheCollector:
             if fstype not in PAGECACHE_FS:
                 skipped[path] = "on %s, which can't be compared" % (fstype or "an unknown filesystem")
                 continue
-            state, info = self._compare(path)
+            for _ in range(3):
+                state, info = self._compare(path)
+                if state != "changing":
+                    self._busy.pop(path, None)
+                    break
             if state == "changing":
+                self._busy[path] = self._busy.get(path, 0) + 1
+                if self._busy[path] > 2:
+                    skipped[path] = "kept changing"
                 continue
             if state != "unreadable":
                 checked += 1
@@ -10739,6 +10762,9 @@ class PageCacheCollector:
                 out.update(health_state="failed", status=self.error)
             elif self.last_ok is None:
                 out["health_state"] = "starting"
+            elif self._clock() - self.last_ok > 5 * self.interval + 60:
+                out.update(health_state="failed", status="stopped: no check finished in the last %d minutes"
+                           % ((self._clock() - self.last_ok) // 60))
             elif not self.checked:
                 out.update(health_state="failed", status="no file could be compared: "
                            + ("; ".join(out["skipped_why"]) or "none found"))

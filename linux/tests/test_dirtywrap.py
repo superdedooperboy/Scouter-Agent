@@ -84,6 +84,20 @@ class Compare(unittest.TestCase):
             raise OSError(5, "Input/output error")
         self.assertEqual(agent.pagecache_compare(self.path, read_at=boom, layout=lambda fd: "")[0], "unreadable")
 
+    def test_a_pipe_in_its_place_does_not_hang(self):
+        pipe = self.path + ".pipe"
+        os.mkfifo(pipe)
+        self.addCleanup(os.remove, pipe)
+        self.assertEqual(agent.pagecache_compare(pipe, layout=lambda fd: "")[0], "changing")
+
+    def test_adding_a_link_meanwhile_does_not_hide_a_difference(self):
+        link = self.path + ".hard"
+
+        def nap(_s):
+            os.link(self.path, link)
+            os.remove(link)
+        self.assertEqual(self.compare(memory=lambda n: b"x" * len(self.real), nap=nap)[0], "altered")
+
     def test_a_link_is_not_followed(self):
         link = self.path + ".link"
         os.symlink(self.path, link)
@@ -211,6 +225,33 @@ class Collector(unittest.TestCase):
             got = agent.pagecache_targets((d,), (os.path.join(d, "pass*"),), owner=os.getuid())
             self.assertEqual(sorted(os.path.basename(p).split("-")[0] for p in got), ["passwd", "su", "wall"])
             self.assertEqual(agent.pagecache_targets((d,), (), owner=os.getuid() + 1), {})
+
+    def test_a_network_folder_is_not_entered_but_is_a_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            share = os.path.join(d, "share")
+            os.mkdir(share)
+            with open(os.path.join(share, "su"), "w") as f:
+                f.write("x")
+            os.chmod(os.path.join(share, "su"), 0o4755)
+            for kind in ("nfs4", "fuse.sshfs"):
+                for top in (d, share):
+                    self.assertEqual(agent.pagecache_targets((top,), (), owner=os.getuid(), mounts=[(share, kind)]),
+                                     {share: False}, (kind, top))
+
+    def test_a_file_that_keeps_changing_becomes_a_gap(self):
+        self.state["/usr/bin/su"] = ("changing", {})
+        for want in (1, 1, 2):
+            self.c.collect_once()
+            self.assertEqual(self.c.summary()["skipped"], want)
+        self.state.clear()
+        self.c.collect_once()
+        self.assertEqual(self.c.summary()["skipped"], 1)
+
+    def test_a_check_that_stopped_is_not_reported_as_live(self):
+        self.c.collect_once()
+        self.now += 5 * self.c.interval + 61
+        self.assertEqual(self.c.summary()["health_state"], "failed")
 
     def test_the_mount_a_file_is_on(self):
         for path, want in (("/usr/bin/su", "ext4"), ("/snap/x/su", "squashfs"), ("/snap/xy", "ext4"),

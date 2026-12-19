@@ -28,6 +28,8 @@ replayed through this version. Each exclusion below is tested next to the attack
 - **Closing an alert as benign lasts through app updates.** It was tied to the exact path, so every new version of
   Chrome or Claude reopened it. A version number in the path no longer counts. Suppressions you create from an alert
   match any version too. Existing suppressions are unchanged.
+- **`--service-status` waits for a busy agent.** It gave the agent 3 seconds, and a root agent finishing a snapshot
+  can take longer, so it said "still starting" for good. It now waits up to 15 seconds.
 
 ### Added (macOS agent)
 
@@ -41,8 +43,6 @@ replayed through this version. Each exclusion below is tested next to the attack
   says that per-user grants (camera, microphone, automation) aren't watched there, instead of showing an empty
   list. A database macOS blocks is reported as blocked, not missing. Allowed permission types Scouter doesn't know
   yet are listed, so permissions a new macOS adds show up.
-- **`--service-status` waits for a busy agent.** It gave the agent 3 seconds, and a root agent finishing a snapshot
-  can take longer, so it said "still starting" for good. It now waits up to 15 seconds (both agents).
 
 ### Changed (macOS agent)
 
@@ -70,10 +70,11 @@ replayed through this version. Each exclusion below is tested next to the attack
   (macOS)
 - **Rules stay fast on very long command lines.** Many rule patterns slowed down sharply on a long command built from
   their own words, and any user can start a program with a command line close to 1 MB. The patterns were rewritten to
-  match exactly the same commands in a fraction of the time: All of them together take about a second on a
+  catch everything they caught before in a fraction of the time: All of them together take about a second on a
   100,000-character command, where some took minutes. Regex rules, your own included, now read at most the first and
   last 32 KB of a field, and a command line longer than 64 KB is noted as a low finding.
 - Rules with nested AND / OR groups never matched on Linux.
+- `service <name> stop` on a security tool or `auditd` is now caught like `systemctl stop` is. (Linux)
 - `systemd` units in `/root/.config/systemd` count as persistence. (Linux)
 
 ## [1.18.3] — 2026-12-17

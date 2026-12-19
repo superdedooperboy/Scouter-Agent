@@ -325,7 +325,17 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(systemctl\\s+(stop|disable|mask)|service\\s+(?:(?!service\\s+)\\S)+\\s+stop|killall|pkill|kill)\\b(?:(?!\\b(systemctl\\s+(stop|disable|mask)|service\\s+(?:(?!service\\s+)\\S)+\\s+stop|killall|pkill|kill)\\b)[^\\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)"
+     "value": "\\b(systemctl\\s+(stop|disable|mask)|killall|pkill|kill)\\b(?:(?!\\b(systemctl\\s+(stop|disable|mask)|killall|pkill|kill)\\b)[^\\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\bservice\\s+\\S+\\s+stop\\b(?:(?!\\bservice\\s+\\S+\\s+stop\\b)[^\\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\bservice\\s+(?:(?!(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco))\\S)*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)\\S*\\s+stop\\b"
     }
    ],
    "description": "Stopping, masking, or killing a known security agent (CrowdStrike/Falcon, SentinelOne, Wazuh, OSSEC, auditd, osquery, Falco/Tetragon, Defender/MDATP, Sophos, ESET\u2026) via systemctl/service/pkill is defense evasion aimed at blinding monitoring \u2014 high confidence.",
@@ -1035,7 +1045,17 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(usermod\\b(?:(?!usermod\\b)[^\\n])*-a?G|gpasswd\\b(?:(?!gpasswd\\b)[^\\n])*-a|adduser)\\b(?:(?!\\b(usermod\\b(?:(?!usermod\\b)[^\\n])*-a?G|gpasswd\\b(?:(?!gpasswd\\b)[^\\n])*-a|adduser)\\b)[^\\n])*\\b(sudo|wheel|admin|root)\\b"
+     "value": "\\busermod\\b(?:(?!\\busermod\\b)[^\\n])*-a?G\\b(?:(?!-a?G\\b)[^\\n])*\\b(sudo|wheel|admin|root)\\b"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\bgpasswd\\b(?:(?!\\bgpasswd\\b)[^\\n])*-a\\b(?:(?!-a\\b)[^\\n])*\\b(sudo|wheel|admin|root)\\b"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "\\badduser\\b(?:(?!\\badduser\\b)[^\\n])*\\b(sudo|wheel|admin|root)\\b"
     }
    ],
    "description": "Adding an account to sudo/wheel/admin via usermod/gpasswd/adduser grants administrative rights \u2014 privilege escalation or backdoor-account setup.",

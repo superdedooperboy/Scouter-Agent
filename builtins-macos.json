@@ -1810,7 +1810,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s(?:(?!(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s)[^\\n;|&])*(-o\\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
+     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s(?:(?!(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s)[^\\n;|&])*(?:-o\\s+|[(\\\"']\\s*[^\\s;|&(\\\"']*)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
     },
     {
      "field": "cmdline",
@@ -2020,7 +2020,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bgpg\\b(?:(?!\\bgpg\\b)[^\\n])*(--symmetric|\\s-c\\b)(?:(?!(--symmetric|\\s-c\\b))[^\\n])*(tar|zip|\\.gz|\\.tar)"
+     "value": "\\bgpg\\b(?:(?!\\bgpg\\b)[^\\n])*(?:(--symmetric|\\s-c\\b)(?:(?!(--symmetric|\\s-c\\b))[^\\n])*|\\n-c\\b[^\\n]*)(tar|zip|\\.gz|\\.tar)"
     },
     {
      "field": "cmdline",

@@ -942,9 +942,9 @@ BUILTIN_RULES = [
     _b("b-dyld-inject", "Dylib injection via DYLD_INSERT_LIBRARIES", "high", "T1574.006",
        [_c("cmdline", "regex", r"\bDYLD_INSERT_LIBRARIES\s*=")]),
     _b("b-compile-drop", "Compile-after-delivery from a temp/staging path", "low", "T1027.004",
-       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+"
-                               r"|clang\+\+)\s(?:(?!(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+"
-                               r"|clang\+\+)\s)[^\n;|&])*(-o\s+)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
+       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s(?:(?!(?:^|[;"
+                               r"|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s)[^\n;|&])*(?:-o\s+|["
+                               r"(\"']\s*[^\s;|&(\"']*)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
         _c("cmdline", "regex", r"\bgo\s+run\b[^\n]*(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)")]),
     _b("b-upx", "UPX-packed binary", "low", "T1027.002",
        [_c("label", "eq", "upx"), _c("cmdline", "regex", r"\bupx\b\s+(-|--)")]),
@@ -973,8 +973,8 @@ BUILTIN_RULES = [
     _b("b-archive-enc", "Collected data archived + encrypted (staging)", "medium", "T1560.001",
        [_c("cmdline", "regex", r"(?:^|[\s;|&(/])zip\s(?:(?!(?:^|[\s;|&(/])zip\s)[^\n;|&])*(--password"
                                r"|--encrypt|(?<=\s)-(?:(?!(?<=\s)-)[a-zA-Z])*[eP])"),
-        _c("cmdline", "regex", r"\bgpg\b(?:(?!\bgpg\b)[^\n])*(--symmetric|\s-c\b)(?:(?!(--symmetric"
-                               r"|\s-c\b))[^\n])*(tar|zip|\.gz|\.tar)"),
+        _c("cmdline", "regex", r"\bgpg\b(?:(?!\bgpg\b)[^\n])*(?:(--symmetric|\s-c\b)(?:(?!(--symmetric|\s-c\b))[^\n])*"
+                               r"|\n-c\b[^\n]*)(tar|zip|\.gz|\.tar)"),
         _c("cmdline", "regex", r"\btar\b(?:(?!\btar\b)[^\n])*\|(?:(?!\|)[^\n])*\b(openssl|gpg)\b")]),
     _b("b-browser-creds", "Browser saved-credential store access", "medium", "T1555.003",
        [_c("cmdline", "regex", r"(?i)(Chrome|Chromium|Edge|Brave)(?:(?!(Chrome|Chromium|Edge"

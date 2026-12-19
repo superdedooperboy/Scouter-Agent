@@ -726,12 +726,17 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\bnft\s+flush\s+ruleset\b"),
         _c("cmdline", "regex", r"systemctl\s+(stop|disable|mask)\s+\S*(firewalld|ufw)")]),
     _b("b-edr-tamper", "Security tool tampering (stop / kill EDR)", "high", "T1562.001",
-       [_c("cmdline", "regex", r"\b(systemctl\s+(stop|disable|mask)|service\s+(?:(?!service\s+)\S)+\s+stop"
-                               r"|killall|pkill|kill)\b(?:(?!\b(systemctl\s+(stop|disable|mask)"
-                               r"|service\s+(?:(?!service\s+)\S)+\s+stop|killall|pkill"
-                               r"|kill)\b)[^\n])*(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel"
-                               r"|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender"
-                               r"|tetragon|falco)")]),
+       [_c("cmdline", "regex", r"\b(systemctl\s+(stop|disable|mask)|killall|pkill|kill)\b(?:(?!\b(systemctl\s+(stop"
+                               r"|disable|mask)|killall|pkill|kill)\b)[^\n])*(crowdstrike|falcon|csagent|carbonblack"
+                               r"|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp"
+                               r"|defender|tetragon|falco)"),
+        _c("cmdline", "regex", r"\bservice\s+\S+\s+stop\b(?:(?!\bservice\s+\S+\s+stop\b)[^\n])*(crowdstrike|falcon"
+                               r"|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd|osquery|clamav"
+                               r"|sophos|esets|mdatp|defender|tetragon|falco)"),
+        _c("cmdline", "regex", r"\bservice\s+(?:(?!(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent"
+                               r"|wazuh|ossec|auditd|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco))\S)*"
+                               r"(crowdstrike|falcon|csagent|carbonblack|cbdaemon|sentinel|s1agent|wazuh|ossec|auditd"
+                               r"|osquery|clamav|sophos|esets|mdatp|defender|tetragon|falco)\S*\s+stop\b")]),
     _b("b-rootca", "Root CA certificate installed", "high", "T1553.004",
        [_c("cmdline", "regex", r"(cp|mv|tee|install)\b(?:(?!(cp|mv|tee|install)\b)[^\n])*/usr/local/share/ca-ce"
                                r"rtificates"),
@@ -819,10 +824,10 @@ BUILTIN_RULES = [
                                                                              r"*0\b"),
         _c("cmdline", "regex", r"\buseradd\b(?:(?!\buseradd\b)[^\n])*-o(?:(?!-o)[^\n])*-u\s*0\b")]),
     _b("b-sudo-add", "User added to a privileged group", "high", "T1098",
-       [_c("cmdline", "regex", r"\b(usermod\b(?:(?!usermod\b)[^\n])*-a?G|gpasswd\b(?:(?!gpasswd\b)[^\n])*-a"
-                               r"|adduser)\b(?:(?!\b(usermod\b(?:(?!usermod\b)[^\n])*-a?G"
-                               r"|gpasswd\b(?:(?!gpasswd\b)[^\n])*-a|adduser)\b)[^\n])*\b(sudo|wheel|admin"
-                               r"|root)\b")]),
+       [_c("cmdline", "regex", r"\busermod\b(?:(?!\busermod\b)[^\n])*-a?G\b(?:(?!-a?G\b)[^\n])*\b(sudo|wheel|admin"
+                               r"|root)\b"),
+        _c("cmdline", "regex", r"\bgpasswd\b(?:(?!\bgpasswd\b)[^\n])*-a\b(?:(?!-a\b)[^\n])*\b(sudo|wheel|admin|root)\b"),
+        _c("cmdline", "regex", r"\badduser\b(?:(?!\badduser\b)[^\n])*\b(sudo|wheel|admin|root)\b")]),
     _b("b-sudoers-edit", "Sudoers NOPASSWD rule added", "high", "T1548.003",
        [_c("cmdline", "regex", r"(tee|>>?|echo)\b(?:(?!(tee|>>?|echo)\b)[^\n])*/etc/sudoers(\.d)?\b(?:(?!/etc/s"
                                r"udoers(\.d)?\b)[^\n])*NOPASSWD"),

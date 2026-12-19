@@ -147,11 +147,12 @@ registered bundle id, or runs from a suspicious location.
 > Terminal (or iTerm/VS Code terminal) you launch `python3 agent.py` from must have Full Disk
 > Access (System Settings → Privacy & Security → Full Disk Access). Without it the read is denied
 > and the startup banner / `meta.tcc.status` reports `noaccess`. Tune with `--tcc-interval`;
-> disable with `--no-tcc`. On macOS 27.3 and later, a Full Disk Access grant limited to chosen folders doesn't
-> cover `TCC.db`: Choose **Bypass System Protections** (see [Installation](installation.md)). On macOS 27 and later,
-> a database that isn't where earlier versions kept it is shown on the Sensor Health card (`meta.tcc.absent`), and
-> allowed permission types Scouter doesn't know yet, such as 27.3's System & App Protection Override, are listed in
-> `meta.tcc.unrecognized`.
+> disable with `--no-tcc`. On macOS 27.3 and later, a Full Disk Access grant limited to chosen folders gives the
+> service no access at all: Choose **Bypass System Protections** (see [Installation](installation.md)). On macOS 27
+> each user's `TCC.db` is no longer in `~/Library/Application Support/com.apple.TCC/`; the Sensor Health card says
+> so (`meta.tcc.absent`; a database macOS blocks is `noaccess`, not absent), and per-user grants aren't watched
+> until Scouter reads the new place. Allowed permission types Scouter doesn't know yet, such as 27.3's System & App
+> Protection Override, are listed in `meta.tcc.unrecognized`.
 
 ## Remote access (services + SSH keys)
 

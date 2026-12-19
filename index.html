@@ -5376,10 +5376,10 @@ function sensorCards(m){
   // Full Disk Access: how much of the disk macOS lets the agent read (macOS only; see fdaAdvice)
   const fa=m.fda;
   if(fa&&fa.state&&fa.state!=='unknown'){
-    const st=fa.state==='full'?'ok':(fa.state==='partial'?'warn':'blind');
+    const st=fa.state==='full'?'ok':'blind';
     const bl=(fa.blocked||[]);
     push('Real-time telemetry','Full Disk Access', st,
-         fa.state==='full'?'Whole disk':(fa.state==='partial'?'Limited to chosen folders':'Not granted'),
+         fa.state==='full'?'Whole disk':'Not granted',
          fa.state==='full'?'Privacy databases, Mail, Safari and other protected data are readable.'
            :('Blocked by macOS: '+(bl.slice(0,6).join(', ')||'protected data')+(bl.length>6?' and '+(bl.length-6)+' more':'')+
              '. See the steps above.'));
@@ -5423,7 +5423,7 @@ function sensorCards(m){
     const gone=(parseInt((m.fda&&m.fda.macos)||'0',10)>=27)?(t.absent||[]):[];
     push('Host inventory','Privacy grants (TCC)', (acc&&!gone.length)?'ok':'warn', `${t.flagged||0} flagged`,
          (acc?'Reading the TCC databases.':'Some TCC databases unreadable — grant Full Disk Access'+(root?'':' / run with sudo')+' for full coverage.')+
-         (gone.length?' Not found where earlier macOS kept them: '+gone.join(', ')+'. Grants recorded there (camera, microphone, automation) aren\'t watched.':''));
+         (gone.length?' Not found where earlier macOS kept them: '+gone.join(', ')+'. macOS 27 keeps each user\'s grants (camera, microphone, automation, Files &amp; Folders) somewhere Scouter can\'t read yet, so those aren\'t watched. Grants in the system database, Full Disk Access among them, still are.':''));
   } else push('Host inventory','Privacy grants (TCC)','off','—','Disabled with --no-tcc.');
   const pv=m.provenance||{};
   if(pv.enabled){
@@ -5517,25 +5517,24 @@ function updateSensorBadge(){
   else b.style.display='none';
 }
 // What to do when macOS limits the agent's Full Disk Access. From macOS 27.3, System Settings offers
-// "Choose Folders" first and puts the whole-disk grant behind "Bypass System Protections"; the agent needs the latter.
+// "Choose Folders" first and puts the whole-disk grant behind "Bypass System Protections". A folder grant gives the
+// root service nothing (tested on 27.3), so it reads as not granted here, with steps that cover it.
 function fdaAdvice(fa, root){
-  if(!fa||!root||(fa.state!=='partial'&&fa.state!=='none')) return '';
+  if(!fa||!root||fa.state!=='none') return '';
   // the app the grant must name: Scouter's launcher, Python on an install without it, or the terminal it runs in
   const who=fa.app?('<code>'+esc(fa.app)+'</code>'):'the terminal app you started Scouter from';
   const restart=fa.app?'<li>Run <code>sudo python3 agent.py --restart-service</code>.</li>':'<li>Quit that app completely, open it again and restart Scouter.</li>';
   const steps=fa.scoped_ui
     ? '<ol style="margin:6px 0 0 18px;padding:0">'+
-        (fa.state==='partial'?'<li>In Privacy &amp; Security, remove '+who+' from <b>Files &amp; Folders</b> (or from Full Disk Access).</li>':'')+
-        '<li>Open <b>System Settings → Privacy &amp; Security → Full Disk Access</b> and click <b>+</b>.</li>'+
+        '<li>If it is listed under <b>Files &amp; Folders</b> (chosen with Choose Folders), remove it there with <b>−</b>: a folder grant gives the Scouter service nothing.</li>'+
+        '<li>Open <b>System Settings → Privacy &amp; Security</b>, scroll down to <b>Full Disk Access</b> and click <b>+</b>.</li>'+
         '<li>Choose '+who+'.</li>'+
         '<li>Click <b>Bypass System Protections</b>, not Choose Folders. Tick the three boxes, click <b>Turn On Full Disk Access</b> and enter your password.</li>'+
         restart+'</ol>'
     : '<ol style="margin:6px 0 0 18px;padding:0"><li>Open <b>System Settings → Privacy &amp; Security → Full Disk Access</b>.</li>'+
         '<li>Click <b>+</b>, add '+who+' and turn it on.</li>'+
         restart+'</ol>';
-  const what=fa.state==='partial'
-    ? '⚠ <b>Full Disk Access is limited to chosen folders.</b> Scouter can\'t read the privacy databases, Mail, Safari or other users\' data, and real-time Endpoint Security events may be blocked too (see their card below).'
-    : '⚠ <b>Scouter doesn\'t have Full Disk Access.</b> Real-time Endpoint Security events, the privacy databases and protected data are out of reach.';
+  const what='⚠ <b>Scouter doesn\'t have Full Disk Access.</b> Real-time Endpoint Security events, the privacy databases and protected data are out of reach.';
   return '<div class="senbanner warn">'+what+steps+
     (fa.scoped_ui?'<div class="hint" style="margin-top:6px">macOS '+esc(fa.macos||'27.3')+' asks how much to allow when you add an app. Grants made before macOS 27.3 were kept as they were. On managed Macs, the installer\'s MDM profile is the other way to grant it.</div>':'')+
     '</div>';

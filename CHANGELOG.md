@@ -32,14 +32,17 @@ replayed through this version. Each exclusion below is tested next to the attack
 ### Added (macOS agent)
 
 - **Full Disk Access on macOS 27.3.** macOS now offers "Choose Folders" first when you add an app, and puts the
-  whole-disk grant behind "Bypass System Protections". A Scouter limited to folders can't read the privacy databases,
-  Mail, Safari or other users' data. The agent now checks how much it can read, and Sensor Health has a Full Disk
-  Access card: Whole disk, limited to chosen folders, or not granted, with the steps for your macOS version.
-  `--service-status` and the installer name a limited grant and walk you through fixing it. Grants made before 27.3
-  are kept, so an agent that already had Full Disk Access needs nothing.
-- **Privacy databases on macOS 27.** A database that isn't where earlier versions kept it is shown as a gap rather than
-  as an empty list of grants, and allowed permission types Scouter doesn't know yet are listed, so permissions a new
-  macOS adds show up.
+  whole-disk grant behind "Bypass System Protections". Tested on 27.3, a folder grant gives the Scouter service no
+  access at all: The chosen folders, the privacy databases and Endpoint Security all stay blocked. The agent now
+  checks whether it has the whole disk, and Sensor Health has a Full Disk Access card (whole disk or not granted)
+  with the steps for your macOS version, including how to undo a Choose Folders grant. The installer gives the
+  27.3 steps too. Grants made before 27.3 are kept, so an agent that already had Full Disk Access needs nothing.
+- **Privacy databases on macOS 27.** Each user's database moved out of `~/Library`; the Privacy grants card now
+  says that per-user grants (camera, microphone, automation) aren't watched there, instead of showing an empty
+  list. A database macOS blocks is reported as blocked, not missing. Allowed permission types Scouter doesn't know
+  yet are listed, so permissions a new macOS adds show up.
+- **`--service-status` waits for a busy agent.** It gave the agent 3 seconds, and a root agent finishing a snapshot
+  can take longer, so it said "still starting" for good. It now waits up to 15 seconds (both agents).
 
 ### Changed (macOS agent)
 

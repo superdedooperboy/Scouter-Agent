@@ -44334,7 +44334,7 @@ def service_uninstall(args):
     return 0
 
 
-def service_status(args, wait=3):
+def service_status(args, wait=15):              # a busy root agent can take ~3 s while a snapshot finishes
     inst = ServiceInstaller(root=args.service_root, port=args.port)
     say = inst.say
     say("%s background service" % PRODUCT)

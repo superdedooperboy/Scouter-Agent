@@ -67,6 +67,13 @@ class WhoSigned(unittest.TestCase):
         self.assertEqual((r["category"], r["detail"]), ("apple", "Apple-signed"))
         self.assertEqual(v.seen, ["anchor apple"])
 
+    def test_macos_27_3_certificate_name_is_apple(self):
+        # macOS 27.3 renamed Apple's own certificate "macOS Software Signing"
+        v = verifier(ALL)
+        r = agent.classify_codesign(APPLE.replace("Authority=Software Signing", "Authority=macOS Software Signing"), v)
+        self.assertEqual((r["category"], r["detail"]), ("apple", "Apple-signed"))
+        self.assertEqual(v.seen, ["anchor apple"])
+
     def test_developer_id_app_is_not_apple(self):
         r = agent.classify_codesign(DEV_ID, verifier(GENERIC))
         self.assertEqual(r["category"], "developer-id")

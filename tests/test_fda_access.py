@@ -2,9 +2,9 @@
 """Full Disk Access on macOS 27.3 and later (macOS agent).
 
 macOS 27.3 offers "Choose Folders" first when an app is added to Full Disk Access, and puts the whole-disk grant
-behind "Bypass System Protections". A Scouter limited to a few folders still runs, but can't read the privacy
-databases, Mail, Safari or other users' data. macOS has no call that says which grant an app holds, so the agent
-tries the places themselves, tells a limited grant apart from none, and gives the steps for the macOS it runs on.
+behind "Bypass System Protections". Tested on 27.3: For the root service a folder grant is no grant at all (the
+chosen folders stay blocked, Endpoint Security stops), while with no grant it may still list Desktop or Documents.
+So the agent tries only the places Full Disk Access alone opens, and gives the steps for the macOS it runs on.
 
 Pure stdlib, like the agent. Run from the repo root:
 
@@ -38,7 +38,7 @@ class Probe(unittest.TestCase):
         for rel in ("Library/Mail", "Library/Safari", "Library/Messages", "Desktop", "Documents", "Downloads"):
             os.makedirs(os.path.join(self.home, rel))
 
-    def probe(self, blocked=(), denied=(), as_root=True, version="27.3"):
+    def probe(self, blocked=(), denied=(), version="27.3"):
         """Run the probe with macOS refusing `blocked` (EPERM) and Unix permissions refusing `denied` (EACCES)."""
         real_listdir, real_open = os.listdir, os.open
 
@@ -55,18 +55,22 @@ class Probe(unittest.TestCase):
             refuse(path)
             return real_open(path, flags, *a)
         with mock.patch.object(agent.os, "listdir", listdir), mock.patch.object(agent.os, "open", opener):
-            return agent.fda_probe([self.home], system_db=self.db, as_root=as_root, version=version)
+            return agent.fda_probe([self.home], system_db=self.db, version=version)
 
     def test_whole_disk(self):
         r = self.probe()
         self.assertEqual(r["state"], "full")
         self.assertTrue(r["scoped_ui"])
 
-    def test_limited_to_chosen_folders(self):
+    def test_chosen_folders_are_no_grant(self):
+        # what 27.3 did with Documents and Downloads chosen: everything Full Disk Access guards stayed blocked
         r = self.probe(blocked=("TCC.db", "Mail", "Safari", "Messages"))
-        self.assertEqual(r["state"], "partial")
-        self.assertIn("ann's Documents", r["readable"])
-        self.assertIn("privacy database", r["blocked"])
+        self.assertEqual(r["state"], "none")
+
+    def test_readable_folders_say_nothing(self):
+        # with no grant at all the root service could still list Desktop, Documents and Downloads
+        r = self.probe(blocked=("TCC.db", "Mail", "Safari", "Messages"))
+        self.assertFalse(any(w in x for x in r["readable"] + r["blocked"] for w in ("Desktop", "Documents")))
 
     def test_not_granted(self):
         r = self.probe(blocked=("TCC.db", "Library", "Desktop", "Documents", "Downloads"))
@@ -77,39 +81,31 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["state"], "full")
         self.assertNotIn("ann's Mail", r["blocked"] + r["readable"])
 
-    def test_folders_are_only_tried_as_root(self):
-        # a program in a Terminal would make macOS ask the user about Desktop, Documents and Downloads
-        r = self.probe(blocked=("TCC.db", "Mail", "Safari", "Messages"), as_root=False)
-        self.assertEqual(r["state"], "none")
-        self.assertFalse(any("Desktop" in x for x in r["readable"] + r["blocked"]))
+    def test_one_blocked_place_is_enough(self):
+        self.assertEqual(self.probe(blocked=("Messages",))["state"], "none")
 
     def test_older_macos_has_no_choose_folders(self):
         self.assertFalse(self.probe(version="26.5.1")["scoped_ui"])
 
     def test_nothing_to_try(self):
-        r = agent.fda_probe([], system_db=os.path.join(self.tmp, "missing.db"), as_root=True, version="27.3")
+        r = agent.fda_probe([], system_db=os.path.join(self.tmp, "missing.db"), version="27.3")
         self.assertEqual(r["state"], "unknown")
 
 
 class WhatTheUserIsTold(unittest.TestCase):
-    def test_a_limited_grant_is_a_gap_and_starts_the_walkthrough(self):
-        gaps = agent._svc_gaps({"privilege": "full", "fda": {"state": "partial"}})
-        self.assertTrue(any("limited to chosen folders" in g for g in gaps))
-        self.assertTrue(agent._svc_needs_fda(gaps))
-        self.assertFalse(agent._svc_needs_fda(agent._svc_gaps({"privilege": "full", "fda": {"state": "full"}})))
-
     def test_steps_name_the_right_button(self):
         self.assertIn("Bypass System Protections", " ".join(agent.fda_steps(True)))
+        self.assertIn("Files & Folders", " ".join(agent.fda_steps(True)))
         self.assertNotIn("Bypass", " ".join(agent.fda_steps(False)))
 
-    def test_installer_explains_a_limited_grant(self):
+    def test_installer_gives_the_27_3_steps(self):
         said = []
         inst = agent.ServiceInstaller(root=tempfile.mkdtemp())
         with mock.patch.object(agent.ServiceInstaller, "say", staticmethod(lambda m="": said.append(m))), \
                 mock.patch.object(agent, "_svc_console_user", lambda: None):
-            inst.full_disk_access({"fda": {"state": "partial", "scoped_ui": True}}, "/x/ScouterAgent.app")
+            inst.full_disk_access({"fda": {"state": "none", "scoped_ui": True}}, "/x/ScouterAgent.app")
         text = "\n".join(said)
-        self.assertIn("limited to chosen folders", text)
+        self.assertIn("not granted", text)
         self.assertIn("Bypass System Protections", text)
         self.assertIn("/x/ScouterAgent.app", text)
 
@@ -139,6 +135,18 @@ class PrivacyDatabases(unittest.TestCase):
         self.assertEqual(s["unrecognized"], ["kTCCServiceSomethingNew"])
         self.assertEqual(s["absent"], ["user ann"])
         self.assertTrue(s["accessible"])
+
+    def test_a_blocked_database_is_not_called_absent(self):
+        path = self.db("kTCCServiceCamera")
+        real = os.stat
+
+        def stat(p, *a, **k):
+            if p == path:
+                raise OSError(errno.EPERM, "Operation not permitted", p)
+            return real(p, *a, **k)
+        with mock.patch.object(agent.os, "stat", stat):
+            self.assertEqual(agent.read_tcc_db(path)[1], "noaccess")
+        self.assertEqual(agent.read_tcc_db(os.path.join(self.tmp, "none", "TCC.db"))[1], "absent")
 
 
 if __name__ == "__main__":

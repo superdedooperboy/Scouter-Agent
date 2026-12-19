@@ -76,27 +76,33 @@ installer opens the right pane of System Settings with **Scouter Agent** already
 Finder, waits for you, then restarts the service and checks again.
 
 **macOS 27.3 and later.** When you add an app to Full Disk Access, macOS now asks how much to allow. The
-recommended button, **Choose Folders**, limits the app to a few protected folders; the whole-disk grant is behind
-**Bypass System Protections**, followed by three boxes to tick, **Turn On Full Disk Access** and your password.
-Scouter needs the whole disk: The privacy databases, Mail, Safari and other users' data stay out of reach with
-chosen folders, so choose **Bypass System Protections**. Other things to know:
+recommended button, **Choose Folders**, limits the app to a few protected folders (it offered Desktop, Documents,
+Downloads and Library in testing); the whole-disk grant is behind **Bypass System Protections**, followed by three
+boxes to tick, **Turn On Full Disk Access** and your password. Choose **Bypass System Protections**. Tested on 27.3:
 
+- **Choose Folders gives the Scouter service nothing.** With Documents and Downloads chosen, the service could read
+  neither of them, nor the privacy databases, Mail or Safari, and Endpoint Security stopped. A folder grant seems
+  to apply to your user account, not to a background service running as root. macOS then lists Scouter Agent under
+  **Files & Folders** ("2 protected folders"), and its switch under Full Disk Access stays off. To fix it, remove
+  it from Files & Folders with **−**, then add it again with **+** in Full Disk Access and choose **Bypass System
+  Protections**.
 - **Grants made before 27.3 are kept** as they were (Apple's words: "All app permissions previously granted by users
-  will remain in effect"). An agent that already had Full Disk Access needs nothing when you upgrade.
-- **An app limited to folders is listed under Files & Folders**, not under Full Disk Access. To change it, remove it
-  there, then add it again with **+** in Full Disk Access.
-- **Dragging an app into the list may no longer work**, and the link the installer opens may land at the top of
-  Privacy & Security rather than on Full Disk Access (reported in testing before release). Use **+**, and scroll
-  to Full Disk Access if needed. Finder still shows where the launcher is.
-- **Scouter tells you when it is limited.** macOS has no call that says which grant an app holds, so the agent tries
-  the places Full Disk Access guards (the privacy database, Mail, Safari, Messages and, as root, each user's Desktop,
-  Documents and Downloads) every five minutes. Sensor Health has a **Full Disk Access** card (whole disk, limited to
-  chosen folders, or not granted) and, when it isn't whole, the steps for your macOS version.
-  `--service-status` lists a limited grant as a gap, and the installer walks you through fixing it.
-- **Not yet confirmed on 27.3:** whether Endpoint Security, which macOS ties to Full Disk Access, accepts a grant
-  limited to folders (the Real-time events card shows what actually happens), and whether MDM profiles grant the
-  whole disk as before (one security vendor reports they are unaffected). Apple has said entitlements for backup
-  and assistive apps are coming; none has been announced for security tools.
+  will remain in effect"). An agent that already had Full Disk Access kept it through the upgrade and through a
+  reinstall of the service.
+- **The link the installer opens lands on Privacy & Security**, partway down the list, not on Full Disk Access.
+  Scroll down to Full Disk Access and use **+**. Finder still shows where the launcher is.
+- **Scouter tells you when it lacks the grant.** macOS has no call that says whether an app holds Full Disk Access,
+  so every five minutes the agent tries the places only Full Disk Access opens: the privacy database and each
+  user's Mail, Safari and Messages. (Desktop, Documents and Downloads say nothing: Without any grant the service
+  could still list them.) Sensor Health has a **Full Disk Access** card (whole disk or not granted) and, when it's
+  not granted, the steps for your macOS version, including the Files & Folders case.
+- **Each user's privacy database moved.** On macOS 27 the per-user `TCC.db` is no longer in
+  `~/Library/Application Support/com.apple.TCC/`, even with Full Disk Access. Grants recorded per user (camera,
+  microphone, automation, Files & Folders) aren't watched there until Scouter can read the new place; grants in the
+  system database, Full Disk Access among them, still are. The Privacy grants card says when this applies.
+- **Not yet confirmed on 27.3:** whether MDM profiles grant the whole disk as before (one security vendor reports
+  they are unaffected), and whether dragging an app into the list still works. Apple has said entitlements for
+  backup and assistive apps are coming; none has been announced for security tools.
 
 The grant goes to Scouter Agent — a small signed launcher in `launcher/` — rather than to Python.
 macOS charges a process's access to whichever process is *responsible* for it, and without the

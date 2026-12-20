@@ -182,7 +182,7 @@ agent downloads a snapshot of the whole database, then resolves IPs entirely loc
 
 This mirrors the threat-intel-feeds privacy model: the IPs your Mac talks to are never sent to
 ipinfo (unlike their live API or VirusTotal's IP endpoint) — only the periodic database
-download itself touches ipinfo. Lookups are an in-memory range search, so they work with
+download itself touches ipinfo. Lookups are a range search in an index file on disk, so they work with
 VirusTotal off and cost no quota. The result appears in the remote-node detail pane as a
 Geolocation & ASN card (flag, country, ASN/org, org domain) and as `location` / `network`
 fields.

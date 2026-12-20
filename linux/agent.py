@@ -40,6 +40,7 @@ about this machine out — and it works with VT off. Feeds are toggled in the UI
 Disable with --no-ioc.
 """
 import argparse
+import array
 import base64
 import atexit
 import bisect
@@ -55,9 +56,11 @@ import errno
 import functools
 import hashlib
 import http.client
+import importlib.util
 import hmac
 import io
 import ipaddress
+import marshal
 import mmap
 import json
 import os
@@ -79,6 +82,7 @@ import select
 import struct
 import secrets
 import sys
+import py_compile
 import queue
 import tempfile
 import threading
@@ -548,7 +552,7 @@ def policy_scope_within_max(policy, agent, grants):
     return {(g or "").strip().lower() for g in (grants or [])}.issubset(allowed)
 
 SUPPRESSIONS_FILE = os.path.join(HERE, "suppressions.json")
-INCIDENTS_FILE = os.path.join(HERE, "incidents.json")
+INCIDENTS_FILE = os.path.join(HERE, "incidents.json")     # cases are in incidents.db beside it, see IncidentStore
 ATTACK_DATA_FILE = os.path.join(HERE, "attack-data.json")
 EXPORT_SETTINGS_FILE = os.path.join(HERE, "export-settings.json")
 EXPORT_JSONL_DEFAULT = os.path.join(HERE, "alerts.jsonl")
@@ -3539,6 +3543,7 @@ class VTClient:
         self.seq = 0
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)   # shares self.lock
+        self._unsaved, self._saved_at = False, time.monotonic()
         self.count = 0         # lookups performed this run
         self.cache_file = cache_file or os.path.join(HERE, "vt-cache.json")
         self.usage_file = usage_file or os.path.join(HERE, "vt-usage.json")
@@ -3728,7 +3733,7 @@ class VTClient:
 
     def _save_cache(self):
         try:
-            d = {f"{kind}|{value}": res for (kind, value), res in self.cache.items()
+            d = {f"{kind}|{value}": res for (kind, value), res in list(self.cache.items())
                  if isinstance(res, dict) and res.get("status") in ("done", "notfound")}
             tmp = self.cache_file + ".tmp"
             with open(tmp, "w") as f:
@@ -3823,6 +3828,7 @@ class VTClient:
         with self.cv:
             while not (self.pending and self._used_allowed_nolock()[0] < self._used_allowed_nolock()[1]):
                 self.cv.wait(timeout=30)
+                self._save_if_due()
             key = min(self.pending, key=lambda k: (self.pending[k]["priority"], self.pending[k]["seq"]))
             item = self.pending.pop(key)
             self.inflight = key
@@ -3849,8 +3855,16 @@ class VTClient:
                 self.cache[key] = res
                 self.count += 1
             if res.get("status") in ("done", "notfound"):
-                self._save_cache()    # persist terminal verdicts
+                self._unsaved = True
+            self._save_if_due()
             time.sleep(interval)
+
+    SAVE_EVERY_SECS = 300       # the whole cache is written each time, so not after every answer
+
+    def _save_if_due(self):
+        if self._unsaved and time.monotonic() - self._saved_at >= self.SAVE_EVERY_SECS:
+            self._unsaved, self._saved_at = False, time.monotonic()
+            self._save_cache()
 
     def _lookup(self, kind, value):
         path = f"/files/{value}" if kind == "file" else f"/ip_addresses/{value}"
@@ -4854,12 +4868,251 @@ def apply_ioc_severity(score, reasons, hits):
     return max(score, floor)
 
 
+# >>> lean stores (shared: byte-identical in both agents, tests/test_memory.py enforces it)
+# Scouter runs all day on machines with 8 GB of memory. Big tables stay on disk or in plain arrays here: one Python
+# object for each row costs 10 to 50 times the data.
+GEO_MAGIC = b"SCGEO1\n\0"
+GEO_HEAD = struct.Struct("<8s7Q")          # magic, download's mtime and size, IPv4 rows, IPv6 rows, text bytes, 2 spare
+
+
+def _geo_number(text):
+    """(version, address as bytes) of an IP address, or None."""
+    try:
+        return (6, socket.inet_pton(socket.AF_INET6, text)) if ":" in text else (4, socket.inet_pton(socket.AF_INET, text))
+    except (OSError, ValueError):
+        return None
+
+
+def build_geo_index(gz_path, out_path, aliases):
+    """Turn an ipinfo CSV (.gz or plain) into a file that can be searched without loading it: sorted range starts, range
+    ends and record numbers, then each different record once, as JSON. Reads row by row."""
+    starts = {4: bytearray(), 6: bytearray()}
+    ends = {4: bytearray(), 6: bytearray()}
+    recs = {4: array.array("Q"), 6: array.array("Q")}
+    last, ordered = {4: b"", 6: b""}, {4: True, 6: True}
+    seen = {}                                          # fingerprint of a record -> where its text is
+    texts = tempfile.TemporaryFile(dir=os.path.dirname(out_path) or ".")
+    end_of_text = 0
+    with open(gz_path, "rb") as probe:
+        zipped = probe.read(2) == b"\x1f\x8b"
+    with (gzip.open if zipped else open)(gz_path, "rt", encoding="utf-8", errors="replace", newline="") as src, texts:
+        reader = csv.reader(src)
+        cols = [(h or "").strip().lower() for h in next(reader, [])]
+
+        def col(*names):
+            return next((cols.index(n) for n in names if n in cols), None)
+        ci_start = col("start_ip", "start", "range_start", "ip_range_start")
+        ci_end = col("end_ip", "end", "range_end", "ip_range_end")
+        ci_cidr = col("network", "range", "cidr", "ip_range")
+        if ci_cidr is None and (ci_start is None or ci_end is None):
+            raise ValueError("no address range columns")
+        fields = {}
+        for i, c in enumerate(cols):
+            if c in aliases and i not in (ci_start, ci_end, ci_cidr):
+                fields.setdefault(aliases[c], i)
+        for row in reader:
+            try:
+                if ci_start is not None and ci_end is not None:
+                    a, b = _geo_number(row[ci_start].strip()), _geo_number(row[ci_end].strip())
+                else:
+                    net = ipaddress.ip_network(row[ci_cidr].strip(), strict=False)
+                    a, b = (net.version, net.network_address.packed), (net.version, net.broadcast_address.packed)
+            except (ValueError, IndexError):
+                continue
+            if not a or not b or a[0] != b[0]:
+                continue
+            rec = {}
+            for field, i in fields.items():
+                v = row[i].strip() if i < len(row) else ""
+                if v:
+                    rec[field] = v
+            body = json.dumps(rec, separators=(",", ":")).encode()
+            mark = hashlib.blake2b(body, digest_size=16).digest()
+            at = seen.get(mark)
+            if at is None:
+                at = seen[mark] = end_of_text
+                end_of_text += texts.write(struct.pack("<I", len(body)) + body)
+            ver, first = a
+            if first < last[ver]:
+                ordered[ver] = False
+            last[ver] = first
+            starts[ver] += first
+            ends[ver] += b[1]
+            recs[ver].append(at)
+        seen.clear()
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            st = os.stat(gz_path)
+            out.write(GEO_HEAD.pack(GEO_MAGIC, st.st_mtime_ns, st.st_size, len(recs[4]), len(recs[6]), end_of_text, 0, 0))
+            for ver, width in ((4, 4), (6, 16)):
+                s, e, r = starts[ver], ends[ver], recs[ver]
+                if not ordered[ver]:
+                    order = sorted(range(len(r)), key=lambda i: s[i * width:i * width + width])
+                    s = b"".join(s[i * width:i * width + width] for i in order)
+                    e = b"".join(e[i * width:i * width + width] for i in order)
+                    r = array.array("Q", (r[i] for i in order))
+                if sys.byteorder == "big":
+                    r = array.array("Q", r)
+                    r.byteswap()
+                out.write(s)
+                out.write(e)
+                out.write(r.tobytes())
+            texts.seek(0)
+            shutil.copyfileobj(texts, out, 1 << 20)
+
+
+class GeoIndex:
+    """Searches a file made by build_geo_index. The system loads and drops its pages as needed, so it costs next to no
+    memory. The file is only ever replaced, never changed, so a search can go on while a new one arrives."""
+
+    def __init__(self, path, gz_path):
+        st = os.stat(gz_path)
+        with open(path, "rb") as f:
+            head = f.read(GEO_HEAD.size)
+            if len(head) != GEO_HEAD.size:
+                raise ValueError("not an index")
+            magic, mtime, size, n4, n6, text, _, _ = GEO_HEAD.unpack(head)
+            if magic != GEO_MAGIC or (mtime, size) != (st.st_mtime_ns, st.st_size):
+                raise ValueError("an index of something else")
+            if os.fstat(f.fileno()).st_size != GEO_HEAD.size + n4 * 16 + n6 * 40 + text:
+                raise ValueError("a damaged index")
+            self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.count = {4: n4, 6: n6}
+        self.base = {4: GEO_HEAD.size, 6: GEO_HEAD.size + n4 * 16}
+        self.text = GEO_HEAD.size + n4 * 16 + n6 * 40
+        self.rows = n4 + n6
+
+    def find(self, addr):
+        """The record of the range that holds this address, or None."""
+        ver, key = addr.version, addr.packed
+        width, n, base, m = len(key), self.count[ver], self.base[ver], self.map
+        lo, hi = 0, n                                  # the last range that starts at or before the address
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if key < m[base + mid * width:base + mid * width + width]:
+                hi = mid
+            else:
+                lo = mid + 1
+        if not lo:
+            return None
+        i = lo - 1
+        end = base + n * width + i * width
+        if key > m[end:end + width]:
+            return None
+        at = self.text + struct.unpack_from("<Q", m, base + 2 * n * width + i * 8)[0]
+        return json.loads(m[at + 4:at + 4 + struct.unpack_from("<I", m, at)[0]])
+
+
+class KnownFiles:
+    """Which files were seen, with which (modification time, size). A path and its state are kept as two 8-byte
+    fingerprints: 16 bytes for each file instead of about 390. The fingerprints are keyed with a random number made at
+    each start, so nobody can prepare a file that passes for another one."""
+
+    def __init__(self, rows=()):
+        self._key = os.urandom(16)
+        paths, states = array.array("Q"), array.array("Q")
+        for path, mtime, size in rows:
+            paths.append(self._print(path))
+            states.append(self._print((mtime, size)))
+        self._late = {}                                # added since the arrays were last sorted
+        self._sort(paths, states)
+
+    def _print(self, what):
+        raw = what.encode("utf-8", "surrogatepass") if isinstance(what, str) else repr(what).encode()
+        return int.from_bytes(hashlib.blake2b(raw, digest_size=8, key=self._key).digest(), "big")
+
+    def _sort(self, paths, states):
+        order = sorted(range(len(paths)), key=paths.__getitem__)
+        self._paths = array.array("Q", (paths[i] for i in order))
+        self._states = array.array("Q", (states[i] for i in order))
+
+    def _at(self, p):
+        i = bisect.bisect_left(self._paths, p)
+        return i if i < len(self._paths) and self._paths[i] == p else None
+
+    def same(self, path, state):
+        """True if the file was last seen in exactly this state."""
+        p = self._print(path)
+        i = self._at(p)
+        return (self._late.get(p) if i is None else self._states[i]) == self._print(state)
+
+    def put(self, path, state):
+        p = self._print(path)
+        i = self._at(p)
+        if i is not None:
+            self._states[i] = self._print(state)
+            return
+        self._late[p] = self._print(state)
+        if len(self._late) >= 50000:
+            self.tidy()
+
+    def tidy(self):
+        if self._late:
+            self._sort(self._paths + array.array("Q", self._late), self._states + array.array("Q", self._late.values()))
+            self._late = {}
+
+    def __len__(self):
+        return len(self._paths) + len(self._late)
+
+
+def start_compiled(notes=()):
+    """Restart this process from compiled code, if it is the background service. Python compiles a program it is given
+    by name again at each start, and for a file this big that leaves about 150 MB in holes that are never given back.
+    The process keeps its id, its arguments and its place under the launcher. Does nothing if it can't be done.
+    Returns the notes to show at startup, with those from before the restart."""
+    earlier = [n for n in os.environ.pop("SCOUTER_START_NOTES", "").split("\n") if n]
+    notes = list(dict.fromkeys(earlier + list(notes)))
+    if not (os.environ.get("SCOUTER_DAEMON") or "--daemon" in sys.argv) or getattr(sys, "_scouter_compiled", False):
+        return notes
+    try:
+        source = os.path.abspath(__file__)
+        given = getattr(sys, "orig_argv", [sys.executable] + sys.argv)
+        flags = given[1:len(given) - len(sys.argv)]        # what was given to Python itself, such as -I
+        if os.path.basename(source) != "agent.py" or not sys.executable or any(f[:2] in ("-c", "-m") for f in flags):
+            return notes
+        cached = importlib.util.cache_from_source(source)
+        with open(source, "rb") as f:
+            want = importlib.util.MAGIC_NUMBER + struct.pack("<I", 3) + importlib.util.source_hash(f.read())
+        for attempt in (1, 2):
+            try:
+                with open(cached, "rb") as f:
+                    data = f.read()
+                if data[:len(want)] != want:
+                    raise ValueError("compiled from other code")
+                marshal.loads(data[len(want):])                # cut short by a power loss, it would fail at every start
+                break
+            except (OSError, ValueError, EOFError, TypeError):
+                if attempt == 2:
+                    raise
+                py_compile.compile(source, cached, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        owner = os.stat(source).st_uid
+        for path in (os.path.dirname(cached), cached):         # only what nobody else could have written
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or st.st_uid not in (0, owner, os.geteuid()) or st.st_mode & 0o022:
+                raise PermissionError("another user can change %s" % path)
+        if notes:
+            os.environ["SCOUTER_START_NOTES"] = "\n".join(notes)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable] + flags + ["-c", COMPILED_START, source] + sys.argv[1:])
+    except Exception as e:  # noqa: BLE001 - starting matters more than memory
+        os.environ.pop("SCOUTER_START_NOTES", None)
+        notes.append("not started from compiled code, so this run takes more memory: %s" % str(e)[:200])
+    return notes
+
+
+COMPILED_START = ("import sys; sys.argv = sys.argv[1:]; sys._scouter_compiled = True; "
+                  "sys.path[0] = sys.argv[0].rpartition('/')[0]; import runpy; "
+                  "runpy.run_module('agent', run_name='__main__', alter_sys=True)")
+# <<< lean stores
+
+
 class GeoIP:
     """Offline IP geolocation / ASN enrichment from an ipinfo.io database.
 
     Mirrors the IOCFeeds privacy model: we download a snapshot of the whole database
-    once (refreshed on a timer) and then resolve every IP **locally** with an in-memory
-    range index — so looking up which hosts the machine talks to NEVER leaks those IPs
+    once (refreshed on a timer) and then resolve every IP **locally** with a range index
+    on disk — so looking up which hosts the machine talks to NEVER leaks those IPs
     to ipinfo (unlike their live API or VirusTotal's IP endpoint). Only the periodic
     database download itself touches ipinfo.
 
@@ -4899,12 +5152,11 @@ class GeoIP:
         self.tier = tier if tier in self.DEFAULT_URLS else "free"
         self.settings_file = settings_file or os.path.join(HERE, "geoip-settings.json")
         self.cache_file = cache_file or os.path.join(HERE, "geoip-db.csv.gz")
+        self.index_file = re.sub(r"(\.csv)?(\.gz)?$", "", self.cache_file) + ".idx"
         self.secrets = secrets or SecretStore()
         self.urls = dict(self.DEFAULT_URLS)
         self.lock = threading.Lock()
-        # Per IP version: parallel arrays sorted by start int + record dicts. bisect on starts.
-        self._idx = {4: {"starts": [], "ends": [], "recs": []},
-                     6: {"starts": [], "ends": [], "recs": []}}
+        self._index = None             # a GeoIndex, once there is a database
         self.state = {"rows": 0, "last_fetched": None, "last_error": None,
                       "fetching": False, "loaded_tier": None}
         self._load_settings()
@@ -4970,13 +5222,12 @@ class GeoIP:
         threading.Thread(target=self._fetch, daemon=True).start()
         return {"ok": True, "refreshing": True}
 
-    # ---- disk cache (the .gz itself; parse on launch for an offline warm start) ----
+    # ---- disk cache (the .gz as downloaded, and the index built from it) ----
     def _load_cache(self):
         if not os.path.exists(self.cache_file):
             return
         try:
-            with open(self.cache_file, "rb") as f:
-                self._parse_and_index(f.read())
+            self._use_index(self.cache_file)
             self.state["last_fetched"] = os.path.getmtime(self.cache_file)
             self.state["loaded_tier"] = self.tier
         except Exception as e:  # noqa: BLE001
@@ -5011,16 +5262,20 @@ class GeoIP:
             req = urllib.request.Request(
                 url + f"{sep}token={urllib.parse.quote(token)}",
                 headers={"User-Agent": f"{USER_AGENT} (+offline IP enrichment)"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                raw = r.read()
-            self._parse_and_index(raw)
-            try:                                       # persist the .gz for an offline warm start
-                tmp = self.cache_file + ".tmp"
-                with open(tmp, "wb") as f:
-                    f.write(raw)
+            tmp = self.cache_file + ".tmp"
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f, 1 << 20)
+                build_geo_index(tmp, tmp + ".idx", self.FIELD_ALIASES)     # a bad download replaces nothing
                 os.replace(tmp, self.cache_file)
-            except OSError:
-                pass
+                os.replace(tmp + ".idx", self.index_file)
+            finally:
+                for leftover in (tmp, tmp + ".idx"):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
+            self._use_index(self.cache_file)
             self.state.update({"last_fetched": time.time(), "last_error": None,
                                "loaded_tier": self.tier})
         except Exception as e:  # noqa: BLE001
@@ -5028,65 +5283,25 @@ class GeoIP:
         finally:
             self.state["fetching"] = False
 
-    def _parse_and_index(self, raw_gz):
-        """Parse an ipinfo CSV(.gz) into per-version sorted range arrays."""
-        data = gzip.decompress(raw_gz) if raw_gz[:2] == b"\x1f\x8b" else raw_gz
-        text = io.StringIO(data.decode("utf-8", "replace"))
-        reader = csv.reader(text)
+    def _use_index(self, gz):
+        """Switch to the index of this download, building it first if it isn't there."""
+        index = None
         try:
-            header = next(reader)
-        except StopIteration:
-            return
-        cols = [(h or "").strip().lower() for h in header]
-        # locate range columns
-        def col(*names):
-            for nm in names:
-                if nm in cols:
-                    return cols.index(nm)
-            return None
-        ci_start = col("start_ip", "start", "range_start", "ip_range_start")
-        ci_end = col("end_ip", "end", "range_end", "ip_range_end")
-        ci_cidr = col("network", "range", "cidr", "ip_range")
-        # data columns -> normalized field
-        data_cols = {}
-        for i, c in enumerate(cols):
-            if c in self.FIELD_ALIASES and i not in (ci_start, ci_end, ci_cidr):
-                data_cols.setdefault(self.FIELD_ALIASES[c], i)
-        tmp = {4: [], 6: []}                            # version -> [(start_int, end_int, rec)]
-        for row in reader:
-            if not row:
-                continue
+            index = GeoIndex(self.index_file, gz)
+        except (OSError, ValueError):                  # none yet, from an older download, or damaged
+            tmp = self.index_file + ".tmp"
             try:
-                if ci_start is not None and ci_end is not None:
-                    sa = ipaddress.ip_address(row[ci_start].strip())
-                    ea = ipaddress.ip_address(row[ci_end].strip())
-                    start_i, end_i, ver = int(sa), int(ea), sa.version
-                elif ci_cidr is not None:
-                    net = ipaddress.ip_network(row[ci_cidr].strip(), strict=False)
-                    start_i, end_i, ver = int(net.network_address), int(net.broadcast_address), net.version
-                else:
-                    return                              # no usable range columns
-            except (ValueError, IndexError):
-                continue
-            rec = {}
-            for field, idx in data_cols.items():
-                if idx < len(row):
-                    v = (row[idx] or "").strip()
-                    if v:
-                        rec[field] = v
-            tmp[ver].append((start_i, end_i, rec))
-        idx = {4: {"starts": [], "ends": [], "recs": []},
-               6: {"starts": [], "ends": [], "recs": []}}
-        total = 0
-        for ver in (4, 6):
-            tmp[ver].sort(key=lambda t: t[0])
-            idx[ver]["starts"] = [t[0] for t in tmp[ver]]
-            idx[ver]["ends"] = [t[1] for t in tmp[ver]]
-            idx[ver]["recs"] = [t[2] for t in tmp[ver]]
-            total += len(tmp[ver])
+                build_geo_index(gz, tmp, self.FIELD_ALIASES)
+                os.replace(tmp, self.index_file)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            index = GeoIndex(self.index_file, gz)
         with self.lock:
-            self._idx = idx
-            self.state["rows"] = total
+            self._index = index                        # the old one closes itself when nothing uses it
+            self.state["rows"] = index.rows
 
     # ---- lookup (called from build_graph; purely local, no network) ----
     def lookup(self, ip):
@@ -5096,15 +5311,12 @@ class GeoIP:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             return None
-        n = int(addr)
         with self.lock:
-            v = self._idx.get(addr.version)
-            if not v or not v["starts"]:
-                return None
-            j = bisect.bisect_right(v["starts"], n) - 1
-            if j < 0 or n > v["ends"][j]:
-                return None
-            rec = v["recs"][j]
+            index = self._index
+        try:
+            rec = index.find(addr) if index else None
+        except (ValueError, IndexError, struct.error):
+            return None
         if not rec:
             return None
         out = dict(rec)
@@ -8006,7 +8218,7 @@ class FileScanner:
         self.max_bytes = max_mb * 1024 * 1024
         self.vt_all = vt_all
         self.lock = threading.Lock()
-        self.known = {}            # path -> (mtime, size)
+        self.known = KnownFiles()
         self.flagged = {}          # path -> (ts, node) recently-flagged new files (kept ~24h)
         self.trees = {}            # (folder tree, day) -> [number, {path: details} of its new files], see open_batch
         self.awaiting = {}         # (path, sha256) -> a file whose VirusTotal lookup isn't answered yet
@@ -8090,15 +8302,14 @@ class FileScanner:
         rows, new_count, loose = [], 0, []
         for path, st in self._walk():
             key = (int(st.st_mtime), st.st_size)
-            prev = self.known.get(path)
-            if prev == key:
+            if self.known.same(path, key):
                 continue                                   # unchanged -> already in baseline
-            self.known[path] = key
+            self.known.put(path, key)
             hashes = hash_file(path) if st.st_size <= self.max_bytes else None
             sha = (hashes or {}).get("sha256")
             signed = None
             severity = "info"
-            if not baseline and (prev is None or prev != key):
+            if not baseline:
                 new_count += 1
                 node = self._evaluate(path, st, hashes)    # score + maybe VT + maybe flag
                 if node:
@@ -8112,6 +8323,7 @@ class FileScanner:
                 rows = []
         if rows:
             self.history.record_files(rows)
+        self.known.tidy()
         self._group_new_files(loose, now)
         self._settle_lookups()
         self._save_awaiting()
@@ -27400,16 +27612,16 @@ class HistoryDB:
             return out
         with self.lock:
             try:
-                rows = self.conn.execute("SELECT reasons FROM alerts").fetchall()
+                rows = self.conn.execute("SELECT reasons, COUNT(*) FROM alerts GROUP BY reasons").fetchall()
             except Exception:  # noqa: BLE001
                 return out
-        for (rj,) in rows:
+        for rj, times in rows:
             try:
                 for r in json.loads(rj or "[]"):
                     m = r.get("mitre") if isinstance(r, dict) else None
                     if m:
                         m = m.strip().upper()
-                        out[m] = out.get(m, 0) + 1
+                        out[m] = out.get(m, 0) + times
             except (ValueError, AttributeError):
                 continue
         return out
@@ -27764,17 +27976,14 @@ class HistoryDB:
                 return False
 
     def known_files(self):
-        """Load the file baseline as path -> (mtime, size). Used to diff for new/changed files."""
-        out = {}
+        """The file baseline, to tell new and changed files from known ones."""
         if not self.enabled:
-            return out
+            return KnownFiles()
         with self.lock:
             try:
-                for path, mtime, size in self.conn.execute("SELECT path, mtime, size FROM files"):
-                    out[path] = (mtime, size)
+                return KnownFiles(self.conn.execute("SELECT path, mtime, size FROM files"))
             except Exception:  # noqa: BLE001
-                pass
-        return out
+                return KnownFiles()
 
     def record_files(self, rows):
         """rows: (path, sha256, md5, size, mtime, signed, baseline, severity, first_seen, last_seen)."""
@@ -29001,7 +29210,7 @@ def _case_plan_for(cache, case_id):
     """Resolve the current case plan for one investigation, off the live graph."""
     if not (cache.incidents and cache.responder):
         return {"ok": False, "error": "case response unavailable"}
-    inc = next((c for c in cache.incidents.list() if c.get("id") == case_id), None)
+    inc = cache.incidents.get(case_id)
     if inc is None:
         return {"ok": False, "error": "no such case"}
     data = cache.get() or {}
@@ -29054,7 +29263,7 @@ def _case_plan_for(cache, case_id):
     """Resolve the current case plan for one investigation, off the live graph."""
     if not (cache.incidents and cache.responder):
         return {"ok": False, "error": "case response unavailable"}
-    inc = next((c for c in cache.incidents.list() if c.get("id") == case_id), None)
+    inc = cache.incidents.get(case_id)
     if inc is None:
         return {"ok": False, "error": "no such case"}
     data = cache.get() or {}
@@ -29687,46 +29896,197 @@ def correlate_incidents(alerts, node_by_id, edges, proc_parent):
 
 
 class IncidentStore:
-    """Persists correlated-incident identity + case management across snapshots (incidents.json). Each
+    """Persists correlated-incident identity + case management across snapshots. Each
     snapshot recomputes clusters (correlate_incidents); reconcile() matches each cluster to an existing
     incident by member overlap, so an incident keeps a **stable id** — plus its shared status, human case
     number, title, running case notes, activity log, and any *manually pinned/removed* member alerts — as
     auto members join and leave. Incidents are the 'case object' analysts work: notes and manual
-    add/remove of alerts survive the auto-correlation. Distinct from the per-node triage in TriageStore."""
+    add/remove of alerts survive the auto-correlation. Distinct from the per-node triage in TriageStore.
+
+    Cases live in incidents.db: one row for each case and one for each member's evidence, so a save writes only what
+    changed. In memory, a closed case that nothing has touched for a while is only a BRIEF (enough to match and sort
+    it); the rest is read when someone opens it. Up to 1.18.3 they were in incidents.json, which is read once and then
+    left alone, so going back to an older version still works."""
+
+    BRIEF = ("id", "sig", "status", "severity", "size", "case_no", "created", "last_seen", "members",
+             "manual", "manual_members", "removed_members")
+    WARM_SECS = 600                # how long a closed case stays whole in memory after its last use
+    LIST_EVIDENCE_MAX = 500        # members of closed cases that come with their evidence when all cases are listed
 
     def __init__(self, path=INCIDENTS_FILE):
         self.path = path
+        self.db_path = os.path.splitext(path)[0] + ".db"
+        self.db = None
         self.lock = threading.Lock()
-        self.data = {}          # incident id -> record
+        self.data = {}          # incident id -> record, or only its brief
+        self._briefs = set()    # the ids that are only a brief
+        self._used = {}         # closed case held whole -> when it was last needed
+        self._dirty = set()     # ids to write at the next save
+        self._gone = set()      # ids to delete at the next save
+        self._touched = set()   # ids changed by hand since the last reconcile
+        self._stored = {}       # id -> {member: evidence} as it is in the database
         self._last_save = 0.0
         self._next_case = 1     # monotonic human case number (#1, #2, …)
         self._upgrades = []     # severity upgrades since the last take_upgrades() (drained, not kept)
         self._load()
 
+    # ---- storage ----
+    def _open(self):
+        os.close(os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600))
+        self.db = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, closed INTEGER, body TEXT)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS evidence(case_id TEXT, member TEXT, body TEXT, "
+                            "PRIMARY KEY(case_id, member))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+
     def _load(self):
+        for again in (False, True):
+            try:
+                self._open()
+                self._import_json()
+                for iid, body in self.db.execute("SELECT id, body FROM cases ORDER BY rowid"):
+                    rec = json.loads(body)
+                    self._next_case = max(self._next_case, 1 + int(rec.get("case_no") or 0))
+                    if rec.get("status") == "closed":
+                        self._briefs.add(iid)
+                        self.data[iid] = self._brief(rec)
+                    else:
+                        self.data[iid] = rec
+                for iid in self.data.keys() - self._briefs:
+                    self.data[iid]["member_meta"] = self._evidence(iid)
+                    self._stored[iid] = dict(self.data[iid]["member_meta"])
+                return
+            except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+                print("  ⚠ investigations database: %s" % str(e)[:200])
+                if self.db is not None:
+                    self.db.close()
+                self.db = None
+                self.data, self._briefs, self._stored = {}, set(), {}
+                if again or not isinstance(e, (sqlite3.DatabaseError, ValueError, TypeError)) \
+                        or isinstance(e, sqlite3.OperationalError):
+                    return                             # without a database, cases last until the agent stops
+                try:                                   # damaged: keep it aside and start over from incidents.json
+                    os.replace(self.db_path, "%s.corrupt-%s" % (self.db_path, time.strftime("%Y%m%d-%H%M%S")))
+                except OSError:
+                    return
+
+    def _import_json(self):
+        """Take over the cases an older version kept, also when it ran again after this one."""
         try:
-            with open(self.path) as f:
-                d = json.load(f)
-            if isinstance(d, dict):
-                self.data = {k: v for k, v in d.items() if isinstance(v, dict)}
+            st = os.stat(self.path)
+            mark = "%d:%d" % (st.st_mtime_ns, st.st_size)
+            done = self.db.execute("SELECT value FROM meta WHERE key='json'").fetchone()
+            if done and done[0] == mark:
+                return
+            with open(self.path, encoding="utf-8") as f:
+                old = json.load(f)
         except (OSError, ValueError):
-            self.data = {}
-        self._next_case = 1 + max([r.get("case_no", 0) for r in self.data.values()] or [0])
+            return
+        newest = lambda r: max([r[k] for k in ("last_seen", "ts", "created") if isinstance(r.get(k), (int, float))] or [0])
+        with self.db:
+            for iid, rec in (old.items() if isinstance(old, dict) else ()):
+                if not isinstance(rec, dict):
+                    continue
+                have = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
+                if have and newest(json.loads(have[0])) >= newest(rec):
+                    continue
+                rec["id"] = iid
+                self._write(iid, rec, {})
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
+
+    def _write(self, iid, rec, stored):
+        """Write one case, and the evidence that differs from what is `stored`. The caller commits."""
+        meta = rec.get("member_meta") or {}
+        row = (int(rec.get("status") == "closed"), json.dumps(
+            {k: v for k, v in rec.items() if k != "member_meta"}, default=str), iid)
+        if not self.db.execute("UPDATE cases SET closed=?, body=? WHERE id=?", row).rowcount:
+            self.db.execute("INSERT INTO cases(closed, body, id) VALUES(?,?,?)", row)
+        if not stored:
+            self.db.execute("DELETE FROM evidence WHERE case_id=?", (iid,))
+        self.db.executemany("DELETE FROM evidence WHERE case_id=? AND member=?",
+                            [(iid, m) for m in stored if m not in meta])
+        self.db.executemany("INSERT OR REPLACE INTO evidence VALUES(?,?,?)",
+                            [(iid, m, json.dumps(v, default=str)) for m, v in meta.items() if stored.get(m) is not v])
+
+    def _evidence(self, iid):
+        return {m: json.loads(b) for m, b in self.db.execute(
+            "SELECT member, body FROM evidence WHERE case_id=? ORDER BY rowid", (iid,))}
+
+    def _read(self, iid, evidence=True):
+        """A case from the database, or None if it can't be read."""
+        try:
+            row = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
+            rec = json.loads(row[0])
+            rec["member_meta"] = self._evidence(iid) if evidence else {}
+            return rec
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            return None
+
+    @classmethod
+    def _brief(cls, rec):
+        out = {k: rec[k] for k in cls.BRIEF if k in rec}
+        for k in ("members", "manual_members", "removed_members"):
+            if out.get(k):
+                out[k] = [sys.intern(m) if type(m) is str else m for m in out[k]]
+        if rec.get("notes"):
+            out["noted"] = True
+        return out
+
+    def _whole(self, iid):
+        """The complete record, to change it. None if there is no such case, or it can't be read right now: changing
+        a brief would lose the rest."""
+        rec = self.data.get(iid)
+        if rec is None:
+            return None
+        if iid in self._briefs:
+            rec = self._read(iid)
+            if rec is None:
+                return None
+            self.data[iid] = rec
+            self._briefs.discard(iid)
+            self._stored[iid] = dict(rec["member_meta"])
+        self._used[iid] = time.time()
+        self._dirty.add(iid)
+        return rec
+
+    def _edit(self, iid):
+        rec = self._whole(iid)
+        if rec is not None:
+            self._touched.add(iid)
+        return rec
 
     def _save(self, force=False):
         # Reconcile runs every snapshot (~3s); throttle disk writes to keep I/O sane. Case edits
         # (status / notes / membership) force an immediate save.
         now = time.time()
-        if not force and now - self._last_save < 10:
+        if self.db is None or (not force and now - self._last_save < 10):
             return
         self._last_save = now
-        try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.data, f)
-            os.replace(tmp, self.path)
-        except OSError:
-            pass
+        if self._dirty or self._gone:
+            try:
+                with self.db:
+                    for iid in self._gone:
+                        self.db.execute("DELETE FROM cases WHERE id=?", (iid,))
+                        self.db.execute("DELETE FROM evidence WHERE case_id=?", (iid,))
+                    for iid in [i for i in self.data if i in self._dirty]:     # oldest first, as they are read back
+                        self._write(iid, self.data[iid], self._stored.get(iid) or {})
+            except (sqlite3.Error, OSError):
+                return                                 # still marked, so the next save tries again
+            for iid in self._dirty:
+                self._stored[iid] = dict(self.data[iid].get("member_meta") or {})
+            self._dirty.clear()
+            self._gone.clear()
+        for iid, used in list(self._used.items()):
+            rec = self.data.get(iid)
+            if rec is None or rec.get("status") != "closed":
+                del self._used[iid]
+            elif used < now - self.WARM_SECS:
+                self.data[iid] = self._brief(rec)
+                self._briefs.add(iid)
+                self._stored.pop(iid, None)
+                del self._used[iid]
 
     def _assign_case_no(self, rec):
         if not rec.get("case_no"):
@@ -29838,7 +30198,6 @@ class IncidentStore:
                                    "title": rec.get("title") or "", "from": prior, "to": severity,
                                    "members": list(eff), "size": len(eff), "ts": now})
         rec.update({"members": eff, "last_seen": now, "severity": severity, "size": len(eff),
- 
                     "techniques": sorted(techniques),
                     "indicators": base.get("indicators") or rec.get("indicators") or [],
                     "types": types, "member_labels": labels})
@@ -29865,7 +30224,7 @@ class IncidentStore:
         """Append to one case's activity log from outside the store (a case-wide action, say), so
         what was done to a case is recorded on the case rather than only in the response audit."""
         with self.lock:
-            rec = self.data.get(iid)
+            rec = self._edit(iid)
             if not rec:
                 return {"ok": False, "error": "no such case"}
             self._event(rec, kind, detail)
@@ -29918,18 +30277,31 @@ class IncidentStore:
                     iid = uuid.uuid4().hex[:12]
                     self.data[iid] = {"id": iid, "created": now, "status": "open"}
                     self._event(self.data[iid], "created", "Auto-created from correlated alerts")
-                if csig:
-                    self.data[iid]["sig"] = csig            # keep the incident's stable id current
                 used.add(iid)
-                self._emit(iid, self.data[iid], c, now, member_to_incident, out)
+                rec = self._whole(iid)
+                if rec is None:                             # can't be read right now; the next snapshot tries again
+                    continue
+                if csig:
+                    rec["sig"] = csig                       # keep the incident's stable id current
+                self._emit(iid, rec, c, now, member_to_incident, out)
             # manual cases (or auto ones with pinned members) that no cluster matched this cycle still emit
             for iid, rec in list(self.data.items()):
                 if iid in used:
                     continue
                 pinned = [m for m in (rec.get("manual_members") or [])
                           if m not in set(rec.get("removed_members") or [])]
-                if rec.get("manual") or pinned:
-                    used.add(iid)
+                if not (rec.get("manual") or pinned):
+                    continue
+                used.add(iid)
+                if (rec.get("status") == "closed" and iid not in self._touched and "size" in rec
+                        and rec.get("members") == list(dict.fromkeys(pinned))):
+                    # A closed case that has settled only names its alerts. That isn't activity: nothing is written.
+                    for m in rec.get("members") or []:
+                        member_to_incident.setdefault(m, iid)
+                    out.append(dict(rec, id=iid, severity=rec.get("severity") or "info", first_seen=rec.get("created")))
+                    continue
+                rec = self._whole(iid)
+                if rec is not None:
                     self._emit(iid, rec, {"members": [], "member_labels": {}, "severity": "info",
                                           "techniques": [], "indicators": rec.get("indicators") or [],
                                           "types": {}}, now, member_to_incident, out)
@@ -29939,12 +30311,16 @@ class IncidentStore:
                 keep = r.get("manual") or r.get("manual_members") or r.get("notes")
                 if not keep and r.get("status", "open") == "open" and r.get("last_seen", now) < now - 7 * 86400:
                     del self.data[iid]
+                    self._stored.pop(iid, None)
+                    self._dirty.discard(iid)
+                    self._gone.add(iid)
+            self._touched.clear()
             self._save()
             return out, member_to_incident
 
     def set_status(self, iid, status, substatus=None, note=None):
         with self.lock:
-            rec = self.data.get(iid)
+            rec = self._edit(iid)
             if not rec:
                 return None
             self._apply_status(rec, status, substatus, note)
@@ -29957,7 +30333,7 @@ class IncidentStore:
         with self.lock:
             out = []
             for iid in dict.fromkeys(i for i in (iids or []) if isinstance(i, str) and i):
-                rec = self.data.get(iid)
+                rec = self._edit(iid)
                 if rec:
                     self._apply_status(rec, status, substatus, note)
                     out.append(self._public(rec))
@@ -29971,6 +30347,8 @@ class IncidentStore:
             rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
             if note:
                 rec["note"] = str(note)[:1000]
+        else:
+            rec["last_seen"] = int(time.time())      # or the next reconcile would drop a case reopened after a week
         rec["ts"] = int(time.time())
         lbl = f"Status → {rec['status']}" + (f" ({rec.get('substatus')})" if rec["status"] == "closed" else "")
         self._event(rec, "status", lbl + (f" — {note}" if note else ""))
@@ -29980,13 +30358,15 @@ class IncidentStore:
         {id,label,type,severity,techniques} dicts (metadata captured client-side, so historical/closed
         alerts pin cleanly). iid='new'/unknown creates a manual case. Returns (public_record, iid)."""
         with self.lock:
-            if not iid or iid == "new" or iid not in self.data:
+            rec = None if not iid or iid == "new" else self._edit(iid)
+            if rec is None and iid in self.data:
+                return None, iid                       # it can't be read right now
+            if rec is None:
                 iid = uuid.uuid4().hex[:12]
                 rec = self.data[iid] = {"id": iid, "created": int(time.time()), "status": "open", "manual": True}
                 self._assign_case_no(rec)
                 self._event(rec, "created", "Case created manually")
-            else:
-                rec = self.data[iid]
+                self._edit(iid)
             if title is not None:
                 rec["title"] = str(title)[:120]
             manual = rec.setdefault("manual_members", [])
@@ -30013,7 +30393,7 @@ class IncidentStore:
 
     def remove_members(self, iid, member_ids):
         with self.lock:
-            rec = self.data.get(iid)
+            rec = self._edit(iid)
             if not rec:
                 return None
             manual = rec.setdefault("manual_members", [])
@@ -30034,7 +30414,7 @@ class IncidentStore:
 
     def add_note(self, iid, text):
         with self.lock:
-            rec = self.data.get(iid)
+            rec = self._edit(iid)
             if not rec or not (text or "").strip():
                 return None
             rec.setdefault("notes", []).append(
@@ -30046,7 +30426,7 @@ class IncidentStore:
 
     def set_title(self, iid, title):
         with self.lock:
-            rec = self.data.get(iid)
+            rec = self._edit(iid)
             if not rec:
                 return None
             rec["title"] = str(title or "")[:120]
@@ -30063,7 +30443,7 @@ class IncidentStore:
         now = int(time.time())
         changed = False
         with self.lock:
-            for rec in self.data.values():
+            for iid, rec in self.data.items():
                 if rec.get("status", "open") == "closed":
                     continue
                 if rec.get("manual"):        # a human-created case is opened deliberately (e.g. a retroactive
@@ -30080,23 +30460,59 @@ class IncidentStore:
                 rec["note"] = "Auto-closed: all member alerts were closed."
                 rec["ts"] = now
                 self._event(rec, "status", f"Auto-closed ({rec['substatus']}): all member alerts were closed")
+                self._dirty.add(iid)
+                self._used[iid] = time.time()
                 changed = True
         if changed:
             self._save(force=True)
         return changed
 
-    def list(self):
+    @staticmethod
+    def _listed(r):
+        return bool(r.get("size", 0) >= 2 or r.get("manual") or r.get("manual_members") or r.get("notes") or r.get("noted"))
+
+    def list(self, evidence=True, open_only=False):
+        """The cases to show, as copies. Each comes with the evidence of its members, except that closed cases stop
+        getting it after LIST_EVIDENCE_MAX members: those say evidence_omitted, and get() has it."""
         with self.lock:
-            recs = [r for r in self.data.values()
-                    if r.get("size", 0) >= 2 or r.get("manual") or r.get("manual_members") or r.get("notes")]
+            recs = [(iid, r) for iid, r in self.data.items()
+                    if self._listed(r) and not (open_only and r.get("status") == "closed")]
             # Open work first, then severity, then most recent activity. Without the status bucket a
             # closed critical sits above an open high whenever closed cases are shown.
-            recs.sort(key=lambda r: (
-                1 if r.get("status") == "closed" else 0,
-                -(SEVERITY_ORDER.index(r.get("severity", "info")) if r.get("severity") in SEVERITY_ORDER else 0),
-                -r.get("last_seen", 0), -(r.get("case_no") or 0)))
-            return [self._public(r) for r in recs]
+            recs.sort(key=lambda p: (
+                1 if p[1].get("status") == "closed" else 0,
+                -(SEVERITY_ORDER.index(p[1].get("severity", "info")) if p[1].get("severity") in SEVERITY_ORDER else 0),
+                -p[1].get("last_seen", 0), -(p[1].get("case_no") or 0)))
+            out, left = [], self.LIST_EVIDENCE_MAX
+            for iid, r in recs:
+                want = evidence
+                if evidence and r.get("status") == "closed":
+                    left -= len(r.get("members") or [])
+                    want = left >= 0
+                if iid in self._briefs:
+                    r = self._read(iid, evidence=want) or r
+                o = self._public(r if want else {**r, "member_meta": {}}, iid)
+                if evidence and not want:
+                    o["evidence_omitted"] = True
+                out.append(o)
+            return out
 
+    def get(self, iid):
+        """One case with all its evidence, as a copy, or None."""
+        with self.lock:
+            r = self._read(iid) if iid in self._briefs else self.data.get(iid)
+            return self._public(r, iid) if r else None
+
+    def open_count(self):
+        with self.lock:
+            return sum(1 for r in self.data.values() if r.get("status") != "closed" and self._listed(r))
+
+    def member_severity(self):
+        """Member -> severity of its case, for cases of two or more."""
+        with self.lock:
+            return {m: r.get("severity") or "info" for r in self.data.values()
+                    if self._listed(r) and (r.get("size", 0) >= 2 or len(r.get("members") or []) >= 2)
+                    for m in (r.get("members") or [])}
 
 # Only these closure verdicts create a *silencing* signature (so the same finding stays closed when
 # its process comes back with a new pid / after a restart). A "Security Testing" or "Malicious"
@@ -30146,7 +30562,7 @@ def resurface_low_signal(nodes, triage, incident_store,
             if rec.get("status") == "closed" and rec.get("substatus") == sub}
     if not auto:
         return 0
-    open_incs = [c for c in incident_store.list() if c.get("status") != "closed"]
+    open_incs = incident_store.list(evidence=False, open_only=True)
     if not open_incs:
         return 0
     node_by_id = {n["id"]: n for n in nodes}
@@ -33117,9 +33533,10 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
                 inc_sev[c["severity"]] = inc_sev.get(c["severity"], 0) + 1
             # "open" = all persisted open cases (what the Incidents tab lists), not just the ones that
             # re-formed from THIS snapshot's live alerts (inc_list) — so the badge/left-pane match the tab.
-            open_count = sum(1 for c in incident_store.list() if c.get("status") != "closed")
+            open_count = incident_store.open_count()
             incidents_meta = {"enabled": True, "count": len(inc_list), "multi": len(inc_list),
-                              "open": open_count, "by_severity": inc_sev, "incidents": inc_list}
+                              "open": open_count, "by_severity": inc_sev,
+                              "incidents": [{k: v for k, v in c.items() if k != "member_meta"} for c in inc_list]}
         except Exception:  # noqa: BLE001 — never break the snapshot on an incident-correlation bug
             incidents_meta = {"enabled": True, "count": 0, "incidents": [], "error": "correlation failed"}
 
@@ -38191,13 +38608,7 @@ def make_handler(cache):
                     # node_id -> case severity, for the correlation flow. Built from current cases
                     # (membership is a live, after-the-fact property, not something the alert record
                     # can carry): only real correlations, i.e. cases of two or more members.
-                    case_index = {}
-                    if cache.incidents:
-                        for inc in cache.incidents.list():
-                            if inc.get("size", 0) >= 2 or len(inc.get("members") or []) >= 2:
-                                sev = inc.get("severity") or "info"
-                                for m in (inc.get("members") or []):
-                                    case_index[m] = sev
+                    case_index = cache.incidents.member_severity() if cache.incidents else {}
                     agg = cache.lifecycle.aggregate(since_ms=since, until_ms=until, case_index=case_index)
                     agg["window"] = {"from": since, "to": until}
                     self._send_json(agg)
@@ -38265,21 +38676,24 @@ def make_handler(cache):
                     # (?refresh=1 → force). This keeps the tab-open path off the synchronous rebuild.
                     if cache.data is None or refresh:
                         cache.get(force=refresh)
-                    incs = cache.incidents.list()
                     want_id = (q.get("id") or [None])[0]
                     if want_id:
                         # One case WITH its member_meta — the UI pulls this lazily only when a member
                         # whose live node has aged out is actually inspected. The list itself is
                         # fetched compact, so the big per-member capture blobs never ride the
                         # tab-open path.
-                        incs = [c for c in incs if c.get("id") == want_id]
+                        case = cache.incidents.get(want_id)
+                        incs = [case] if case else []
                     elif q.get("compact", ["0"])[0] in ("1", "true", "yes"):
                         # The mesh FLEET view and the local list view render ids/labels/status/counts
                         # — never member_meta (per-member captured-alert blobs, up to 400/incident).
                         # Dropping it keeps the relayed body under the mesh's VIEW_MAX_BYTES and the
                         # local tab-open payload lean on hosts with a deep incident history; the
                         # single-host drill-in (?id=…) still gets member_meta.
-                        incs = [{k: v for k, v in c.items() if k != "member_meta"} for c in incs]
+                        incs = [{k: v for k, v in c.items() if k != "member_meta"}
+                                for c in cache.incidents.list(evidence=False)]
+                    else:
+                        incs = cache.incidents.list()
                     self._send_json({"enabled": True, "incidents": incs})
             elif path == "/api/ai-analysis":
                 # Retrieve a previously-produced AI analysis for one alert (restart-stable lookup),
@@ -38686,7 +39100,8 @@ def make_handler(cache):
                     rec, new_iid = cache.incidents.add_members(iid, payload.get("members") or [],
                                                                title=payload.get("title"))
                     cache.invalidate()
-                    self._send_json({"ok": True, "id": new_iid, "incident": rec})
+                    self._send_json({"ok": True, "id": new_iid, "incident": rec} if rec
+                                    else {"ok": False, "error": "the investigation can't be read right now"})
                 else:
                     rec = cache.incidents.remove_members(iid, payload.get("ids") or [])
                     cache.invalidate()
@@ -42631,7 +43046,7 @@ SERVICE_STATE_FILES = (
     "decoys.json",
     "access-baseline.json", "account-baseline.json", "ai-analyses.json", "ai-audit.log",
     "ai-settings.json", "alert-lifecycle.json", "alerts.jsonl", "export-settings.json",
-    "geoip-db.csv.gz", "geoip-settings.json", "incidents.json", "ioc-cache.json",
+    "geoip-db.csv.gz", "geoip-settings.json", "incidents.db", "incidents.json", "ioc-cache.json",
     "ioc-custom-feeds.json", "ioc-feeds.json", "mesh-settings.json", "ntfy-settings.json",
     "persist-baseline.json", "ai-surface-baseline.json", "mcp-supply-chain.json", "response-audit.log", "response-playbook.json",
     "response-settings.json", "response-state.json", "rules.json", "shell-baseline.json",
@@ -44297,7 +44712,7 @@ class ServiceInstaller:
             s, d = os.path.join(src, name), os.path.join(dest, name)
             if not os.path.isfile(s):
                 continue
-            if os.path.exists(d):
+            if os.path.exists(d) or (name == "incidents.db" and os.path.exists(os.path.join(dest, "incidents.json"))):
                 kept.append(name)
                 continue
             if name.endswith(".db"):
@@ -44658,6 +45073,7 @@ def service_main(args, argv):
 
 def main():
     exec_notes = harden_exec_env()                       # before anything is run by name
+    exec_notes = start_compiled(exec_notes)
     # Line-buffer stdout/stderr. Python block-buffers when output is redirected, so under systemd,
     # nohup or a container — i.e. every way this actually runs in production — operator-visible
     # events (a host going silent, a containment action) sat invisible in an 8KB buffer until the

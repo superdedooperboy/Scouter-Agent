@@ -7,6 +7,7 @@ mtv-history.recovered.db
 triage.json
 ai-analyses.json
 incidents.json
+incidents.db*
 alert-lifecycle.json
 vt-cache.json
 vt-usage.json
@@ -17,6 +18,8 @@ ioc-custom-feeds.json
 ioc-secrets.json
 geoip-settings.json
 geoip-db.csv.gz
+geoip-db.csv.gz.tmp*
+geoip-db.idx*
 persist-baseline.json
 tcc-baseline.json
 access-baseline.json

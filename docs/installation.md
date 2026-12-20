@@ -376,7 +376,9 @@ The agent finds the newest release matching its own prefix, compares it to `__ve
 | `mtv-history.db` | *(generated)* SQLite history for threat hunting. Delete it to reset; `--no-db` to disable. |
 | `triage.json` | *(generated)* Persisted alert triage state (investigating / closed + sub-status). |
 | `ai-analyses.json` | *(generated)* Persisted per-alert AI analyses, reused at closure. Delete to reset. |
-| `incidents.json` | *(generated)* Persisted correlated-incident cases (stable id + case triage). Delete to reset. |
+| `incidents.db` | *(generated)* Correlated-incident cases: stable id, case triage, notes and the evidence of each member. Delete it and `incidents.json` to reset. |
+| `incidents.json` | Cases from Scouter 1.18.3 and earlier. Read once after the upgrade, then left as it is, so you can go back to the older version. |
+| `geoip-db.idx` | *(generated)* Search index of the location database (about 65 MB). Rebuilt when missing. |
 | `vt-cache.json` | *(generated)* Cached VirusTotal verdicts so they survive restarts. Delete to force re-lookups. |
 | `vt-usage.json` | *(generated)* Per-day VirusTotal API-call counts (for the daily-cap tracking). |
 | `ioc-feeds.json` | *(generated)* Per-feed on/off state and any `url`/`collection` overrides. Never holds API keys. |

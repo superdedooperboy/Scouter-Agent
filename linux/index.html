@@ -3551,7 +3551,7 @@ function alertMetaFor(id){    // client-side metadata for an alert (live node or
 function incName(c){ return '#'+(c.case_no||'?')+(c.title?(' — '+c.title):(' · '+c.size+' alert'+(c.size===1?'':'s')+' · '+c.severity)); }
 function openIncidentPicker(ids){
   incPickIds=(ids||[]).slice(); if(!incPickIds.length) return;
-  fetch('/api/incidents').then(r=>r.json()).then(d=>{
+  fetch('/api/incidents?compact=1').then(r=>r.json()).then(d=>{
     const list=(d.incidents||[]).filter(c=>c.status!=='closed');
     const sel=document.getElementById('incPickSel');
     sel.innerHTML='<option value="new">➕ New Investigation…</option>'+list.map(c=>`<option value="${esc(c.id)}">${esc(incName(c))}</option>`).join('');
@@ -3571,7 +3571,7 @@ function incPickConfirm(){
     .then(r=>r.json()).then(res=>{ closeIncPick(); toastShow('Incidents', res&&res.ok?('Added to case #'+((res.incident||{}).case_no||'')):'Could not add to case','info',null); refreshAfterIncident(); }).catch(()=>closeIncPick());
 }
 function removeFromIncident(ids){
-  fetch('/api/incidents').then(r=>r.json()).then(d=>{
+  fetch('/api/incidents?compact=1').then(r=>r.json()).then(d=>{
     const list=d.incidents||[], byInc={};
     for(const id of ids){
       let iid=null; const n=(raw.nodes||[]).find(x=>x.id===id); if(n&&n.incident) iid=n.incident;

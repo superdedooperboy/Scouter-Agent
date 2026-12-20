@@ -9,6 +9,21 @@ agents, versioned independently.
 Fewer alerts about everyday activity. On a developer's Mac, five days of real alerts went from 4,053 to about 70 when
 replayed through this version. Each exclusion below is tested next to the attack it resembles, which still alerts.
 
+### Memory and disk use (both agents)
+
+On a Mac with a long history, Scouter used about 2 GB of memory and rewrote about 100 GB a day to disk. A test with the
+same amount of data went from 1,666 MB to 156 MB, and the rewriting is gone. Nothing is collected less often.
+
+- **The IP location database stays on disk.** It took about 800 MB in memory, and twice that while loading. Scouter now
+  builds a search index next to it (`geoip-db.idx`, about 65 MB) and reads only what a lookup needs.
+- **Investigations moved to a small database** (`incidents.db`). All of them were kept in memory and written again every
+  few seconds. Now only a case that changes is written, and closed cases are read when you open them. Your cases are
+  taken over at the first start, and the old `incidents.json` stays as it was.
+- **The list of known files** takes 16 bytes for each file instead of about 390.
+- **The background service starts from compiled code.** It compiles itself once, then restarts in place.
+- **The VirusTotal cache** is saved every five minutes instead of after every answer.
+- **Fixed:** An investigation you reopened after more than a week was deleted moments later.
+
 ### Changed (both agents)
 
 - **Many new files in one folder are one alert.** Copying a project into `/tmp` or Downloads raised one alert per

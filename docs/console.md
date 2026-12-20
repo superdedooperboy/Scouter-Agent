@@ -117,12 +117,13 @@ technique or group, or running a scoped Hunt query for a history hit.
 - Sensors tab — telemetry-coverage health for every collector at a glance, so you know your
   blind spots before they cost you an alert. Each source (real-time ESF, persistence, TCC, remote
   access, accounts, posture, shell history, signatures, hashing, VirusTotal, IOC feeds, geo, the rule
-  engine, the history DB, incident correlation) gets a card colored Healthy / Degraded / Blind spot /
-  Off, with a live stat and a plain-English note. A top strip tallies the four states and a banner
+  engine, the history DB, incident correlation) gets a card colored Healthy / Limited / Degraded / Blind spot /
+  Off, with a live stat and a plain-English note. A top strip tallies the states and a banner
   calls out whether you're running with `sudo` (root-only sensors like ESF go blind without it;
   host-inventory sensors see only your account). The tab badge shows the count of degraded + blind
   sensors (red when any are blind). Example: without `sudo`, ESF shows as a blind spot, unreadable TCC
-  databases and a disabled firewall show as degraded.
+  databases and a disabled firewall show as degraded. Limited means a sensor works as far as the system allows and
+  there is nothing to fix: from macOS 27, each user's own privacy grants can't be read by any app.
 - Metrics tab — response-performance metrics in aggregate (see below).
 - ATT&CK tab — a coverage matrix of what Scouter detects vs. what's actually fired, with a
   threat-group overlay (see [ATT&CK coverage matrix](#attck-coverage-matrix)).
@@ -230,7 +231,7 @@ Clustering is a connected-components pass over the current alerts, so a download
 the process that ran it, its C2 connection, and the launch agent it wrote all land in one incident —
 even though no single field ties all four together directly.
 
-Incidents are a persisted case object (`incidents.json`): each is reconciled across snapshots by
+Incidents are a persisted case object (`incidents.db`): each is reconciled across snapshots by
 member overlap, so it keeps a stable id — and its shared status / substatus / note — as members
 come and go. The Incidents tab lists them (highest-severity, largest first) with a live tab badge
 counting the multi-alert cases; each card shows its members (click to inspect), the union of ATT&CK

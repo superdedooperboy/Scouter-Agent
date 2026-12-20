@@ -519,13 +519,13 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:10px;margin-top:8px}
   .scard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 13px;position:relative;border-left-width:3px}
   .scard.ok{border-left-color:var(--good)} .scard.warn{border-left-color:var(--sev-medium)}
-  .scard.blind{border-left-color:var(--hot)} .scard.off{border-left-color:var(--muted)}
+  .scard.blind{border-left-color:var(--hot)} .scard.off{border-left-color:var(--muted)} .scard.limited{border-left-color:var(--accent)}
   .scard .sh{display:flex;align-items:center;gap:7px}
   .scard .sdot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
   .scard.ok .sdot{background:var(--good);box-shadow:0 0 6px var(--good)}
   .scard.warn .sdot{background:var(--sev-medium);box-shadow:0 0 6px var(--sev-medium)}
   .scard.blind .sdot{background:var(--hot);box-shadow:0 0 6px var(--hot)}
-  .scard.off .sdot{background:var(--muted)}
+  .scard.off .sdot{background:var(--muted)} .scard.limited .sdot{background:var(--accent)}
   .scard .snm{font-size:13px;font-weight:600}
   .scard .sst{margin-left:auto;font-size:10px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted)}
   .scard.ok .sst{color:var(--good)} .scard.warn .sst{color:var(--sev-medium)} .scard.blind .sst{color:var(--hot)}
@@ -5419,7 +5419,9 @@ function sensorCards(m){
   } else push('Host inventory','Persistence & startup items','off','—','Disabled with --no-persist.');
   const t=m.tcc||{};
   if(t.enabled){ const cov=t.coverage||{state:t.accessible===false?'blocked':'full'};
-    push('Host inventory','Privacy grants (TCC)', cov.state==='full'?'ok':'warn', `${t.flagged||0} flagged`,
+    // what macOS keeps from every app is a limit, not a fault: nothing the operator does would change it
+    const faults=(cov.blocked||[]).length+(cov.failed||[]).length;
+    push('Host inventory','Privacy grants (TCC)', cov.state==='full'?'ok':(cov.state==='partial'&&!faults?'limited':'warn'), `${t.flagged||0} flagged`,
          ({full:'Reading the TCC databases.',partial:'Reading some of the TCC databases.',unknown:'Not read yet.'}[cov.state]||'The TCC databases are unreadable.')+
          ((cov.blocked||[]).length?' Blocked by macOS: '+cov.blocked.join(', ')+'.':'')+
          ((cov.failed||[]).length?' Missing, damaged or in an unknown format: '+cov.failed.join(', ')+'.':'')+
@@ -5510,7 +5512,7 @@ function sensorCards(m){
 
   return cards;
 }
-function sensorTally(cards){ const t={ok:0,warn:0,blind:0,off:0}; cards.forEach(c=>t[c.state]++); return t; }
+function sensorTally(cards){ const t={ok:0,limited:0,warn:0,blind:0,off:0}; cards.forEach(c=>t[c.state]++); return t; }
 function updateSensorBadge(){
   const b=document.getElementById('senBadge'); if(!b) return;
   const m=raw&&raw.meta; if(!m){ b.style.display='none'; return; }
@@ -5546,11 +5548,12 @@ function renderSensors(){
   const m=raw&&raw.meta;
   if(!m){ box.innerHTML='<h2>Sensor health</h2><div class="hint">Waiting for the first snapshot…</div>'; return; }
   const cards=sensorCards(m), t=sensorTally(cards), root=m.privilege==='full';
-  const SLBL={ok:'Healthy',warn:'Degraded',blind:'Blind spot',off:'Off'};
+  const SLBL={ok:'Healthy',limited:'Limited',warn:'Degraded',blind:'Blind spot',off:'Off'};
   let html='<h2>Sensor health</h2>'+
     `<div class="hint">Live coverage of every telemetry source on <b>${esc(m.hostname||'this host')}</b> — spot blind spots before they cost you an alert.</div>`+
     '<div class="senstrip">'+
       `<div class="senstat ok"><div class="n">${t.ok}</div><div class="l">Healthy</div></div>`+
+      (t.limited?`<div class="senstat" title="Working as far as the system allows. There is nothing to fix."><div class="n">${t.limited}</div><div class="l">Limited</div></div>`:'')+
       `<div class="senstat warn"><div class="n">${t.warn}</div><div class="l">Degraded</div></div>`+
       `<div class="senstat blind"><div class="n">${t.blind}</div><div class="l">Blind spots</div></div>`+
       `<div class="senstat off"><div class="n">${t.off}</div><div class="l">Off</div></div>`+
@@ -6774,7 +6777,7 @@ function alertMetaFor(id){
 function incName(c){ return '#'+(c.case_no||'?')+(c.title?(' — '+c.title):(' · '+c.size+' alert'+(c.size===1?'':'s')+' · '+c.severity)); }
 function openIncidentPicker(ids){
   incPickIds=(ids||[]).slice(); if(!incPickIds.length) return;
-  fetch('/api/incidents').then(r=>r.json()).then(d=>{
+  fetch('/api/incidents?compact=1').then(r=>r.json()).then(d=>{
     const list=(d.incidents||[]).filter(c=>c.status!=='closed');
     const sel=document.getElementById('incPickSel');
     sel.innerHTML='<option value="new">➕ New Investigation…</option>'+list.map(c=>`<option value="${esc(c.id)}">${esc(incName(c))}</option>`).join('');
@@ -6794,7 +6797,7 @@ function incPickConfirm(){
     .then(r=>r.json()).then(res=>{ closeIncPick(); toastShow('Incidents', res&&res.ok?('Added to case #'+((res.incident||{}).case_no||'')):'Could not add to case','info',null); refreshAfterIncident(); }).catch(()=>closeIncPick());
 }
 function removeFromIncident(ids){
-  fetch('/api/incidents').then(r=>r.json()).then(d=>{
+  fetch('/api/incidents?compact=1').then(r=>r.json()).then(d=>{
     const list=d.incidents||[], byInc={};
     for(const id of ids){
       let iid=null; const n=(raw.nodes||[]).find(x=>x.id===id); if(n&&n.incident) iid=n.incident;

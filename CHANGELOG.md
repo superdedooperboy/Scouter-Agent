@@ -19,10 +19,17 @@ same amount of data went from 1,666 MB to 156 MB, and the rewriting is gone. Not
 - **Investigations moved to a small database** (`incidents.db`). All of them were kept in memory and written again every
   few seconds. Now only a case that changes is written, and closed cases are read when you open them. Your cases are
   taken over at the first start, and the old `incidents.json` stays as it was.
+- **The Alerts page no longer reloads every alert every three seconds.** With 95,000 stored alerts, an open page could
+  push the agent past 3 GB. The page now asks for the open alerts, reads the closed ones when a view needs them, and
+  loads the evidence of a closed alert when you open it. It never has two of these requests running. With 93,866 alerts
+  and the page open, the agent stayed under 190 MB. Reload any Scouter tab you had open before the update.
 - **The list of known files** takes 16 bytes for each file instead of about 390.
 - **The background service starts from compiled code.** It compiles itself once, then restarts in place.
 - **The VirusTotal cache** is saved every five minutes instead of after every answer.
 - **Fixed:** An investigation you reopened after more than a week was deleted moments later.
+- **Fixed:** A closed alert without a triage record of its own could show as open on the Alerts page. It now stays closed
+  there, as in the counters. If it fires again, it opens again. The Threat Intelligence page counted those alerts as
+  attacker activity even when they were closed as benign, so its numbers can drop.
 
 ### Changed (both agents)
 

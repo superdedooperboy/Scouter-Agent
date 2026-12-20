@@ -45,6 +45,7 @@ import atexit
 import bisect
 import calendar
 import collections
+import contextlib
 import csv
 import ctypes
 import fcntl
@@ -4974,6 +4975,54 @@ def start_compiled(notes=()):
 COMPILED_START = ("import sys; sys.argv = sys.argv[1:]; sys._scouter_compiled = True; "
                   "sys.path[0] = sys.argv[0].rpartition('/')[0]; import runpy; "
                   "runpy.run_module('agent', run_name='__main__', alter_sys=True)")
+
+# Building the whole alert archive takes seconds and, all at once, hundreds of MB. Only one answer is built at a time.
+ALERTS_GATE = threading.Lock()
+
+
+def overlaid_alerts(alerts, triage=None, suppressions=None):
+    """Each stored alert with its state as of now. triage.json is authoritative and matches restart-stable signatures, so
+    an alert whose process came back with a new pid inherits the closed or investigating state. Suppressed alerts are
+    tagged, not dropped, so the console can still show them."""
+    for a in alerts:
+        if triage:
+            eff = triage.effective(a.get("node_id"), a.get("type"), a.get("detail"), techniques_of(a.get("reasons")))
+            # With no record of its own, an alert stored as closed stays closed, as in the counters and on the mesh. One
+            # that fires again, or is opened again, is stored as open.
+            if eff.get("status", "open") != "open" or a.get("triage_status") != "closed":
+                a["triage_status"] = eff.get("status", "open")
+                a["triage_substatus"] = eff.get("substatus")
+                a["triage_note"] = eff.get("note")
+        hits = suppressions.match(a) if suppressions else None
+        if hits:
+            for s in hits:
+                suppressions.note_hit(s["id"], a)
+            a["suppressed"] = True
+            a["base_severity"] = a.get("severity")
+            a["suppression"] = [{"id": s["id"], "name": s.get("name") or s["id"]} for s in hits]
+        yield a
+
+
+def packed_alerts(alerts, brief=False):
+    """{"ok": true, "alerts": […]} as gzip, built one alert at a time: (the pieces, how many alerts, size unpacked).
+    `brief` leaves out the evidence of closed alerts; /api/alerts?id= has it."""
+    pack, out, count, size = zlib.compressobj(1, zlib.DEFLATED, 31), [], 0, 0
+
+    def add(text):
+        nonlocal size
+        raw = text.encode("utf-8")
+        size += len(raw)
+        piece = pack.compress(raw)
+        if piece:
+            out.append(piece)
+    add('{"ok": true, "alerts": [')
+    for a in alerts:
+        if brief and a.get("triage_status") == "closed":
+            a.pop("detail", None)
+        add((", " if count else "") + json.dumps(a))
+        count += 1
+    add("]")
+    return pack, out, count, size
 # <<< lean stores
 
 
@@ -28267,10 +28316,18 @@ class HistoryDB:
                     pass
 
     def recent_alerts(self, limit=2000, open_only=False, include_ids=None):
+        try:
+            return list(self.each_alert(limit, open_only, include_ids))
+        except Exception:  # noqa: BLE001
+            return []
+
+    def each_alert(self, limit=2000, open_only=False, include_ids=None, only=None):
+        """Stored alerts, newest first, read one at a time: all of them with their evidence can take hundreds of MB.
+        `only` is one alert's id."""
         # limit=None -> uncapped (the DB is bounded by its size cap, not a row count, so nothing is hidden);
         # open_only -> non-closed alerts only, all the per-poll left-pane severity counts need.
         if not self.enabled:
-            return []
+            return
         ro = None
         try:
             ro = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
@@ -28287,6 +28344,8 @@ class HistoryDB:
                     where = ("WHERE (triage_status IS NOT 'closed' OR node_id IN (%s)) "
                              % ",".join("?" * len(keep)))
                     args = keep
+            if only is not None:
+                where, args = "WHERE node_id=? ", [str(only)]
             sql = ("SELECT node_id,type,label,severity,score,reasons,detail,triage_status,"
                    "triage_substatus,triage_note,first_seen,last_seen,times_seen FROM alerts "
                    + where
@@ -28295,8 +28354,7 @@ class HistoryDB:
             if limit is not None:
                 args = args + [int(limit)]
             cur = ro.execute(sql, tuple(args))
-            out = []
-            for r in cur.fetchall():
+            for r in cur:
                 d = dict(r)
                 try:
                     d["reasons"] = json.loads(d.get("reasons") or "[]")
@@ -28307,10 +28365,7 @@ class HistoryDB:
                 except ValueError:
                     d["detail"] = {}
                 d["headline"] = alert_headline(d.get("type"), d.get("label"), d["reasons"], d["detail"])
-                out.append(d)
-            return out
-        except Exception:  # noqa: BLE001
-            return []
+                yield d
         finally:
             if ro:
                 ro.close()
@@ -40571,25 +40626,28 @@ def make_handler(cache):
     # ---- Threat Intelligence tab (the shared "threat intel" block does the work) ----
     _ti_cache = {}
 
-    def _ti_alerts(days=None):
-        """Stored alerts with their live triage state, as /api/alerts shows them; cached 30 s."""
+    def _ti_each():
+        """Stored alerts with their live triage state, one at a time."""
+        return overlaid_alerts(cache.history.each_alert(limit=None) if cache.history else (), cache.triage)
+
+    def _ti_window(days):
+        """(alerts in the window, the techniques they show); kept 30 s."""
         now = time.time()
-        hit = _ti_cache.get("alerts")
+        hit = _ti_cache.get(days)
         if hit and now - hit[0] < 30:
-            alerts = hit[1]
-        else:
-            alerts = cache.history.recent_alerts(limit=None) if cache.history else []
-            if cache.triage:
-                for a in alerts:
-                    try:
-                        eff = cache.triage.effective(a.get("node_id"), a.get("type"), a.get("detail"),
-                                                     techniques_of(a.get("reasons")))
-                    except Exception:  # noqa: BLE001
-                        continue
-                    a["triage_status"] = eff.get("status", "open")
-                    a["triage_substatus"] = eff.get("substatus")
-            _ti_cache["alerts"] = (now, alerts)
-        return alerts if days is None else ti_alert_window(alerts, days, now)
+            return hit[1:]
+        count = 0
+
+        def within():
+            nonlocal count
+            for a in _ti_each():
+                if ti_alert_window((a,), days, now):
+                    count += 1
+                    yield a
+        with ALERTS_GATE:
+            obs = ti_observed_techniques(within())
+        _ti_cache[days] = (now, count, obs)
+        return count, obs
 
     def _ti_days(q, default=30, allowed=TI_WINDOWS):
         try:
@@ -40624,8 +40682,7 @@ def make_handler(cache):
         if not att:
             return {"available": False}
         groups, names, cov, tac = att
-        win = _ti_alerts(days)
-        obs = ti_observed_techniques(win)
+        count, obs = _ti_window(days)
         if one:
             gid = (q.get("id") or [""])[0]
             g = next((x for x in groups if x.get("id") == gid), None)
@@ -40634,7 +40691,7 @@ def make_handler(cache):
             r = ti_group_readiness(g, cov, obs, names)
             r.update({"available": True, "days": days, "tactic_names": tac})
             return r
-        return {"available": True, "days": days, "windows": list(TI_WINDOWS), "alerts": len(win),
+        return {"available": True, "days": days, "windows": list(TI_WINDOWS), "alerts": count,
                 "observed": sorted(({"id": t, "name": names.get(t) or t, "alerts": o["alerts"], "ids": o["ids"]}
                                     for t, o in obs.items()), key=lambda x: (-x["alerts"], x["id"])),
                 "groups": ti_adversary_overlap(groups, obs, cov, names), "group_count": len(groups),
@@ -40888,6 +40945,22 @@ def make_handler(cache):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_packed(self, pack, pieces, size, end):
+            """Send what packed_alerts made: as it is to a browser, unpacked piece by piece to anything else."""
+            end = end.encode("utf-8")
+            pieces = pieces + [pack.compress(end), pack.flush()]
+            small = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if small:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(sum(map(len, pieces)) if small else size + len(end)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            unpack = zlib.decompressobj(31)
+            for piece in pieces:
+                self.wfile.write(piece if small else unpack.decompress(piece))
+
         def _ioc_status(self):
             """IOC feed status with VirusTotal prepended as the first 'feed' row."""
             enr = cache.enrich
@@ -40996,56 +41069,36 @@ def make_handler(cache):
                 except Exception as e:  # noqa: BLE001
                     self._send_json({"error": str(e)}, status=500)
             elif path == "/api/alerts":
-                # Uncapped, so no closed alert is ever dropped off the end of the list (the alerts table
-                # is bounded by _enforce_cap, not a row count). Default returns only non-closed alerts
-                # (all the every-poll left-pane severity counts need); ?all=1 returns the full archive
-                # incl. closed, which the UI fetches only for views that show closed alerts (Alerts /
-                # Incidents tabs, command palette) so the poll payload stays lean as the DB grows.
-                full = "all=1" in self.path
+                # Uncapped, so no closed alert is ever silently dropped from view. The default is the alerts that aren't
+                # closed, which is all the console polls for. ?all=1 adds the closed ones; with &brief=1 those come
+                # without their evidence, and ?id= answers with one complete alert. The mesh relay adds &limit=N.
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                try:                                   # optional ?limit=N (the mesh relay bounds its copy)
+                full, one = "all=1" in self.path, (q.get("id") or [None])[0]
+                try:
                     lim = int(q["limit"][0]) if q.get("limit") else None
                 except (ValueError, TypeError):
                     lim = None
-                alerts = (cache.history.recent_alerts(
+                stored = (cache.history.each_alert(
                               limit=lim, open_only=not full,
-                              include_ids=(cache.triage.non_closed_ids() if cache.triage else None))
-                          if cache.history else [])
-                # triage.json is authoritative and matches restart-stable signatures, so a stored
-                # alert whose process came back with a new pid inherits the prior closed/investigating
-                # state instead of showing as a fresh open alert.
-                if cache.triage and alerts:
-                    for a in alerts:
-                        eff = cache.triage.effective(a.get("node_id"), a.get("type"), a.get("detail"),
-                                                     techniques_of(a.get("reasons")))
-                        a["triage_status"] = eff.get("status", "open")
-                        a["triage_substatus"] = eff.get("substatus")
-                        a["triage_note"] = eff.get("note")
-                sup = cache.suppressions
-                if sup and alerts:
-                    # Suppressions also apply to HISTORICAL/inactive alerts (e.g. a short-lived
-                    # daemon like contactsd whose flagged instances have already exited). We TAG
-                    # matches (rather than drop them) so the UI hides them from the active queue by
-                    # default but can still reveal them via "Show suppressed" for review / undo.
-                    for a in alerts:
-                        hits = sup.match(a)
-                        if hits:
-                            for s in hits:
-                                sup.note_hit(s["id"], a)
-                            a["suppressed"] = True
-                            a["base_severity"] = a.get("severity")
-                            a["suppression"] = [{"id": s["id"], "name": s.get("name") or s["id"]}
-                                                for s in hits]
-                # Say how much of the archive this response actually is. The local UI asks uncapped
-                # and these agree; the mesh relay forces a limit, and without this the console would
-                # count the rows it received and report them as the host's totals.
-                resp = {"ok": True, "alerts": alerts}
-                if cache.history:
+                              include_ids=(cache.triage.non_closed_ids() if cache.triage else None), only=one)
+                          if cache.history else (a for a in ()))
+                try:
+                    with ALERTS_GATE if full and lim is None and one is None else contextlib.nullcontext():
+                        with contextlib.closing(stored):
+                            pack, pieces, count, size = packed_alerts(
+                                overlaid_alerts(stored, cache.triage, cache.suppressions), brief=bool(q.get("brief")))
+                except Exception as e:  # noqa: BLE001 - the console keeps the list it has
+                    self._send_json({"ok": False, "error": str(e)[:200]}, status=500)
+                    return
+                # Say how much of the archive this is: with a limit, the console would otherwise count the rows it
+                # received and report them as the host's totals.
+                end = {}
+                if cache.history and one is None:
                     tot = cache.history.alert_counts(open_only=not full)
-                    resp["total"] = tot["total"]
-                    resp["closed_total"] = tot["closed"]
-                    resp["truncated"] = bool(lim is not None and tot["total"] > len(alerts))
-                self._send_json(resp)
+                    end = {"total": tot["total"], "closed_total": tot["closed"],
+                           "truncated": bool(lim is not None and tot["total"] > count)}
+                self._send_packed(pack, pieces, size, "".join(", %s: %s" % (json.dumps(k), json.dumps(v))
+                                                              for k, v in end.items()) + "}")
             elif path == "/api/vt-queue":
                 enr = cache.enrich
                 self._send_json(enr.vt.queue_view() if enr else {"enabled": False})
@@ -41411,7 +41464,8 @@ def make_handler(cache):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 self._send_json(_ti_adversary(q, _ti_days(q), one=(path == "/api/ti-group")))
             elif path == "/api/ti-sightings":
-                d = ti_sightings(_ti_alerts(None))
+                with ALERTS_GATE:
+                    d = ti_sightings(_ti_each())
                 ioc = getattr(cache.enrich, "ioc", None) if cache.enrich else None
                 st = ioc.status() if ioc else {"enabled": False, "feeds": []}
                 d["ioc_enabled"] = bool(st.get("enabled"))

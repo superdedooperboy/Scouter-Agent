@@ -331,6 +331,142 @@ class Cases(unittest.TestCase):
         self.assertEqual([c["members"] for c in s.list(open_only=True)], [["c", "d"]])
 
 
+class AlertArchive(unittest.TestCase):
+    """A host can hold 100,000 alerts. The console polls for them, so an answer must be small and never pile up."""
+
+    def setUp(self):
+        self.dir = folder(self)
+        with mock.patch.object(agent.threading, "Thread"):
+            self.h = agent.HistoryDB(path=os.path.join(self.dir, "h.db"))
+        self.addCleanup(self.h.conn.close)
+        self.tri = agent.TriageStore(path=os.path.join(self.dir, "t.json"))
+        self.add(*[("c%d" % i, "closed", i) for i in range(5)], ("o1", "open", 90), ("i1", "closed", 91), ("x1", "open", 92))
+        self.tri.set("i1", "investigating")
+        self.tri.set("x1", "closed", "Benign")
+
+    def add(self, *rows):
+        with self.h.conn:
+            self.h.conn.executemany(
+                "INSERT INTO alerts(node_id,type,label,severity,score,reasons,detail,triage_status,first_seen,last_seen,"
+                "times_seen) VALUES(?,'process',?,'low',5,?,?,?,1,?,1)",
+                [(i, "L" + i, json.dumps([{"text": "é " + i, "mitre": "T1059"}]), json.dumps({"exe": "/x/" + i, "big": "y" * 500}),
+                  state, at) for i, state, at in rows])
+
+    def ask(self, path, **headers):
+        cache = mock.Mock(history=self.h, triage=self.tri, suppressions=None, mesh_write_token="", console_auth=None)
+        cls = agent.make_handler(cache)
+        hd = cls.__new__(cls)
+        sent = {}
+        hd.path, hd.headers, hd.wfile, hd._mesh_write = path, headers, io.BytesIO(), False
+        hd._host_ok = hd._may_get = lambda *_a: True
+        hd._moved = lambda *_a: False
+        hd.send_response = lambda code, *_a: sent.update(code=code)
+        hd.send_header = lambda k, v: sent.update({k: v})
+        hd.end_headers = lambda: None
+        hd.do_GET()
+        body = hd.wfile.getvalue()
+        self.assertEqual(int(sent["Content-Length"]), len(body))
+        if sent.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        return sent, json.loads(body)
+
+    def test_every_alert_comes_with_its_state_as_of_now(self):
+        _, got = self.ask("/api/alerts?all=1")
+        state = {a["node_id"]: a["triage_status"] for a in got["alerts"]}
+        self.assertEqual(state, dict({"c%d" % i: "closed" for i in range(5)}, o1="open", i1="investigating", x1="closed"))
+        self.assertEqual([a["node_id"] for a in got["alerts"]][:3], ["x1", "i1", "o1"])
+        self.assertTrue(all(a["detail"]["exe"] == "/x/" + a["node_id"] and a["headline"] for a in got["alerts"]))
+        self.assertEqual((got["total"], got["truncated"]), (8, False))
+
+    def test_brief_leaves_out_only_the_evidence_of_closed_alerts(self):
+        _, whole = self.ask("/api/alerts?all=1")
+        _, brief = self.ask("/api/alerts?all=1&brief=1")
+        for a, b in zip(whole["alerts"], brief["alerts"]):
+            self.assertEqual("detail" in b, a["triage_status"] != "closed")
+            self.assertEqual({k: v for k, v in a.items() if k != "detail"}, {k: v for k, v in b.items() if k != "detail"})
+
+    def test_the_poll_the_limit_and_one_alert(self):
+        self.assertEqual({a["node_id"] for a in self.ask("/api/alerts")[1]["alerts"]}, {"o1", "i1", "x1"})
+        _, got = self.ask("/api/alerts?all=1&limit=2")
+        self.assertEqual((len(got["alerts"]), got["total"], got["truncated"]), (2, 8, True))
+        _, got = self.ask("/api/alerts?id=c3")
+        self.assertEqual([(a["node_id"], a["triage_status"], a["detail"]["exe"]) for a in got["alerts"]], [("c3", "closed", "/x/c3")])
+        self.assertEqual(self.ask("/api/alerts?id=c3%27%20OR%201=1")[1]["alerts"], [])
+
+    def test_packed_for_a_browser_and_plain_for_anything_else(self):
+        sent, a = self.ask("/api/alerts?all=1", **{"Accept-Encoding": "gzip, deflate, br"})
+        self.assertEqual(sent["Content-Encoding"], "gzip")
+        sent, b = self.ask("/api/alerts?all=1")
+        self.assertNotIn("Content-Encoding", sent)
+        self.assertEqual(a, b)
+
+    def test_a_closed_alert_that_fires_again_is_open(self):
+        with self.h.conn:
+            self.h.conn.execute("UPDATE alerts SET triage_status='open' WHERE node_id='c1'")
+        self.assertIn("c1", {a["node_id"] for a in self.ask("/api/alerts")[1]["alerts"]})
+
+    def test_a_broken_database_is_an_error_not_an_empty_list(self):
+        with mock.patch.object(agent.sqlite3, "connect", side_effect=sqlite3.OperationalError("locked")):
+            sent, got = self.ask("/api/alerts?all=1")
+            self.assertEqual((sent["code"], got["ok"]), (500, False))
+            self.assertEqual(self.h.recent_alerts(), [])
+        self.assertTrue(agent.ALERTS_GATE.acquire(blocking=False))
+        agent.ALERTS_GATE.release()
+
+    def test_a_large_archive_is_not_held_in_memory(self):
+        self.add(*[("n%d" % i, "closed", 100 + i) for i in range(20000)])
+        tracemalloc.start()
+        try:
+            _, _, count, size = agent.packed_alerts(agent.overlaid_alerts(self.h.each_alert(limit=None), self.tri), brief=False)
+            self.assertEqual(count, 20008)
+            self.assertLess(tracemalloc.get_traced_memory()[1], size / 5)
+        finally:
+            tracemalloc.stop()
+
+    def test_the_page_asks_for_one_answer_at_a_time(self):
+        page = read(os.path.join(AGENT_DIR, "index.html"))
+        self.assertEqual(page.count("fetch('/api/alerts"), 2)          # the poll, and one alert
+        self.assertNotIn("fetch('/api/alerts?all=1')", page)
+        self.assertIn("if(alertsBusy){ alertsAgain=alertsAgain||full; return; }", page)
+
+    def test_the_page_puts_new_answers_into_the_archive(self):
+        jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        engine = jsc if os.path.exists(jsc) else shutil.which("node")
+        if not engine:
+            self.skipTest("no JavaScript engine")
+        page = read(os.path.join(AGENT_DIR, "index.html"))
+        code = page[page.index("let alertsBusy=false"):page.index("function timeAgo(sec){")]
+        sup = page[page.index("function suppressOpenFromAlert("):page.index("function suppressOpenManage(")]
+        js = """var histAlerts=[], histIndex=new Map(), asked=[], waiting=[], currentTab='alerts', showClosed=false, pendingAlertOpen=null;
+var R=new Map(), shown=0, el={style:{}}, document={hidden:false, getElementById:()=>el}, suppressState={};
+var updateSevCounts=()=>{}, renderAlerts=()=>{shown++;}, triageSelectOpen=()=>false, selectAlert=()=>{};
+var wantsFullAlerts=()=>currentTab==='alerts', suppressFields=f=>Object.keys(f.detail), suppressLoad=()=>{}, suppressRender=()=>{};
+var suppressNodeFor=id=>histIndex.get(id);
+var fetch=u=>{ asked.push(u); return new Promise(r=>waiting.push(v=>r({json:()=>v}))); };
+var A=(id,st,d)=>Object.assign({node_id:id,triage_status:st,last_seen:1}, d?{detail:{exe:id}}:{});
+var tick=async()=>{ for(let i=0;i<12;i++) await null; }, answer=async l=>{ waiting.shift()({ok:true,alerts:l}); await tick(); };
+""" + code + sup + """
+(async()=>{ var out={};
+fetchHistAlerts(); fetchHistAlerts(); fetchHistAlerts(); out.first=asked.slice();
+await answer([A('a','closed'),A('b','open',1),A('c','closed')]); out.again=asked.length-1; if(waiting.length) await answer([A('a','closed'),A('b','open',1),A('c','closed')]);
+asked=[]; fetchHistAlerts(); out.poll=asked.slice(); await answer([A('d','open',1)]);
+out.state=histAlerts.map(a=>a.node_id+':'+a.triage_status).sort(); out.stale=alertsStale;
+asked=[]; suppressOpenFromAlert('a'); out.one=asked.slice(); out.before=el.style.display||''; await answer([A('a','closed',1)]); out.open=el.style.display; out.fields=suppressState.ctx.fields;
+asked=[]; needAlert('a'); out.none=asked.length; document.hidden=true; alertsFullAt=1; fetchHistAlerts(); out.hidden=asked.slice();
+(typeof print==='function'?print:console.log)(JSON.stringify(out)); })();"""
+        path = os.path.join(self.dir, "t.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(js)
+        p = subprocess.run([engine, path], capture_output=True, text=True, timeout=60)
+        out = json.loads(p.stdout.strip() or p.stderr)
+        self.assertEqual(out["first"], ["/api/alerts?all=1&brief=1"])
+        self.assertLessEqual(out["again"], 1)                         # however often it was asked meanwhile
+        self.assertEqual(out["poll"], ["/api/alerts"])
+        self.assertEqual((out["state"], out["stale"]), (["a:closed", "b:closed", "c:closed", "d:open"], True))
+        self.assertEqual((out["one"], out["before"], out["open"], out["fields"]), (["/api/alerts?id=a"], "", "flex", ["exe"]))
+        self.assertEqual((out["none"], out["hidden"]), (0, ["/api/alerts"]))
+
+
 class VirusTotalCache(unittest.TestCase):
     def test_it_is_saved_every_few_minutes_not_after_each_answer(self):
         d = folder(self)
@@ -356,7 +492,7 @@ class StartFromCompiledCode(unittest.TestCase):
         self.dir = os.path.join(folder(self), "a folder")
         os.mkdir(self.dir)
         src = read(os.path.join(AGENT_DIR, "agent.py"))
-        block = src[src.index("def start_compiled("):src.index("# <<< lean stores")]
+        block = src[src.index("def start_compiled("):src.index("# Building the whole alert archive")]
         self.text = ("import importlib.util, json, marshal, os, py_compile, stat, struct, sys\nV = 1\n" + block + "\nprint('start', os.getpid())\n"
                      "if __name__ == '__main__':\n    notes = start_compiled(['early'])\n    print(notes)\n    print(json.dumps([V, sys.argv, __file__, os.getpid(), "
                      "getattr(sys, '_scouter_compiled', False), sys.flags.isolated, sys.path[0]]))\n")

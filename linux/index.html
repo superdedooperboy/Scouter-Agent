@@ -2207,7 +2207,7 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;'
 // attribute-escaped. esc() alone is not enough there: the browser decodes &#39; back to ' before the
 // handler's JavaScript runs, so a quote in host data (a path, a command line) would end the string.
 function jsq(s){ return esc(JSON.stringify(String(s==null?'':s))); }
-let lastDetailSig=null;
+let lastDetailSig=null, shownAlert=null;
 function detailSig(id){
   const liveN=id?R.get(id):null;
   if(liveN){ const d=liveN.data||{}, det=d.detail||{}, tr=triageOf(liveN), vt=det.vt||{};
@@ -2216,7 +2216,7 @@ function detailSig(id){
   const a=(histAlerts||[]).find(x=>x.node_id===id);
   if(!a) return 'none';
   return JSON.stringify([a.severity, a.score, !!a.suppressed, a.triage_status, a.triage_substatus,
-    a.triage_note, (a.reasons||[]).length, a.last_seen]);
+    a.triage_note, (a.reasons||[]).length, a.last_seen, !!a.detail]);
 }
 function refreshDetail(id){
   if(detailSig(id)===lastDetailSig) return;   // unchanged — leave the pane (and its expanded UI) alone
@@ -2251,6 +2251,8 @@ function incidentCapture(id){
 function renderDetail(id){
   autoExpandRight(id);           // if a new node/alert was just selected, un-collapse the right pane
   lastDetailSig=detailSig(id);   // sync the sig so poll refreshes skip until the content changes
+  shownAlert=id; let loadingEvidence=false;
+  const whenLoaded=()=>{ if(shownAlert===id && !triageSelectOpen()) renderDetail(id); };
   const host=document.getElementById('detail');
   // Source from a live snapshot node, or fall back to a historical alert (node no longer live).
   const liveN=id?R.get(id):null;
@@ -2266,10 +2268,12 @@ function renderDetail(id){
     // Last resort: the snapshot an investigation kept when this alert joined it. A case outlives its
     // evidence, so without this a member of an older case opens onto nothing at all.
     const cap=a?null:incidentCapture(id);
+    if(id && !a) needAlert(id, whenLoaded);              // newer than the list this page has
     if(!a && !cap){
       host.innerHTML=(id&&incMetaPending(id))?'<div class="empty">Loading captured evidence…</div>':'<div class="empty">Click a node to inspect it.</div>';
       return;
     }
+    if(a && !a.detail) loadingEvidence=needAlert(id, whenLoaded);
     const src=a||cap;
     n={type:src.type,sev:src.severity,label:src.label,score:src.score,
        headline:headlineOf(src.headline, src.label, src.detail)};
@@ -2279,6 +2283,7 @@ function renderDetail(id){
   }
   let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.headline||n.label)}">${esc(n.headline||n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert(${jsq(id)})">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
             ${(n.headline&&n.headline!==n.label)?`<div class="dsubj" title="${esc(n.label)}">${esc(n.label)}</div>`:''}<div class="dtype">${esc(n.type)} · score ${n.score}${historical?` · <span style="color:var(--muted)">${fromCase?'from the investigation record':'historical'} · last seen ${esc(timeAgo(lastSeen))}</span>`:''}</div>`;
+  if(loadingEvidence) html+='<div class="hint" style="margin:4px 0">Loading the evidence…</div>';
   if(fromCase) html+='<div class="hint" style="margin:4px 0">\ud83d\uddc2 This alert is no longer live and has aged out of the alert store. '+
     'Shown from the snapshot the investigation kept when it was added.</div>';
   if(det.vuln_context){
@@ -2908,18 +2913,52 @@ function triageSelectOpen(){
   const a=document.activeElement;
   return !!(a && a.tagName==='SELECT' && a.classList && a.classList.contains('trsel'));
 }
-function toggleClosed(cb){ showClosed=cb.checked; alertShowN=100; renderAlerts(); }
+function toggleClosed(cb){ showClosed=cb.checked; alertShowN=100; renderAlerts(); if(showClosed) fetchHistAlerts(30000); }
 function wantsFullAlerts(){   // views that display CLOSED alerts need the full archive, not just the open set
   const ob=document.getElementById('obModal');
   return currentTab==='alerts' || currentTab==='incidents' || (ob && ob.style.display==='flex');
 }
-function fetchHistAlerts(){
-  // Poll cheaply (open alerts only — all the left-pane severity counts need); pull the full archive
-  // incl. closed only for the views that show it, so cost doesn't grow with the closed backlog.
-  fetch('/api/alerts'+(wantsFullAlerts()?'?all=1':'')).then(r=>r.json()).then(res=>{ histAlerts=(res&&res.alerts)||[]; histIndex=new Map(histAlerts.map(a=>[a.node_id,a]));
+let alertsBusy=false, alertsAgain=false, alertsFullAt=0, alertsStale=true;
+const alertAsk=new Map();             // node_id -> when its evidence was asked for
+function takeAlerts(list, full){
+  const now=new Map(list.map(a=>[a.node_id,a]));
+  if(full){
+    for(const a of list){ const had=histIndex.get(a.node_id); if(!a.detail && had && had.detail && had.last_seen===a.last_seen) a.detail=had.detail; }
+    histAlerts=list; alertsFullAt=Date.now(); alertsStale=false;
+  } else if(alertsFullAt){            // the alerts that aren't closed, put into the archive we already have
+    for(const a of histAlerts) if(!now.has(a.node_id) && a.triage_status!=='closed'){ a.triage_status='closed'; alertsStale=true; }
+    histAlerts=list.concat(histAlerts.filter(a=>!now.has(a.node_id)));
+  } else histAlerts=list;
+  histIndex=new Map(histAlerts.map(a=>[a.node_id,a]));
+}
+function fetchHistAlerts(maxAge){
+  // Poll for the alerts that aren't closed. The archive with the closed ones can be very large, so it is read only for the
+  // views that show it: when something in it changed, or when it is older than maxAge (5 minutes while polling).
+  // Never more than one request at a time: a slow answer must not pile up.
+  const age=Date.now()-alertsFullAt;
+  const full=wantsFullAlerts() && !document.hidden && ((alertsStale && age>120000) || age>(maxAge||300000));
+  if(alertsBusy){ alertsAgain=alertsAgain||full; return; }
+  alertsBusy=true;
+  fetch('/api/alerts'+(full?'?all=1&brief=1':'')).then(r=>r.json()).then(res=>{
+    if(!res||!res.alerts) return;
+    takeAlerts(res.alerts, full);
     updateSevCounts();
-    if(currentTab==='alerts' && !showClosed && !triageSelectOpen()) renderAlerts();   // closed list is historical — don't rebuild it every poll
-    if(pendingAlertOpen){ const _p=pendingAlertOpen; pendingAlertOpen=null; selectAlert(_p); } }).catch(()=>{});
+    if(currentTab==='alerts' && (full || !showClosed) && !triageSelectOpen()) renderAlerts();   // closed list is historical — don't rebuild it every poll
+    if(pendingAlertOpen){ const _p=pendingAlertOpen; pendingAlertOpen=null; selectAlert(_p); } }).catch(()=>{}).finally(()=>{
+      alertsBusy=false; if(alertsAgain){ alertsAgain=false; fetchHistAlerts(maxAge); } });
+}
+// Read one alert with its evidence, if this page doesn't have it: true when it was asked for, and `then` runs once it is
+// there. At most every 30 s for the same alert.
+function needAlert(id, then){
+  const a=histIndex.get(id); if(a && a.detail) return false;
+  if(!id || Date.now()-(alertAsk.get(id)||0)<30000) return false;
+  alertAsk.set(id, Date.now());
+  fetch('/api/alerts?id='+encodeURIComponent(id)).then(r=>r.json()).then(res=>{
+    const got=((res&&res.alerts)||[])[0]; if(!got) return;
+    const i=histAlerts.findIndex(x=>x.node_id===id); if(i<0) histAlerts.push(got); else histAlerts[i]=got;
+    histIndex.set(id, got); alertAsk.delete(id);
+    if(then) then(); }).catch(()=>{ alertAsk.delete(id); });
+  return true;
 }
 function timeAgo(sec){
   if(!sec) return ''; const s=Math.max(0,Math.floor(Date.now()/1000-sec));
@@ -3466,7 +3505,7 @@ function showTab(t){
   const zc=document.querySelector('.zoomctl'); if(zc) zc.style.display=t==='graph'?'':'none';
   if(t==='graph'){ rebuildView(); if(!graphFitted){ graphFitted=true; setTimeout(fitView,350); } }  // lazily render + fit on first view
   else { running=false; updateViewStatus(lastViewShown, lastViewTotal); }  // stop sim + hide chip off-graph
-  if(t==='alerts'){ alertShowN=100; renderAlerts(); fetchHistAlerts(); }   // refresh persisted alert states/counts
+  if(t==='alerts'){ alertShowN=100; renderAlerts(); fetchHistAlerts(30000); }   // refresh persisted alert states/counts
   if(t==='tree') renderTree();
   if(t==='hunt'){ openHunt(); aiHuntBarSync(); if(huntSelIdx!=null) renderHuntDetail(huntSelIdx); else renderDetailPlaceholder(); }
   if(t==='detections'){ detSel=null; openDetections(); detRulePlaceholder(); renderDetInsights(); }
@@ -3606,7 +3645,7 @@ function openIncidents(refresh){
   // the other, so the tab paints as soon as /api/incidents returns. The Incidents tab does NOT
   // auto-refresh — digging into a case stays put; the Refresh button passes refresh=1 to force a
   // fresh reconcile on the agent.
-  fetch('/api/alerts?all=1').then(r=>r.json()).then(res=>{ histAlerts=(res&&res.alerts)||[]; histIndex=new Map(histAlerts.map(a=>[a.node_id,a])); }).catch(()=>{});
+  fetchHistAlerts(30000);
   renderIncidents(refresh);
 }
 function renderIncidents(refresh){
@@ -4368,6 +4407,7 @@ function suppressNodeFor(id){
   return a?{type:a.type,label:a.label,detail:a.detail||{}}:null;
 }
 function suppressOpenFromAlert(id){
+  if(!R.get(id) && needAlert(id, ()=>suppressOpenFromAlert(id))) return;   // the suggestion is made from the evidence
   const full=suppressNodeFor(id);
   suppressState.ctx = full ? {type:full.type, label:full.label, fields:suppressFields(full)} : null;
   document.getElementById('suppressModal').style.display='flex';

@@ -74,6 +74,7 @@ technique or group, or running a scoped Hunt query for a history hit.
     item from the Alerts queue, the graph, the severity counts, and notifications — but the
     Tree keeps it untouched. Tick Show closed to review closed alerts (and re-open one by
     setting it back to *Investigating*).
+    The page loads a closed alert's evidence when you open it, so a history of 100,000 alerts stays light.
   - Per-alert action audit log. Each alert detail has a collapsible Action audit log
     (hidden by default) recording every status change and response action — manual *and* automated —
     each stamped in UTC to the millisecond, and (for automated actions) with the reasoning

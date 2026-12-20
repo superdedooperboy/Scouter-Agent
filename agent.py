@@ -20548,6 +20548,45 @@ class IncidentStore:
             bad.append("member_meta")
         return bad
 
+    @classmethod
+    def _clean(cls, rec):
+        """An empty field is treated as a missing one, which the store handles everywhere: a missing time never ages,
+        and a missing list is started when something is added."""
+        for k in cls._NUMS + cls._IDS + ("notes", "events", "member_meta", "member_labels", "types", "techniques",
+                                         "indicators"):
+            if k in rec and rec[k] is None:
+                del rec[k]
+        return rec
+
+    @classmethod
+    def _row(cls, body):
+        """A case as the database has it: (record, []) or (None, the fields at fault)."""
+        try:
+            rec = json.loads(body)
+        except (ValueError, TypeError, RecursionError):
+            return None, ["record"]
+        why = cls._problems(rec)
+        return (None, why) if why else (cls._clean(rec), [])
+
+    @staticmethod
+    def _reopened_at(rec):
+        """When the case was last set to open or investigating, from its activity log; None if never."""
+        at = [e.get("ts") for e in rec.get("events") or [] if isinstance(e, dict) and e.get("kind") == "status"
+              and str(e.get("detail") or "").startswith(("Status → open", "Status → investigating"))
+              and type(e.get("ts")) in (int, float)]
+        return max(at) if at else None
+
+    def _keep_reopened(self, rec):
+        """An older version records a reopen in the log without refreshing last_seen; without this, the next reconcile
+        would drop a case reopened there after a week as abandoned."""
+        at = self._reopened_at(rec)
+        if rec.get("status") in ("open", "investigating") and at and at > (rec.get("last_seen") or 0):
+            rec["last_seen"] = at
+
+    def _note_skipped(self, iid, where, why):
+        if not any(s["id"] == iid and s["where"] == where for s in self.skipped):
+            self.skipped.append({"id": iid, "where": where, "fields": why[:8]})
+
     def _load(self):
         for again in (False, True):
             try:
@@ -20555,14 +20594,13 @@ class IncidentStore:
                 self._import_json()
                 rows = self.db.execute("SELECT id, body FROM cases ORDER BY rowid").fetchall()
                 for iid, body in rows:
-                    try:
-                        rec = json.loads(body)
-                        why = self._problems(rec)
-                    except (ValueError, RecursionError):
-                        rec, why = None, ["record"]
+                    rec, why = self._row(body)
                     if why:                            # left in the database as it is, and never written over
-                        self.skipped.append({"id": iid, "where": "database", "fields": why[:8]})
-                        n = rec.get("case_no") if isinstance(rec, dict) else None
+                        self._note_skipped(iid, "database", why)
+                        try:
+                            n = json.loads(body).get("case_no")
+                        except (ValueError, TypeError, AttributeError, RecursionError):
+                            n = None
                         if type(n) is int:
                             self._next_case = max(self._next_case, 1 + n)
                         continue
@@ -20625,7 +20663,7 @@ class IncidentStore:
             return
         # Imported by a build that kept no copies: what is here came from this very file.
         backfill = done.get("json") == mark
-        skipped = []
+        skipped, waiting = [], False
         with self.db:
             numbers = {}                                   # case number -> the case that has it
             for iid, body in self.db.execute("SELECT id, body FROM cases"):
@@ -20640,7 +20678,7 @@ class IncidentStore:
                 if why:
                     skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": why[:8]})
                     continue
-                rec = dict(rec, id=iid)
+                rec = self._clean(dict(rec, id=iid))
                 digest = self._digest(rec)
                 row = self.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()
                 base = json.loads(row[0]) if row else None
@@ -20648,10 +20686,25 @@ class IncidentStore:
                     continue                               # the older version didn't change it
                 have = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
                 if have and not (backfill and base is None):
-                    cur = json.loads(have[0])
+                    cur, why = self._row(have[0])
+                    if why:
+                        # This version's copy can't be read: both stay as they are, the older version's change waits
+                        # (its copy isn't updated), and the import runs again at the next start.
+                        skipped.append({"id": iid, "where": "database", "fields": why[:8]})
+                        waiting = True
+                        continue
                     cur["member_meta"] = self._evidence(iid)
-                    self._write(iid, self._merge(cur, rec, base), cur["member_meta"])
+                    try:
+                        merged = self._merge(cur, rec, base)
+                    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+                        skipped.append({"id": iid, "where": os.path.basename(self.path), "fields": [str(e)[:80]]})
+                        waiting = True
+                        continue
+                    if merged.get("status") == rec.get("status") != cur.get("status"):
+                        self._keep_reopened(merged)        # the older version reopened it
+                    self._write(iid, merged, cur["member_meta"])
                 elif not have:                             # new, or removed here while the older version kept it
+                    self._keep_reopened(rec)
                     n = rec.get("case_no")
                     if n and numbers.get(n, iid) != iid:
                         fresh = max([self._next_case, 1 + max(numbers)])
@@ -20664,8 +20717,9 @@ class IncidentStore:
                 base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
                 base["digest"] = digest
                 self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
+            if not waiting:                                # else read again next time, until every change is in
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('skipped', ?)", (json.dumps(skipped),))
         self.skipped = skipped
         if skipped:
@@ -20745,8 +20799,8 @@ class IncidentStore:
         """A case from the database, or None if it can't be read."""
         try:
             row = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
-            rec = json.loads(row[0])
-            if self._problems(rec):
+            rec, why = self._row(row[0])
+            if why:
                 return None
             rec["member_meta"] = self._evidence(iid) if evidence else {}
             return rec
@@ -21045,7 +21099,8 @@ class IncidentStore:
             for iid in list(self.data):
                 r = self.data[iid]
                 keep = r.get("manual") or r.get("manual_members") or r.get("notes")
-                if not keep and r.get("status", "open") == "open" and r.get("last_seen", now) < now - 7 * 86400:
+                seen = r.get("last_seen")
+                if not keep and r.get("status", "open") == "open" and type(seen) in (int, float) and seen < now - 7 * 86400:
                     del self.data[iid]
                     self._stored.pop(iid, None)
                     self._dirty.discard(iid)

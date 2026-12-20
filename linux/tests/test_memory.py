@@ -472,6 +472,180 @@ class Cases(unittest.TestCase):
         self.assertFalse([e for e in s.get("x1").get("events") or [] if e["kind"] == "conflict"])
         self.assertEqual(s.db.execute("SELECT COUNT(*) FROM legacy").fetchone()[0], 1)
 
+    def upgraded(self, *members_per_case):
+        """Cases made by this version, written to incidents.json as 1.18.3 had them at the upgrade, then taken over."""
+        s = self.store()
+        ids = [self.closed_case(s, *m) for m in members_per_case]
+        with open(self.path, "w") as f:
+            json.dump({i: dict(s.get(i), id=i) for i in ids}, f)
+        s.db.execute("DELETE FROM meta")
+        s.db.commit()
+        s.db.close()
+        self.store().db.close()
+        return ids
+
+    def test_a_case_that_cannot_be_merged_waits_for_its_change(self):
+        hurt, fine = self.upgraded(("a", "b"), ("c", "d"))
+        s = self.store()
+        body = s.db.execute("SELECT body FROM cases WHERE id=?", (hurt,)).fetchone()[0]
+        s.db.execute("UPDATE cases SET body='{not json' WHERE id=?", (hurt,))
+        s.db.commit()
+        s.db.close()
+        old = self.older()
+        old.add_note(hurt, "written in 1.18.3")
+        old._save(force=True)
+        with mock.patch("builtins.print"):
+            s = self.store()                                    # no exception, and the other case works
+        self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(hurt, "database")])
+        self.assertIsNotNone(s.add_note(fine, "still works"))
+        self.assertEqual(s.db.execute("SELECT body FROM cases WHERE id=?", (hurt,)).fetchone()[0], "{not json")
+        s.db.execute("UPDATE cases SET body=? WHERE id=?", (body, hurt))      # repaired
+        s.db.commit()
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            texts = [n["text"] for n in s.get(hurt)["notes"]]
+            self.assertEqual(texts.count("written in 1.18.3"), 1)
+            self.assertEqual(s.skipped, [])
+            self.assertEqual(s.get(fine)["notes"][-1]["text"], "still works")
+            s.db.close()
+
+    def test_a_case_without_a_time_is_kept(self):
+        now = int(time.time())
+        case = lambda **k: dict({"status": "open", "members": ["m", "n"], "size": 2, "severity": "low"}, **k)
+        self.legacy(gone=case(id="gone"), empty=case(id="empty", last_seen=None, created=None, ts=None),
+                    old=case(id="old", last_seen=now - 30 * 86400, created=now - 31 * 86400),
+                    new=case(id="new", last_seen=now, created=now))
+        s = self.store()
+        s.db.execute("INSERT INTO cases(id, closed, body) VALUES('row', 0, ?)", (json.dumps(case(last_seen=None)),))
+        s.db.commit()
+        s.db.close()
+        s = self.store()
+        self.assertEqual(s.skipped, [])
+        s.reconcile([])                                         # no error, and no case dropped for an assumed age
+        self.assertEqual(sorted(s.data), ["empty", "gone", "new", "row"])     # only the one known to be old
+        self.assertIsNotNone(s.add_note("empty", "x"))
+        s.reconcile([])
+        s.db.close()
+        s = self.store()
+        s.reconcile([])
+        self.assertEqual(sorted(s.data), ["empty", "gone", "new", "row"])
+
+    def test_a_case_reopened_by_the_older_version_stays(self):
+        week_and_a_half = time.time() - 10 * 86400
+        with mock.patch("time.time", return_value=week_and_a_half):
+            old = self.older()
+            old.reconcile([cluster("a", "b")])
+            iid = next(iter(old.data))
+            old.set_status(iid, "closed", "Benign")
+            old._save(force=True)
+        s = self.store()                                        # the upgrade
+        before = s.get(iid)
+        s.db.close()
+        old = self.older()                                      # back to 1.18.3, which reopens it today
+        old.set_status(iid, "open")
+        old._save(force=True)
+        s = self.store()
+        self.assertEqual(s.get(iid)["status"], "open")
+        s.reconcile([])                                         # an empty scan
+        s._save(force=True)
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            got = s.get(iid)
+            self.assertIsNotNone(got)
+            self.assertEqual((got["status"], got.get("case_no"), got["members"]),
+                             ("open", before.get("case_no"), before["members"]))
+            self.assertEqual(got["member_meta"], before["member_meta"])
+            s.reconcile([])
+            s.db.close()
+
+    def test_no_value_in_any_field_breaks_the_store(self):
+        """Every field of a manual and an automatic case, with values of every kind, from incidents.json, from the
+        database and through a merge after a downgrade. Nothing may raise, and a healthy case next to it stays usable."""
+        now = int(time.time())
+        manual = {"id": "v", "status": "open", "substatus": None, "note": "n", "title": "t", "created": now - 100,
+                  "last_seen": now - 50, "ts": now - 40, "case_no": 5, "severity": "high", "size": 2, "members": ["a", "b"],
+                  "manual": True, "manual_members": ["a"], "removed_members": [], "member_meta": {"a": {"label": "A"}},
+                  "member_labels": {"a": "A"}, "types": {"process": 1}, "techniques": ["T1059"],
+                  "indicators": [{"kind": "ip", "value": "1.2.3.4"}], "notes": [{"ts": 1, "text": "x"}],
+                  "events": [{"ts": 1, "kind": "status", "detail": "Status → open"}], "sig": "s-a",
+                  "severity_raised_at": now - 60}
+        auto = {k: v for k, v in manual.items() if k not in ("manual", "manual_members", "notes")}
+        healthy = dict(manual, id="h", case_no=6, manual_members=["c"], members=["c", "d"], sig="s-c")
+        values = [None, "", "x", -1, 1.5, True, [], {}, [None], [1], {"a": None}, [{"ts": "x", "text": None}], 10 ** 30]
+        cases = [(good, k, v) for good in (manual, auto) for k in list(manual) + ["extra"] for v in values]
+        cases += [(good, "body", "{not json") for good in (manual, auto)]
+        failed = []
+        for n, (good, field, value) in enumerate(cases):
+            for where in ("json", "database", "merge"):
+                d = os.path.join(self.dir, "%d-%s" % (n, where))
+                os.mkdir(d)
+                path = os.path.join(d, "incidents.json")
+                rec = dict(good, **{field: value}) if field != "body" else dict(good)
+                step = "load"
+                try:
+                    with mock.patch("builtins.print"):
+                        if where == "json":
+                            with open(path, "w") as f:
+                                json.dump({"v": rec, "h": healthy}, f)
+                        elif where == "merge":
+                            with open(path, "w") as f:
+                                json.dump({"v": good, "h": healthy}, f)
+                            s = agent.IncidentStore(path=path)
+                            if field == "body":
+                                s.db.execute("UPDATE cases SET body=? WHERE id='v'", (value,))
+                                s.db.commit()
+                                rec = dict(good, notes=[{"ts": 2, "text": "older"}])
+                            s.db.close()
+                            st = os.stat(path)
+                            with open(path, "w") as f:
+                                json.dump({"v": rec, "h": healthy}, f)
+                            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+                        else:
+                            with open(path, "w") as f:
+                                json.dump({"h": healthy}, f)
+                            s = agent.IncidentStore(path=path)
+                            body = value if field == "body" else json.dumps({k: x for k, x in rec.items() if k != "member_meta"})
+                            s.db.execute("INSERT INTO cases VALUES('v', 0, ?)", (body,))
+                            s.db.commit()
+                            s.db.close()
+                        s = agent.IncidentStore(path=path)
+                        for step in ("reconcile", "cluster", "list", "get", "counts", "auto-close", "edit", "edit-v",
+                                     "restart", "again"):
+                            if step == "reconcile":
+                                s.reconcile([])
+                            elif step == "cluster":
+                                s.reconcile([cluster("a", "b"), cluster("c", "d")])
+                            elif step == "list":
+                                s.list()
+                                s.list(evidence=False)
+                            elif step == "get":
+                                s.get("v")
+                                self.assertIsNotNone(s.get("h"))
+                            elif step == "counts":
+                                s.open_count()
+                                s.member_severity()
+                            elif step == "auto-close":
+                                s.auto_close_resolved(lambda m: "Benign")
+                            elif step == "edit":
+                                self.assertIsNotNone(s.add_note("h", "ok"))
+                            elif step == "edit-v":
+                                s.add_note("v", "y")
+                                s.set_title("v", "z")
+                                s.set_status("v", "investigating")
+                            elif step == "restart":
+                                s.db.close()
+                                s = agent.IncidentStore(path=path)
+                                self.assertIsNotNone(s.get("h"))
+                            else:
+                                s.reconcile([cluster("a", "b")])
+                                s._save(force=True)
+                        s.db.close()
+                except Exception as e:  # noqa: BLE001 - every failure is collected and reported together
+                    failed.append("%s=%r from %s, at %s: %r" % (field, value, where, step, e))
+        self.assertEqual(failed, [])
+
     def test_a_damaged_database_is_kept_aside(self):
         with open(self.path, "w") as f:
             json.dump({"x1": {"id": "x1", "status": "closed", "size": 2, "members": ["a", "b"]}}, f)

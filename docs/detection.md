@@ -200,7 +200,8 @@ notifications for free, and the node's detail panel shows a "Matched detections"
 - Operators — `eq`, `ne`, `contains`, `icontains`, `startswith`, `endswith`, `regex`, `gt`,
   `lt`, `ge`, `le`, `in`, `exists`.
 - Match — `all` (AND) or `any` (OR) of the conditions.
-- Long fields — a `regex` condition reads at most the first and last 32 KB of a field, joined by a line break. A
+- Long fields — a `regex` condition reads at most the first and last 32 KB of a field, each by itself: `^` and `$`
+  mean the field's real start and end, and a pattern can't match across the part left out. A
   command line longer than 64 KB is noted as a low finding of its own, so padding a command to push something out of
   view shows up. The other operators read the whole field. Built-in patterns are written so a gap can't run past
   another start of the word before it, which keeps them fast on long, repetitive text; `tests/test_rule_speed.py`
@@ -253,12 +254,15 @@ This works for investigations created on the host.
 Some everyday activity looks like an attack to a simple rule. These are built in, so nobody has to suppress them:
 
 - **Text that isn't run.** A command line can carry a whole file (`cat > notes.md <<EOF …`). Rules skip that text unless a
-  shell runs it, it goes somewhere the system starts it from, or it is a reverse shell in another language. The alert
-  still shows the full command line.
+  shell runs it, it goes somewhere the system starts it from, or it is a reverse shell in another language. When the
+  command may run the file under a name that isn't spelled out (`bash /tmp/a*`, `bash $F`), rules keep the text. The
+  alert still shows the full command line.
 - **Programs under another name.** On macOS the name must lead back to the same file, or the program must be signed by a
   developer registered with Apple. A system program under a made-up name is still flagged, if it has already exited.
 - **Many new files at once.** From the fourth new script in one folder tree in a day, they share one alert. A file with a
-  threat-intel or VirusTotal match, or a double extension, keeps its own. Closing the shared alert covers only the files in
+  threat-intel or VirusTotal match, or a double extension, keeps its own. If VirusTotal answers after the scan, the file
+  leaves the shared alert and gets its own then, even if the shared one was closed. A file that changes again is still
+  one file. Closing the shared alert covers only the files in
   it: later ones start a new alert.
 - **Folders that only look like launch folders.** `LaunchAgents` inside a project or a package being built is never loaded.
 
@@ -276,9 +280,12 @@ silence before you commit. Manage them anytime via 🔕 Suppressions in the Dete
 enable/disable, see how many times each has fired (with sample labels), and delete.
 
 Apps that update themselves run from a new folder each time (`…/Versions/158.0.1/…`), so a suppression pinned to the full
-path stops matching at the next update. When a path has a version folder in it, the checklist offers a pattern that matches
-any version instead. Closing an alert as benign works the same way: a newer version of the same program stays closed, but
-a different finding on it, or a program in a temporary or Downloads folder, doesn't. Suppressions made before 1.18.4 keep
+path stops matching at the next update. Where updaters are known to keep versions side by side, the checklist offers a
+pattern that matches any version instead: `Application Support/<app>`, `<name>.framework/Versions` and Homebrew on macOS,
+`~/.config/<app>`, `~/.local/share/<app>` and Homebrew on Linux. The version has to be one, such as `158.0.1`: a date like
+`2026.01` or a number with other words after it isn't. Closing an alert as benign covers newer versions in the same places,
+on macOS only when the same registered developer (or Apple) signed both. Everywhere else a closure covers that exact path,
+and never a different finding on it. Suppressions made before 1.18.4 keep
 the exact path they were created with, so recreate one if it has stopped matching.
 
 Mechanics: a matching live node is dropped to `info`, which is exactly how the whole tool already

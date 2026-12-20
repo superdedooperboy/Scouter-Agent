@@ -98,8 +98,9 @@ boxes to tick, **Turn On Full Disk Access** and your password. Choose **Bypass S
   not granted, the steps for your macOS version, including the Files & Folders case.
 - **Each user's privacy database moved.** On macOS 27 the per-user `TCC.db` is no longer in
   `~/Library/Application Support/com.apple.TCC/`, even with Full Disk Access. Grants recorded per user (camera,
-  microphone, automation, Files & Folders) aren't watched there until Scouter can read the new place; grants in the
-  system database, Full Disk Access among them, still are. The Privacy grants card says when this applies.
+  microphone, automation, Files & Folders) aren't watched there, because no app can read the new place; grants in the
+  system database, Full Disk Access among them, still are. The installer, `--service-status`, the Privacy grants card
+  and the fleet report say so on every Mac with macOS 27. There is nothing to grant or fix.
 - **Not yet confirmed on 27.3:** whether MDM profiles grant the whole disk as before (one security vendor reports
   they are unaffected), and whether dragging an app into the list still works. Apple has said entitlements for
   backup and assistive apps are coming; none has been announced for security tools.

@@ -13,10 +13,10 @@ replayed through this version. Each exclusion below is tested next to the attack
 
 - **Many new files in one folder are one alert.** Copying a project into `/tmp` or Downloads raised one alert per
   script. From the fourth file in a folder in a day, they share one that lists them. A file with a threat-intel or
-  VirusTotal match, or a double extension, always keeps its own. If you close that alert, files that arrive later start a
-  new one.
+  VirusTotal match, or a double extension, always keeps its own, also when VirusTotal answers after the scan. If you
+  close that alert, files that arrive later start a new one.
 - **Text inside a script is no longer read as a command.** Rules used to match words in a file being written or in
-  Python code. They still see it when a shell runs it.
+  Python code. They still see it when a shell runs it, or may run it under a name that isn't spelled out.
 - **"AI coding agent performing a high-risk action"** now fires on `sudo` and `launchctl` / `systemctl` themselves, not
   on the words in a longer command, such as `ssh host "sudo …"`. Alone, it stays medium.
 - **"Shell spawned by an internet-facing service"** no longer fires under an editor, a terminal or an AI coding agent
@@ -26,8 +26,9 @@ replayed through this version. Each exclusion below is tested next to the attack
 - **The encrypted-archive rule** matched any file name ending in `.zip`. It now needs the program, and also catches
   `zip -er`.
 - **Closing an alert as benign lasts through app updates.** It was tied to the exact path, so every new version of
-  Chrome or Claude reopened it. A version number in the path no longer counts. Suppressions you create from an alert
-  match any version too. Existing suppressions are unchanged.
+  Chrome or Claude reopened it. It now covers other versions too, but only in the folders where updaters keep them, and on
+  macOS only when the same registered developer signed both. Suppressions you create from an alert can match any version in
+  those folders. Existing suppressions are unchanged.
 - **`--service-status` waits for a busy agent.** It gave the agent 3 seconds, and a root agent finishing a snapshot
   can take longer, so it said "still starting" for good. It now waits up to 15 seconds.
 
@@ -39,9 +40,9 @@ replayed through this version. Each exclusion below is tested next to the attack
   checks whether it has the whole disk, and Sensor Health has a Full Disk Access card (whole disk or not granted)
   with the steps for your macOS version, including how to undo a Choose Folders grant. The installer gives the
   27.3 steps too. Grants made before 27.3 are kept, so an agent that already had Full Disk Access needs nothing.
-- **Privacy databases on macOS 27.** Each user's database moved out of `~/Library`; the Privacy grants card now
-  says that per-user grants (camera, microphone, automation) aren't watched there, instead of showing an empty
-  list. A database macOS blocks is reported as blocked, not missing. Allowed permission types Scouter doesn't know
+- **Privacy databases on macOS 27.** Each user's database moved to where no app can read it. The installer, `--service-status`,
+  the Privacy grants card and the fleet report now say that per-user grants (camera, microphone, automation) aren't
+  watched there, instead of reporting full access. A database macOS blocks is reported as blocked, not missing. Allowed permission types Scouter doesn't know
   yet are listed, so permissions a new macOS adds show up.
 
 ### Changed (macOS agent)
@@ -72,10 +73,15 @@ replayed through this version. Each exclusion below is tested next to the attack
   their own words, and any user can start a program with a command line close to 1 MB. The patterns were rewritten to
   catch everything they caught before in a fraction of the time: All of them together take about a second on a
   100,000-character command, where some took minutes. Regex rules, your own included, now read at most the first and
-  last 32 KB of a field, and a command line longer than 64 KB is noted as a low finding.
+  last 32 KB of a field, each by itself, and a command line longer than 64 KB is noted as a low finding.
 - Rules with nested AND / OR groups never matched on Linux.
 - `service <name> stop` on a security tool or `auditd` is now caught like `systemctl stop` is. (Linux)
 - `systemd` units in `/root/.config/systemd` count as persistence. (Linux)
+
+- **A VirusTotal match that arrived after the scan was never reported for new files.** The scan asked, and didn't look at
+  the file again until it changed. It now raises a high alert when the answer comes, also after a restart, and for the
+  original file only if it has been replaced since. Lookups turned away because the day's quota was used up are asked again
+  the next day instead of never.
 
 ## [1.18.3] — 2026-12-17
 

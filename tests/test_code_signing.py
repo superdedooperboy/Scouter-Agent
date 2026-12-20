@@ -124,6 +124,8 @@ class WhoSigned(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/codesign"), "macOS only")
 class RealPrograms(unittest.TestCase):
     def test_bin_ls_is_apple(self):
+        if agent.run(["codesign", "--verify", "/bin/ls"])[0] != 0:
+            self.skipTest("macOS can't confirm any signature here (a sandbox without its trust service)")
         r = agent.SignatureChecker()._classify("/bin/ls")
         self.assertEqual(r["category"], "apple")
 

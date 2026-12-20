@@ -53,6 +53,7 @@ import errno
 import grp
 import pwd
 import getpass
+import fnmatch
 import functools
 import hashlib
 import http.client
@@ -638,7 +639,7 @@ RULE_OPS = ("eq", "ne", "contains", "icontains", "startswith", "endswith",
 RULE_FIELD_HINTS = {
     "any": ["type", "label", "score", "severity"],
     "process": ["name", "exe", "cmdline", "user", "pid", "ppid", "ppid_name", "ancestry",
-                "signature.category", "cpu", "mem"],
+                "signature.category", "signature.team", "cpu", "mem"],
     "remote": ["raddr", "rport", "lport", "proto", "direction", "public",
                "geo.country", "geo.asn", "geo.as_name", "geo.city", "geo.region"],
     "listen": ["laddr", "lport", "proto", "owner_pid"],
@@ -3149,7 +3150,8 @@ def classify_codesign(text, verify):
     if "not signed at all" in text or "No such file" in text:
         return {"category": "unsigned", "trusted": False, "detail": "not signed"}
     team = re.search(r"TeamIdentifier=(\S+)", text)
-    team = " (Team %s)" % team.group(1) if team and team.group(1) != "not" else ""
+    team_id = team.group(1) if team and team.group(1) != "not" else ""
+    team = " (Team %s)" % team_id if team_id else ""
     leaf = re.search(r"Authority=([^\n]+)", text)
     leaf = leaf.group(1).strip() if leaf else ""
     if re.search(r"Signature=adhoc", text):
@@ -3175,7 +3177,10 @@ def classify_codesign(text, verify):
                 category, detail = "signed", "signed, but not by Apple or an Apple-registered developer"
     if vrc != 0:
         category, trusted, detail = "invalid", False, "signature failed verification"
-    return {"category": category, "trusted": trusted, "detail": detail}
+    out = {"category": category, "trusted": trusted, "detail": detail}
+    if category == "developer-id" and team_id:               # only where macOS confirmed Apple issued it
+        out["team"] = team_id
+    return out
 
 
 class SignatureChecker:
@@ -3516,7 +3521,8 @@ class VTClient:
             return
         k = (kind, value)
         with self.cv:
-            if k in self.cache or k in self.pending:   # done/queued/cancelled/inflight all block re-add
+            # done/queued/cancelled/inflight all block re-add; one turned away for the day's quota may ask again
+            if k in self.pending or (k in self.cache and self.cache[k].get("status") != "capped"):
                 return
             used, allowed, _ = self._used_allowed_nolock()
             if used >= allowed:                          # daily quota reached
@@ -3657,6 +3663,11 @@ def parse_vt(data):
     return {"status": "done", "malicious": mal, "suspicious": susp, "total": total,
             "pua": pua, "pua_fraction": frac, "names": names[:30],
             "fetched": time.strftime("%H:%M:%S")}
+
+
+def vt_answered(vt):
+    """Whether a cached VirusTotal result is an answer, and not a lookup that is queued, failed or out of quota."""
+    return (vt or {}).get("status") in ("done", "notfound")
 
 
 def apply_vt_severity(score, reasons, vt, is_file):
@@ -7599,7 +7610,9 @@ class FileScanner:
         self.lock = threading.Lock()
         self.known = {}            # path -> (mtime, size)
         self.flagged = {}          # path -> (ts, node) recently-flagged new files (kept ~24h)
-        self.trees = {}            # (folder tree, day) -> [number, the new files seen in it], see open_batch
+        self.trees = {}            # (folder tree, day) -> [number, {path: details} of its new files], see open_batch
+        self.awaiting = {}         # (path, sha256) -> a file whose VirusTotal lookup isn't answered yet
+        self._awaiting_saved = True
         self.is_closed = lambda node_id: False     # main() asks the triage store
         self.baseline_done = False
         self.scanning = False
@@ -7611,6 +7624,7 @@ class FileScanner:
         self.known = self.history.known_files()
         self.baseline_done = (self.history.meta_get("fs_baseline_done") == "1")
         self.stats["tracked"] = len(self.known)
+        self._load_awaiting()
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
@@ -7619,12 +7633,19 @@ class FileScanner:
             self._scan(baseline=True)
             self.history.meta_set("fs_baseline_done", "1")
             self.baseline_done = True
+        due = time.monotonic() + self.interval
         while True:
-            time.sleep(self.interval)
+            time.sleep(min(SETTLE_LOOKUPS_SECS, max(1, due - time.monotonic())))
+            scan = time.monotonic() >= due
             try:
-                self._scan(baseline=False)
+                if scan:
+                    self._scan(baseline=False)
+                else:
+                    self._settle_lookups()
             except Exception:  # noqa: BLE001
                 pass
+            if scan:
+                due = time.monotonic() + self.interval
 
     def snapshot(self):
         with self.lock:
@@ -7694,6 +7715,8 @@ class FileScanner:
         if rows:
             self.history.record_files(rows)
         self._group_new_files(loose, now)
+        self._settle_lookups()
+        self._save_awaiting()
         with self.lock:
             self.scanning = False
             self.stats = {"tracked": len(self.known),
@@ -7703,42 +7726,155 @@ class FileScanner:
     def _group_new_files(self, loose, now):
         """Unpacking an archive or cloning a project puts hundreds of scripts in one folder, and each was an alert
         of its own. From the NEW_FILE_GROUP_MINth file in a folder tree in a day, they are one alert that lists
-        them. Only files with nothing against them but where they are: one with a threat-intel or VirusTotal
-        match, or a double extension, always keeps its own alert. Every file is still in history either way."""
+        them; a file that changes again is still one file. Only files with nothing against them but where they are:
+        one with a threat-intel or VirusTotal match, or a double extension, always keeps its own alert, also when
+        VirusTotal answers later (_settle_lookups). Every file is still in history either way."""
         day = time.strftime("%Y%m%d", time.localtime(now))
         trees = {}
         for n in loose:
             trees.setdefault(new_file_tree(n["detail"]["path"]), []).append(n)
         with self.lock:
-            self.trees = {k: v for k, v in self.trees.items() if k[1] == day}
+            self.trees = {k: v for k, v in self.trees.items() if k[1] == day or self._group_id(k, v) in self.flagged}
             for root, nodes in trees.items():
-                group = self.trees.setdefault((root, day), [1, []])
+                group = self.trees.setdefault((root, day), [1, {}])
                 nid = open_batch(group, f"file:new:{root}#{day}", self.is_closed)
-                seen = group[1]
-                seen.extend(n["detail"] for n in nodes)
-                if len(seen) < NEW_FILE_GROUP_MIN:
+                files = group[1]                             # path -> its details, the latest last
+                for n in nodes:
+                    d = n["detail"]
+                    files.pop(d["path"], None)
+                    files[d["path"]] = {"path": d["path"], "sha256": (d["hashes"] or {}).get("sha256"), "mtime": d["mtime"]}
+                if len(files) < NEW_FILE_GROUP_MIN and nid not in self.flagged:
                     continue
                 for n in nodes:
                     self.flagged.pop(n["detail"]["path"], None)
-                top = max(nodes, key=lambda n: n["score"])
-                old = (self.flagged.get(nid) or (0, None))[1]
-                score = max(top["score"], old["score"] if old else 0)
-                self.flagged[nid] = (time.time(), {
-                    "id": nid, "type": "file", "label": os.path.basename(root) or root,
-                    "score": score, "severity": severity_for(score),
-                    "reasons": [reason(f"New executable/script in a suspicious location: {len(seen)} new files under "
-                                       f"{root} today, such as {', '.join(os.path.basename(x['path']) for x in seen[-3:])}",
-                                       "T1059", score)],
-                    "detail": {"path": root, "folder": True, "file_count": len(seen), "mtime": seen[0]["mtime"],
-                               "files": [{"path": x["path"], "sha256": (x["hashes"] or {}).get("sha256")}
-                                         for x in seen[-NEW_FILE_GROUP_LIST:]],
-                               "hashes": {"status": "n/a"}, "vt": None, "ioc": []}})
+                for path in list(files)[:-NEW_FILE_GROUP_LIST]:
+                    files[path] = None                       # counted, no longer listed
+                self._show_group((root, day), group, max(n["score"] for n in nodes))
+
+    @staticmethod
+    def _group_id(key, group):
+        return f"file:new:{key[0]}#{key[1]}" + (".%d" % group[0] if group[0] > 1 else "")
+
+    def _show_group(self, key, group, score=0):
+        """Write a group's alert from the files in it. The caller holds the lock."""
+        nid, root, files = self._group_id(key, group), key[0], group[1]
+        old = (self.flagged.get(nid) or (0, None))[1]
+        if not files:
+            self.flagged.pop(nid, None)
+            return
+        score = max(score, old["score"] if old else 0)
+        listed = [f for f in files.values() if f]
+        self.flagged[nid] = (time.time(), {
+            "id": nid, "type": "file", "label": os.path.basename(root) or root,
+            "score": score, "severity": severity_for(score),
+            "reasons": [reason(f"New executable/script in a suspicious location: {len(files)} new files under "
+                               f"{root} today, such as {', '.join(os.path.basename(p) for p in list(files)[-3:])}",
+                               "T1059", score)],
+            "detail": {"path": root, "folder": True, "file_count": len(files),
+                       "mtime": old["detail"]["mtime"] if old else min((f["mtime"] for f in listed), default=0),
+                       "files": [{"path": f["path"], "sha256": f["sha256"]} for f in listed[-NEW_FILE_GROUP_LIST:]],
+                       "hashes": {"status": "n/a"}, "vt": None, "ioc": []}})
+
+    # ---- VirusTotal answers that come after the scan ----
+    def _await_lookup(self, path, st, hashes, score, reasons, ioc, severity):
+        """Remember a file whose lookup isn't answered yet. The scan won't look at it again until it changes."""
+        e = {"path": path, "sha256": hashes["sha256"], "md5": hashes.get("md5"), "size": st.st_size,
+             "mtime": int(st.st_mtime), "token": file_instance_token(path, st), "score": score,
+             "reasons": [dict(r) for r in reasons], "ioc": ioc, "severity": severity, "at": int(time.time())}
+        self.awaiting.pop((path, e["sha256"]), None)
+        self.awaiting[(path, e["sha256"])] = e
+        self._awaiting_saved = False
+
+    def _load_awaiting(self):
+        """The lookups still open when the agent stopped: those files aren't new to the next scan."""
+        try:
+            for e in json.loads(self.history.meta_get("fs_awaiting_vt") or "[]"):
+                self.awaiting[(e["path"], e["sha256"])] = e
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+    def _save_awaiting(self):
+        if not self._awaiting_saved:
+            self.history.meta_set("fs_awaiting_vt", json.dumps(list(self.awaiting.values())))
+            self._awaiting_saved = True
+
+    def _settle_lookups(self):
+        """Raise the alert a file would have had if VirusTotal had answered during the scan."""
+        vt = self.enrich.vt if self.enrich else None
+        if vt is None or not self.awaiting:
+            return
+        oldest = time.time() - AWAIT_LOOKUP_DAYS * 86400
+        for key in list(self.awaiting)[:-AWAIT_LOOKUP_MAX] + [k for k, e in self.awaiting.items() if e["at"] < oldest]:
+            self.awaiting.pop(key, None)
+            self._awaiting_saved = False
+        for key, e in list(self.awaiting.items()):
+            res = vt.get("file", e["sha256"])
+            if not vt_answered(res):
+                if vt.enabled and (res or {}).get("status") in (None, "capped"):
+                    vt.enqueue("file", e["sha256"], priority=1)      # lost in a restart, or out of quota that day
+                continue
+            self._settle(e, res)
+            self.awaiting.pop(key, None)
+            self._awaiting_saved = False
+
+    def _settle(self, e, vt):
+        reasons = [dict(r) for r in e["reasons"]]
+        score = apply_vt_severity(e["score"], reasons, vt, is_file=True)
+        path, sha, severity = e["path"], e["sha256"], severity_for(score)
+        own = "file:%s#%s" % (path, e["token"])
+        if not vt.get("malicious") or severity == "info":            # nothing against it: only show the answer
+            with self.lock:
+                n = (self.flagged.get(path) or (0, None))[1]
+                if n and n["id"] == own and (n["detail"].get("hashes") or {}).get("sha256") == sha:
+                    n["detail"]["vt"] = vt
+            return
+        same = self._still_there(e)
+        nid = own
+        # An alert about where the file is may have been closed, by auto-triage or by the operator, before this was
+        # known. So the verdict gets an alert of its own, named after the content it is about.
+        if not same or e["severity"] in ("low", "medium") or self.is_closed(own):
+            nid = "%s:%s" % (own, sha[:12])
+        if not same:
+            reasons.append(reason("The file has been changed, replaced or removed since: this is about the earlier one",
+                                  None, 0))
+        node = {"id": nid, "type": "file", "label": os.path.basename(path), "score": score, "severity": severity,
+                "reasons": reasons,
+                "detail": {"path": path, "size": e["size"], "mtime": e["mtime"],
+                           "hashes": {"md5": e["md5"], "sha256": sha}, "vt": vt, "ioc": e["ioc"]}}
+        if not same:
+            node["detail"]["gone"] = True                            # so nothing acts on whatever has its path now
+        with self.lock:
+            n = (self.flagged.get(path) or (0, None))[1]
+            if n and n["id"] == own and (n["detail"].get("hashes") or {}).get("sha256") == sha:
+                self.flagged.pop(path)
+            self.flagged[nid] = (time.time(), node)
+            for key, group in self.trees.items():
+                f = group[1].get(path, False)
+                if f is False or (f and f["sha256"] != sha) or (f is None and not same):
+                    continue                                         # not in it, or with other content by now
+                del group[1][path]
+                if not self.is_closed(self._group_id(key, group)) and self._group_id(key, group) in self.flagged:
+                    self._show_group(key, group)
+        if same:
+            now = int(time.time())
+            self.history.record_files([(path, sha, e["md5"], e["size"], e["mtime"], None, 0, severity, now, now)])
+
+    @staticmethod
+    def _still_there(e):
+        """True when the file that was scanned is still at its path, with the same content."""
+        try:
+            st = os.lstat(e["path"])
+            if not stat.S_ISREG(st.st_mode) or file_instance_token(e["path"], st) != e["token"]:
+                return False
+        except OSError:
+            return False
+        return (hash_file(e["path"]) or {}).get("sha256") == e["sha256"]
 
     def _evaluate(self, path, st, hashes):
         """Score a NEW/changed file; VT-check + flag (as a graph node) if warranted."""
         score, reasons = score_file(path, st)
         sha = (hashes or {}).get("sha256")
-        vt = None
+        vt, waiting = None, False
         # Local threat-intel hash match FIRST (no network; can elevate a quiet new file).
         ioc_hits = []
         if self.enrich and self.enrich.ioc and self.enrich.ioc.enabled and hashes:
@@ -7752,10 +7888,13 @@ class FileScanner:
                 # signed app updates -> skip VT (no flood); a confident feed hit -> skip too
                 if not trusted and not ioc_is_confident(ioc_hits):
                     self.enrich.vt.enqueue("file", sha, priority=1)   # just behind downloads
+                    waiting = True
                 vt = self.enrich.vt.get("file", sha)
                 if vt:
                     score = apply_vt_severity(score, reasons, vt, is_file=True)
         sev = severity_for(score)
+        if waiting and not vt_answered(vt):
+            self._await_lookup(path, st, hashes, score, reasons, ioc_hits, sev)
         if sev == "info":
             return None                                    # quiet new files -> DB only, not a node
         h = hashes or {"status": "n/a"}
@@ -7770,6 +7909,9 @@ class FileScanner:
 
 NEW_FILE_GROUP_MIN = 4       # new files in one folder tree in a day before they share an alert
 NEW_FILE_GROUP_LIST = 60     # the latest ones are listed on it; all of them are in history
+SETTLE_LOOKUPS_SECS = 30     # how often answers from VirusTotal are picked up between scans
+AWAIT_LOOKUP_MAX = 5000      # files remembered until VirusTotal answers; the oldest are let go first
+AWAIT_LOOKUP_DAYS = 30
 _LOOSE_REASONS = ("New executable/script in a suspicious location", "New executable/script under a hidden path")
 _DROP_FOLDER_RE = re.compile(r"/(?:tmp|downloads|users/shared|dev/shm)/", re.I)
 
@@ -7786,7 +7928,7 @@ def open_batch(group, base, is_closed):
     def name():
         return base if group[0] == 1 else "%s.%d" % (base, group[0])
     while is_closed(name()):
-        group[:] = [group[0] + 1, []]
+        group[:] = [group[0] + 1, type(group[1])()]
     return name()
 
 
@@ -9545,6 +9687,40 @@ def read_tcc_db(path):
                 pass
 
 
+def tcc_coverage(status, version=None):
+    """What the privacy databases could tell, from each one's own result (read_tcc_db): the one account of it that the
+    installer, the service status, the console and the fleet report all use.
+
+    state is 'full', 'partial' (some were read), 'blocked' (none were) or 'unknown' (not tried yet).
+      blocked:     macOS refused it
+      failed:      damaged, in a format Scouter doesn't know, or the system's own is missing
+      unsupported: a user's database that macOS 27 keeps where no app can read it. Nothing to grant there.
+    Before macOS 27 a user without one has simply never been asked for a permission."""
+    moved = macos_at_least((27, 0), version)
+    by = {w: sorted(n for n, s in (status or {}).items() if s == w) for w in ("ok", "noaccess", "error", "absent")}
+    out = {"blocked": by["noaccess"], "failed": by["error"] + [n for n in by["absent"] if n == "system"],
+           "unsupported": [n for n in by["absent"] if n != "system"] if moved else []}
+    gaps = any(out.values())
+    out["state"] = "unknown" if not status else "full" if not gaps else "partial" if by["ok"] else "blocked"
+    out["system"] = (status or {}).get("system") == "ok"
+    return out
+
+
+def tcc_gaps(cov):
+    """tcc_coverage in plain words, one line for each kind of gap."""
+    out, who = [], lambda names: ", ".join(names[:6]) + (" and %d more" % (len(names) - 6) if len(names) > 6 else "")
+    if cov.get("blocked"):
+        out.append("privacy (TCC) databases unreadable (%s)%s" % (who(cov["blocked"]), (
+            ", although the system's own is readable, so the Full Disk Access grant is in place" if cov.get("system")
+            else " — needs Full Disk Access")))
+    if cov.get("failed"):
+        out.append("privacy (TCC) databases missing, damaged or in an unknown format (%s)" % who(cov["failed"]))
+    if cov.get("unsupported"):
+        out.append("per-user privacy grants (camera, microphone, automation, folders): macOS 27 keeps them where no app "
+                   "can read them, so there is nothing to grant")
+    return out
+
+
 class TCCCollector:
     """Baseline-diff over the TCC privacy databases. First run records existing grants
     silently (-> tcc-baseline.json); afterwards a newly-*allowed* grant for a sensitive
@@ -9620,7 +9796,10 @@ class TCCCollector:
             accessible = any(s == "ok" for s in self.status.values())
             # A database that isn't where macOS used to keep it is a gap too, not an empty list of grants.
             absent = sorted(n for n, s in self.status.items() if s == "absent")
-            return {"enabled": True, "accessible": accessible, "absent": absent,
+            cov = tcc_coverage(self.status)
+            return {"enabled": True, "accessible": accessible, "absent": absent, "coverage": cov,
+                    "health_state": {"full": "ok", "unknown": "starting"}.get(cov["state"], "partial"),
+                    "blind_spots": tcc_gaps(cov),
                     "unrecognized": list(self.unrecognized),
                     "status": dict(self.status), **self.counts, "flagged": len(self.flagged)}
 
@@ -18941,7 +19120,7 @@ def _rule_op(op, actual, val):
             # default filesystem is case-insensitive (so `LaunchCtl`, `Curl`, `CrowdStrike` all run and
             # would otherwise evade a case-sensitive rule). A rule that truly needs case-sensitivity can
             # scope it back with an inline `(?-i:…)`.
-            return re.search(sv[:500], rule_text(s), re.IGNORECASE) is not None
+            return rule_search(sv[:500], s, re.IGNORECASE)
     except (ValueError, TypeError, re.error):
         return False
     return False
@@ -19294,6 +19473,9 @@ _HEREDOC_SPAWN_RE = re.compile(r"dup2|subprocess|popen|pty\.|child_process|execv
 _HEREDOC_STARTED_RE = re.compile(r"^/etc/|/cron|/Launch(?:Agents|Daemons)/|/systemd/|/autostart/|\.(?:z|ba)?sh(?:rc|env|_profile|_login)$"
                                  r"|\.z?profile$|/\.ssh/")
 _COMMAND_WORD_RE = re.compile(r"[^\s;|&()'\"]+")
+_SCRIPT_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "tcsh", "csh", "source", "eval", "osascript"}
+_RUN_PREFIXES = {"sudo", "env", "nohup", "exec", "time", "command"}
+_SHELL_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "done", "fi"}
 
 
 def _heredoc_is_text(before, after_tag, body, rest):
@@ -19315,7 +19497,59 @@ def _heredoc_is_text(before, after_tag, body, rest):
         if any(_HEREDOC_STARTED_RE.search(f.strip("'\"")) for f in out):
             return False
         files = {os.path.basename(f.strip("'\"")) for f in out} - {""}
-        return bool(files) and not any(_runs_file(f, rest, reverse_shell) for f in files)
+        return bool(files) and not any(_runs_file(f, rest, reverse_shell) for f in files) \
+            and not _may_run(files, rest, reverse_shell)
+    return False
+
+
+def _may_run(files, rest, reverse_shell):
+    """Whether the rest of the command may run one of `files` under a name that isn't spelled out: a wildcard that
+    fits it, or a variable. A variable set only once to plain text is read; any other could be anything."""
+    parts = re.split(r"([\n;|&()])", rest)
+    if len(parts) > 10000:
+        return True
+    values = {}
+    for k, v in re.findall(r"(?<![\w$])([A-Za-z_]\w{0,63})=([^\s;|&()]*)", rest):
+        v = v.strip("'\"")
+        values[k] = v if values.get(k, v) == v and not re.search(r"[$`'\"{]", v) else None
+
+    def fits(word):
+        word = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: values.get(m.group(1) or m.group(2)) or "$", word)
+        if re.search(r"[$`{]", word):
+            return True
+        return any(fnmatch.fnmatchcase(f, os.path.basename(word)) for f in files)
+
+    depth, after = 0, ""
+    for n in range(0, len(parts), 2):
+        # what follows "$(…)" goes on with the command around it; after an unopened ")" (case) a new one starts
+        seg, goes_on = parts[n], after == ")" and depth >= 0
+        after = parts[n + 1] if n + 1 < len(parts) else ""
+        depth = max(depth, 0) + (after == "(") - (after == ")")
+        if not re.search(r"[*?\[$`{]|xargs|parallel", seg):
+            continue                                                 # every file name is spelled out: _runs_file
+        words = _COMMAND_WORD_RE.findall(seg)
+        while words and (words[0] in _SHELL_KEYWORDS or re.match(r"[A-Za-z_]\w*=", words[0])):
+            words.pop(0)
+        names = [re.sub(r"\d+(\.\d+)*$", "", os.path.basename(w)) for w in words]
+        if not words or words[0] in ("[", "[["):
+            continue
+        if goes_on:
+            pass
+        elif names[0] in _RUN_PREFIXES:                              # sudo -u x $F
+            if any(fits(w) for w in words[1:] if re.search(r"[*?\[$`{]", w)):
+                return True
+        elif re.search(r"[*?\[$`{]", words[0]) and fits(words[0]):
+            return True
+        piped = script = None
+        for i in range(len(words) - 1, -1, -1):                      # `script`: the next word that isn't an option
+            name = names[i]
+            runs = name in _SCRIPT_SHELLS or (i == 0 and name == ".") or (name in _HEREDOC_CODE and reverse_shell)
+            piped = piped or runs
+            if piped and name in ("xargs", "parallel"):
+                return True                                          # the names come from another program
+            found, script = script if runs else None, script if words[i].startswith("-") or words[i] == "<" else words[i]
+            if found and re.search(r"[*?\[$`{]", found) and fits(found):
+                return True
     return False
 
 
@@ -19372,18 +19606,47 @@ def _rule_view(node):
     return node if cmd is raw else dict(node, detail=dict(d, cmdline=cmd))
 
 # Rules look at the first and last 32 KB of a longer field. A command line can be close to 1 MB, and a pattern
-# that has to try every start on text that size can hold up the whole scan. The cut is marked with a line break,
-# so a rule can't join text from both sides, and a command line this long is itself noted (LONG_COMMAND).
+# that has to try every start on text that size can hold up the whole scan. Each end is searched by itself, so a
+# rule can't join text from both, and a command line this long is itself noted (LONG_COMMAND).
 RULE_TEXT_MAX = 64 * 1024
+_CUT_CONTEXT = 256
 LONG_COMMAND = "Command line is unusually long (%d KB); rules checked its first and last 32 KB"
 
 
-def rule_text(s):
-    """What a regex rule is run on: the whole text, or its two ends when it's longer than RULE_TEXT_MAX."""
+@functools.lru_cache(maxsize=1024)
+def _never_at_end(pattern):
+    """`pattern` with every "$" and \\Z unable to match: the first 32 KB of a field don't end where they are cut."""
+    end = r"(?=\n)" if re.search(r"\(\?[a-z]*m", pattern) else "(?!)"
+    out, i, in_set = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append("(?!)" if pattern[i:i + 2] == "\\Z" and not in_set else pattern[i:i + 2])
+            i += 2
+            continue
+        if in_set:
+            in_set = c != "]"
+        elif c == "[":
+            first = re.match(r"\[\^?\]?", pattern[i:]).group()       # a "]" right after "[" is an ordinary character
+            out.append(first)
+            i, in_set = i + len(first), True
+            continue
+        out.append(end if c == "$" and not in_set else c)
+        i += 1
+    return "".join(out)
+
+
+def rule_search(pattern, s, flags=0):
+    """Whether a regex rule matches: in the whole text, or in either end of one longer than RULE_TEXT_MAX."""
     if len(s) <= RULE_TEXT_MAX:
-        return s
+        return re.search(pattern, s, flags) is not None
     half = RULE_TEXT_MAX // 2
-    return s[:half] + "\n" + s[-half:]
+    tail = re.compile(pattern, flags)                        # searching from a position keeps "^" at the real start
+    if tail.search(s, len(s) - half):
+        return True
+    head = re.compile(_never_at_end(pattern), flags)
+    # what a pattern says about the text after it (a word boundary, "not followed by") has to hold past the cut too
+    return bool(head.search(s[:half]) and head.search(s[:half + _CUT_CONTEXT]))
 
 
 def long_command_reason(cmd):
@@ -20437,27 +20700,55 @@ def resurface_low_signal(nodes, triage, incident_store,
     return resurfaced
 
 
-_VERSION_DIR_RE = re.compile(r"/v?\d+(?:\.\d+)+[^/]*(?:/[0-9a-f]{8,40})?(?=/)")
-_TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/var/folders/", "/private/var/folders/",
-                  "/dev/shm/", "/Volumes/", "/Users/Shared/")
+# Where an updater keeps versions next to each other on macOS.
+VERSION_PLACES = (r"(?:/System/Volumes/Data)?/(?:Users/[^/]+/)?(?:Library/Application Support/[^/]+(?:/[^/]+)?"
+                  r"|(?:Applications|Library)/.+?\.framework/Versions)"
+                  r"|/(?:opt/homebrew|usr/local)/(?:Cellar|Caskroom)/[^/]+")
 
 
-def unversioned_path(path):
-    """`path` with a version folder (and a build-id folder right after it) replaced by "*", so an app that
-    updates itself into …/Versions/158.0.1/… is still the app that was closed as benign. Not in temp folders."""
-    if not path or path.startswith(_TEMP_PREFIXES) or "/Downloads/" in path:
-        return path
-    return _VERSION_DIR_RE.sub("/*", path)
+def version_signer(detail):
+    """Who signed a program, as macOS confirmed it: its developer's team, or Apple. None when that isn't known."""
+    sig = detail.get("signature") or {}
+    if sig.get("category") == "developer-id" and sig.get("team"):
+        return "team:" + str(sig["team"])
+    return "apple" if sig.get("category") == "apple" else None
+
+
+# >>> version folders (shared: byte-identical in both agents; the consoles build the same pattern, tests/test_noise.py)
+# An app that updates itself runs from a new version folder each time. Only places where an updater is known to do
+# that count, with the app's own folder around the version: anywhere else two folders named after numbers can be two
+# different projects. A date such as 2026.01 isn't a version here, nor is a number with other words after it.
+_VERSION_NAME = r"v?[0-9]{1,5}(?:\.[0-9]{1,6}){2,4}(?:[-_+](?:alpha|beta|rc|pre|dev)?\.?[0-9]{1,6})?"
+_BUILD_NAME = r"[0-9a-f]{8,40}"
+_VERSIONED_PATH_RE = re.compile("^(?!.*/Downloads/)(" + VERSION_PLACES + ")/" + _VERSION_NAME + "(?:/" + _BUILD_NAME + ")?(?=/)")
+VERSION_FIELDS = ("exe", "path", "program")        # the fields that hold a program's path
 
 
 def version_pattern(path):
-    """A regular expression for `path` in any version folder."""
-    out, at = "^", 0
-    for m in _VERSION_DIR_RE.finditer(path):
-        out += re.escape(path[at:m.start()]) + "/" + r"[^/]+/[^/]+" * (m.group().count("/") > 1) \
-            + r"[^/]+" * (m.group().count("/") == 1)
-        at = m.end()
-    return out + re.escape(path[at:]) + "$"
+    """A regular expression for `path` in any version folder, or None where the version can't be told apart from
+    the rest. The same for every version of one program, so it also says whether two paths are the same one."""
+    m = _VERSIONED_PATH_RE.match(path or "")
+    if not m or "\n" in path:
+        return None
+    esc = lambda t: re.sub(r"[.*+?^${}()|\[\]\\]", r"\\\g<0>", t)
+    out = "^" + esc(m.group(1)) + "/" + _VERSION_NAME + "(?:/" + _BUILD_NAME + ")?" + esc(path[m.end():]) + "$"
+    return out if len(out) <= 500 else None          # rules read no more than that
+
+
+def version_triage_key(ntype, detail, techniques=None):
+    """Like stable_triage_key, for the same program in any version folder, so an app's own update doesn't reopen what
+    was closed on it. None unless both the place and who made the program are known (version_signer)."""
+    d = detail or {}
+    exe = (d.get("exe") or "").strip()
+    name = os.path.basename(exe)
+    if ntype != "process" or name in INTERPRETERS or name in NET_TOOLS:
+        return None
+    pattern, signer = version_pattern(exe), version_signer(d)
+    if not (pattern and signer):
+        return None
+    base = "\x00".join([pattern, signer, "|".join(sorted(techniques or []))])
+    return "vsig:" + hashlib.sha256(base.encode("utf-8", "replace")).hexdigest()[:32]
+# <<< version folders
 
 
 def stable_triage_key(ntype, detail, techniques=None):
@@ -20469,8 +20760,8 @@ def stable_triage_key(ntype, detail, techniques=None):
       — the *command* is — so key them on exe + cmdline (closing one `bash -c …` won't silence a
       different one).
     - a **real binary**'s identity IS its path, and its args are volatile (pids, tmp paths, session
-      ids differ every launch), so key it on the exe path alone so a relaunch stays closed. A version
-      folder in the path doesn't count, so an app's own update doesn't reopen everything closed on it.
+      ids differ every launch), so key it on the exe path alone so a relaunch stays closed. An app's own
+      update is recognized separately, by version_triage_key.
     - the signature also includes the **technique set** (`techniques`), so closing a benign finding on
       a binary never silences a *different* finding on that same binary — e.g. closing a benign `grep`
       won't hide a later `grep` that trips the security-software-discovery detection.
@@ -20493,7 +20784,7 @@ def stable_triage_key(ntype, detail, techniques=None):
         digest = side if (side and raw.endswith("…")) else hashlib.sha256(
             raw.encode("utf-8", "replace")).hexdigest()
         cmd = "sha256:" + digest
-    base = (exe + "\x00" + cmd) if (name in INTERPRETERS or name in NET_TOOLS) else (unversioned_path(exe) or cmd)
+    base = (exe + "\x00" + cmd) if (name in INTERPRETERS or name in NET_TOOLS) else (exe or cmd)
     if techniques:
         base += "\x00" + "|".join(sorted(techniques))
     return "psig:" + hashlib.md5(base.encode("utf-8", "replace")).hexdigest()[:16]
@@ -20675,8 +20966,8 @@ class TriageStore:
     def _reindex(self):
         # Only Benign / False-Positive closures silence a recurrence by signature. (A "Security
         # Testing" or "Malicious" close is intentionally NOT a silencer — the recurrence should fire.)
-        self._sig_index = {r["sig"]: r for r in self.data.values()
-                           if r.get("sig") and r.get("status") == "closed"
+        self._sig_index = {r[k]: r for r in self.data.values() for k in ("sig", "app_sig")
+                           if r.get(k) and r.get("status") == "closed"
                            and r.get("substatus") in SILENCING_SUBSTATUSES}
 
     def _save(self):
@@ -20687,6 +20978,21 @@ class TriageStore:
             os.replace(tmp, self.path)
         except OSError:
             pass
+
+    @staticmethod
+    def _sign(rec, ntype, detail, techniques):
+        """Record what the closure covers: this exact program, and (app_sig) its other versions if that is safe to
+        say. True when the record changed."""
+        sig = stable_triage_key(ntype, detail, techniques)
+        if not sig:
+            return False
+        before = (rec.get("sig"), rec.get("app_sig"))
+        rec["sig"], app = sig, version_triage_key(ntype, detail, techniques)
+        if app:
+            rec["app_sig"] = app
+        else:
+            rec.pop("app_sig", None)
+        return before != (sig, app)
 
     def set(self, node_id, status, substatus=None, note=None, ntype=None, detail=None, techniques=None):
         status = status if status in TRIAGE_STATUSES else "open"
@@ -20701,9 +21007,7 @@ class TriageStore:
                         rec["note"] = str(note)[:1000]
                 # Record a silencing signature only for Benign / False-Positive closures.
                 if status == "closed" and rec.get("substatus") in SILENCING_SUBSTATUSES:
-                    sig = stable_triage_key(ntype, detail, techniques)
-                    if sig:
-                        rec["sig"] = sig
+                    self._sign(rec, ntype, detail, techniques)
                 self.data[node_id] = rec
             self._reindex()
             self._save()
@@ -20730,9 +21034,8 @@ class TriageStore:
         r = self.data.get(node_id)
         if r:
             return r
-        sig = stable_triage_key(ntype, detail, techniques)
-        if sig:
-            r = self._sig_index.get(sig)
+        for key in (stable_triage_key, version_triage_key):
+            r = self._sig_index.get(key(ntype, detail, techniques))
             if r:
                 return r
         return {"status": "open"}
@@ -20753,17 +21056,15 @@ class TriageStore:
             for nid, rec in list(self.data.items()):
                 silences = rec.get("status") == "closed" and rec.get("substatus") in SILENCING_SUBSTATUSES
                 if not silences:
-                    if rec.pop("sig", None) is not None:      # scrub stray signatures (e.g. Security Testing)
-                        changed = True
+                    for k in ("sig", "app_sig"):
+                        if rec.pop(k, None) is not None:      # scrub stray signatures (e.g. Security Testing)
+                            changed = True
                     continue
                 try:
                     ntype, detail, techniques = lookup(nid)
                 except Exception:  # noqa: BLE001
                     ntype, detail, techniques = None, None, None
-                sig = stable_triage_key(ntype, detail, techniques)
-                if sig and rec.get("sig") != sig:
-                    rec["sig"] = sig
-                    changed = True
+                changed = self._sign(rec, ntype, detail, techniques) or changed
             if changed:
                 self._reindex()
                 self._save()
@@ -20971,13 +21272,16 @@ def suggest_suppression_spec(det, label, benign_samples):
                                          key=lambda x: -x["count"])[:8]})
         if not all(k in f for f in allf):
             continue
-        if len({unversioned_path(str(v)) for v in vals}) == 1 and "/*" in unversioned_path(str(next(iter(vals)))):
+        patterns = {version_pattern(str(v)) for v in vals} if k in VERSION_FIELDS else {None}
+        if len(patterns) == 1 and None not in patterns:
             # the same file in one version folder or another: match any version, so it survives an update
-            conds.append({"field": k, "op": "regex", "value": version_pattern(str(next(iter(vals))))})
+            conds.append({"field": k, "op": "regex", "value": patterns.pop()})
         elif len(vals) == 1:                                 # present + identical across EVERY sample
             conds.append({"field": k, "op": "eq", "value": next(iter(vals))})
     spec = {"node_type": ntype or "any", "match": "all", "conditions": conds,
             "name": ("Benign: %s" % (label or det))[:120]}
+    if conds and not all(rule_node_matches(spec, _node_from_lifecycle(s)) for s in benign_samples if s.get("type") == ntype):
+        return None, options                                 # never offer one that misses what it was made from
     return spec, options
 
 
@@ -27978,6 +28282,7 @@ ALERT_REASON_TITLES = [
     (r"VirusTotal: \d+ vendors flag this .+ as malicious", "VirusTotal flags this as malicious", "intel"),
     (r"VirusTotal: \d+ vendors flag this file, mostly PUA/PUP", "VirusTotal flags this as unwanted software", ""),
     (r"VirusTotal: \d+ vendor\(s\) flagged", "A few VirusTotal vendors flag this", ""),
+    (r"The file has been changed, replaced or removed since", "About an earlier version of this file", "skip"),
     # processes
     (r"Executable runs from an unusual location", "Process running from a hidden or temporary location", ""),
     (r"Backing executable was deleted from disk", "Process running from a deleted executable", ""),
@@ -29486,7 +29791,7 @@ def recommend_response(n):
     if t == "remote" and d.get("public") and d.get("raddr"):
         return rec("block_ip", {"ip": d["raddr"]},
                    "Cut communication to this address with a reversible blackhole route.")
-    if t in ("file", "download", "ai-context") and d.get("path") and not d.get("folder"):
+    if t in ("file", "download", "ai-context") and d.get("path") and not (d.get("folder") or d.get("gone")):
         return rec("quarantine", {"path": d["path"]},
                    "Move the file to a locked quarantine folder (reversible) rather than deleting it.")
     # An untrusted MCP server (reached over the network, or fetched-and-run on each launch): pull its
@@ -29555,7 +29860,7 @@ def derive_action_target(action_id, node, registry):
     if t == "remote" and d.get("public") and d.get("raddr"):
         return {"ip": d["raddr"]}
     if t in ("file", "download", "ai-context") and d.get("path"):
-        return None if d.get("folder") else {"path": d["path"]}   # an alert about a whole folder of new files
+        return None if d.get("folder") or d.get("gone") else {"path": d["path"]}   # a whole folder, or an earlier file
     if t == "ai-mcp" and action_id in ("pin_mcp", "unpin_mcp"):
         if not (d.get("path") and d.get("server")):
             return None
@@ -43477,7 +43782,7 @@ def _svc_access_lines(meta, gaps):
     """The installer's last word on what the sensors can reach. Only a complete answer is an all-clear."""
     if gaps:
         out = ["  Still limited:"] + ["    - " + g for g in gaps]
-        if any("Full Disk Access" in g for g in gaps):
+        if _svc_needs_fda(gaps):
             out.append("  After granting Full Disk Access:  sudo python3 agent.py --restart-service")
         return out
     if (meta or {}).get("partial"):          # running, but it hasn't said what its sensors can reach
@@ -43494,7 +43799,11 @@ def _svc_gaps(meta):
     if (meta or {}).get("privilege") != "full":
         gaps.append("not running as root")
     tcc = (meta or {}).get("tcc") or {}
-    if tcc.get("enabled") and tcc.get("accessible") is False:
+    if tcc.get("enabled") and tcc.get("coverage"):
+        gaps += tcc_gaps(tcc["coverage"])
+        if tcc["coverage"].get("state") == "unknown":
+            gaps.append("privacy (TCC) databases not read yet: ask again in a minute")
+    elif tcc.get("enabled") and tcc.get("accessible") is False:      # a service older than this program
         gaps.append("privacy (TCC) databases unreadable — needs Full Disk Access")
     esf = (meta or {}).get("esf") or {}
     status = str(esf.get("status") or "").lower()
@@ -43506,7 +43815,7 @@ def _svc_gaps(meta):
 
 
 def _svc_needs_fda(gaps):
-    return any("Full Disk Access" in g for g in gaps)
+    return any("needs Full Disk Access" in g for g in gaps)
 
 
 def fda_steps(scoped):
@@ -44900,9 +45209,8 @@ def main():
         print("│  DNS:        off")
     if tcc.enabled:
         ts = tcc.summary()
-        access = ("reading TCC.db" if ts["accessible"]
-                  else ("scanning…" if not ts["status"]
-                        else "NO ACCESS — grant this Terminal Full Disk Access"))
+        access = {"full": "reading TCC.db", "partial": "reading TCC.db, but not every user's (see Sensor Health)",
+                  "unknown": "scanning…"}.get(ts["coverage"]["state"], "NO ACCESS — grant this Terminal Full Disk Access")
         print(f"│  TCC perms:  {access} — Accessibility/FDA/Screen-Rec/Input/Camera/Mic, "
               f"every {args.tcc_interval}s")
     else:

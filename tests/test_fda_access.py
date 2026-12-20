@@ -110,6 +110,74 @@ class WhatTheUserIsTold(unittest.TestCase):
         self.assertIn("/x/ScouterAgent.app", text)
 
 
+class Coverage(unittest.TestCase):
+    """The installer, the service status, the console and the fleet report all go by the same account."""
+
+    def see(self, version="27.3", **status):
+        """(coverage state, gaps the installer lists, its last lines, the fleet's TCC sensor)"""
+        c = agent.TCCCollector(baseline_file=os.path.join(tempfile.mkdtemp(), "t.json"), dbs=[])
+        c.status = {k.replace("_", " "): v for k, v in status.items()}
+        with mock.patch.object(agent.platform, "mac_ver", lambda: (version, ("", "", ""), "")):
+            tcc = c.summary()
+        meta = {"privilege": "full", "epoch": 1, "tcc": tcc}
+        gaps = agent._svc_gaps(meta)
+        item, = agent.MeshReporter._sensor_health(agent.MeshReporter.__new__(agent.MeshReporter), meta)["items"]
+        return tcc["coverage"]["state"], gaps, "\n".join(agent._svc_access_lines(meta, gaps)), item
+
+    def test_all_readable(self):
+        for status in ({"system": "ok", "user_ann": "ok"}, {"system": "ok", "user_stopped": "ok"}):
+            state, gaps, said, item = self.see(**status)
+            self.assertEqual((state, gaps, item["state"]), ("full", [], "ok"))
+            self.assertIn("Every sensor has the access it needs", said)
+
+    def test_one_blocked_among_readable_ones(self):
+        state, gaps, said, item = self.see(system="ok", user_ann="noaccess", user_bob="ok")
+        self.assertEqual((state, item["state"]), ("partial", "blind"))
+        self.assertIn("user ann", gaps[0])
+        self.assertNotIn("user bob", gaps[0])
+        self.assertIn("user ann", item["detail"])
+        self.assertNotIn("Every sensor", said)
+        self.assertFalse(agent._svc_needs_fda(gaps), "the grant is there: asking for it again wouldn't help")
+
+    def test_all_blocked(self):
+        state, gaps, said, item = self.see(system="noaccess", user_ann="noaccess")
+        self.assertEqual((state, item["state"]), ("blocked", "blind"))
+        self.assertTrue(agent._svc_needs_fda(gaps))
+        self.assertIn("--restart-service", said)
+        state, gaps, _, _ = self.see(system="noaccess", user_ann="ok")
+        self.assertEqual((state, agent._svc_needs_fda(gaps)), ("partial", True))
+
+    def test_where_macos_27_keeps_them_is_not_a_missing_grant(self):
+        state, gaps, said, item = self.see(system="ok", user="absent", user_ann="absent")
+        self.assertEqual((state, item["state"]), ("partial", "blind"))
+        self.assertIn("nothing to grant", said)
+        self.assertNotIn("Every sensor", said)
+        self.assertFalse(agent._svc_needs_fda(gaps))
+        state, gaps, _, item = self.see(version="26.5", system="ok", user_ann="absent")
+        self.assertEqual((state, gaps, item["state"]), ("full", [], "ok"), "a user who was never asked has no database")
+
+    def test_the_system_database_missing_or_damaged(self):
+        for word in ("absent", "error"):
+            state, gaps, _, item = self.see(version="26.5", system=word, user_ann="ok")
+            self.assertEqual((state, item["state"]), ("partial", "blind"), word)
+            self.assertIn("system", gaps[0])
+
+    def test_not_tried_yet_and_recovery(self):
+        state, gaps, said, item = self.see()
+        self.assertEqual((state, item["state"]), ("unknown", "ok"))
+        self.assertNotIn("Every sensor", said)
+        self.assertFalse(agent._svc_needs_fda(gaps))
+        with tempfile.TemporaryDirectory() as d:
+            c = agent.TCCCollector(baseline_file=d + "/t.json", dbs=[("system", "/x")])
+            for st, want in (("noaccess", "blocked"), ("ok", "full")):
+                with mock.patch.object(agent, "read_tcc_db", lambda p: ([], st)):
+                    c._collect()
+                self.assertEqual(c.summary()["coverage"]["state"], want)
+
+    def test_an_older_service_still_gets_an_answer(self):
+        self.assertTrue(agent._svc_needs_fda(agent._svc_gaps({"privilege": "full", "tcc": {"enabled": True, "accessible": False}})))
+
+
 class PrivacyDatabases(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

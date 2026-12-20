@@ -5418,12 +5418,14 @@ function sensorCards(m){
          + (root?'':' · your user only without sudo'));
   } else push('Host inventory','Persistence & startup items','off','—','Disabled with --no-persist.');
   const t=m.tcc||{};
-  if(t.enabled){ const acc=t.accessible!==false;
-    // macOS 27 may keep a database somewhere else: a missing one is a gap, not an empty list of grants
-    const gone=(parseInt((m.fda&&m.fda.macos)||'0',10)>=27)?(t.absent||[]):[];
-    push('Host inventory','Privacy grants (TCC)', (acc&&!gone.length)?'ok':'warn', `${t.flagged||0} flagged`,
-         (acc?'Reading the TCC databases.':'Some TCC databases unreadable — grant Full Disk Access'+(root?'':' / run with sudo')+' for full coverage.')+
-         (gone.length?' Not found where earlier macOS kept them: '+gone.join(', ')+'. macOS 27 keeps each user\'s grants (camera, microphone, automation, Files &amp; Folders) somewhere Scouter can\'t read yet, so those aren\'t watched. Grants in the system database, Full Disk Access among them, still are.':''));
+  if(t.enabled){ const cov=t.coverage||{state:t.accessible===false?'blocked':'full'};
+    push('Host inventory','Privacy grants (TCC)', cov.state==='full'?'ok':'warn', `${t.flagged||0} flagged`,
+         ({full:'Reading the TCC databases.',partial:'Reading some of the TCC databases.',unknown:'Not read yet.'}[cov.state]||'The TCC databases are unreadable.')+
+         ((cov.blocked||[]).length?' Blocked by macOS: '+cov.blocked.join(', ')+'.':'')+
+         ((cov.failed||[]).length?' Missing, damaged or in an unknown format: '+cov.failed.join(', ')+'.':'')+
+         (cov.state==='blocked'?' Grant Full Disk Access'+(root?'':' / run with sudo')+' for full coverage.':'')+
+         (cov.system&&(cov.blocked||[]).length?' The system\'s own is readable, so the Full Disk Access grant is in place.'+(root?'':' Run with sudo for every user.'):'')+
+         ((cov.unsupported||[]).length?' macOS 27 keeps each user\'s grants (camera, microphone, automation, Files & Folders) where no app can read them ('+cov.unsupported.join(', ')+'), so those aren\'t watched, and there is nothing to grant. Grants in the system database, Full Disk Access among them, still are.':''));
   } else push('Host inventory','Privacy grants (TCC)','off','—','Disabled with --no-tcc.');
   const pv=m.provenance||{};
   if(pv.enabled){
@@ -8818,14 +8820,19 @@ const SUPPRESS_SKIP=new Set(['vt','ioc','geo','signature','hashes','rule_hits','
   'argv','reasons','vt_excluded','source_urls','public']);
 const SUPPRESS_LONG=new Set(['cmdline','message','raw','command','program']);
 // An app that updates itself runs from a new version folder each time, so a suppression pinned to the full path
-// stops matching at the next update. Match any version instead (same rule as version_pattern in the agent).
-const VERSION_DIR=/\/v?\d+(?:\.\d+)+[^\/]*(?:\/[0-9a-f]{8,40})?(?=\/)/g;
+// stops matching at the next update. Match any version instead, where an updater is known to keep them. The three
+// texts and the pattern are the agent's own (version_pattern there; tests/test_noise.py compares them).
+const VERSION_PLACES=String.raw`(?:/System/Volumes/Data)?/(?:Users/[^/]+/)?(?:Library/Application Support/[^/]+(?:/[^/]+)?|(?:Applications|Library)/.+?\.framework/Versions)|/(?:opt/homebrew|usr/local)/(?:Cellar|Caskroom)/[^/]+`;
+const VERSION_NAME=String.raw`v?[0-9]{1,5}(?:\.[0-9]{1,6}){2,4}(?:[-_+](?:alpha|beta|rc|pre|dev)?\.?[0-9]{1,6})?`;
+const BUILD_NAME=String.raw`[0-9a-f]{8,40}`;
+const VERSIONED_PATH=new RegExp('^(?!.*/Downloads/)('+VERSION_PLACES+')/'+VERSION_NAME+'(?:/'+BUILD_NAME+')?(?=/)');
+const VERSION_FIELDS=new Set(['exe','path','program']);
 function versionPattern(p){
-  if(!p.startsWith('/')||/^\/(private\/)?(tmp|var\/(tmp|folders))\/|^\/dev\/shm\/|^\/Volumes\/|^\/Users\/Shared\/|\/Downloads\//.test(p)) return null;
+  const m=VERSIONED_PATH.exec(p);
+  if(!m||p.includes('\n')) return null;
   const esc=t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  let out='^', at=0, m; VERSION_DIR.lastIndex=0;
-  while((m=VERSION_DIR.exec(p))){ out+=esc(p.slice(at,m.index))+(m[0].lastIndexOf('/')>0?'/[^/]+/[^/]+':'/[^/]+'); at=m.index+m[0].length; }
-  return at?out+esc(p.slice(at))+'$':null;
+  const out='^'+esc(m[1])+'/'+VERSION_NAME+'(?:/'+BUILD_NAME+')?'+esc(p.slice(m[0].length))+'$';
+  return out.length<=500?out:null;
 }
 function suppressFields(full){
   const det=full.detail||{}, out=[];
@@ -8833,10 +8840,11 @@ function suppressFields(full){
     if(SUPPRESS_SKIP.has(k)) continue;
     const v=det[k];
     if(v==null||typeof v==='object'||Array.isArray(v)) continue;
-    const anyVersion=(k==='exe'||k==='path'||k==='program')?versionPattern(String(v)):null;
+    const anyVersion=VERSION_FIELDS.has(k)?versionPattern(String(v)):null;
     if(anyVersion){ out.push({field:k, value:anyVersion, op:'regex', anyVersion:true}); continue; }
     out.push({field:k, value:String(v), op:SUPPRESS_LONG.has(k)?'icontains':'eq'});
   }
+  if(det.signature&&det.signature.team) out.push({field:'signature.team', value:String(det.signature.team), op:'eq'});
   const h=det.hashes||{};
   if(h.sha256) out.push({field:'hashes.sha256', value:h.sha256, op:'eq'});
   if(full.label) out.push({field:'label', value:String(full.label), op:'eq'});
@@ -8902,7 +8910,7 @@ function suppressRender(){
     h+=`<div style="font-weight:600;font-size:12px;margin-bottom:3px">Suppress future <b>${esc(ctx.type)}</b> alerts matching:</div>`;
     h+=`<div class="hint" style="margin-bottom:7px">Tick the key/value pairs to match on (multiple = ALL must match). Future alerts that match drop to routine — they stop firing, but stay visible for context.</div>`;
     if(!ctx.fields.length) h+='<div class="hint">No suppressable fields on this alert.</div>';
-    if(ctx.fields.some(f=>f.anyVersion)) h+='<div class="hint" style="margin-bottom:7px">This program\'s path has a version number in it. The pattern below matches any version, so the suppression keeps working after the app updates.</div>';
+    if(ctx.fields.some(f=>f.anyVersion)) h+='<div class="hint" style="margin-bottom:7px">This program\'s path has a version number in it. The pattern below matches any version, so the suppression keeps working after the app updates. Tick signature.team too, if it is there, to cover only that developer.</div>';
     ctx.fields.forEach((f,i)=>{
       const ops=SUPPRESS_OPS.map(o=>`<option value="${o}"${o===f.op?' selected':''}>${o}</option>`).join('');
       h+=`<div style="display:flex;gap:5px;align-items:center;margin-bottom:4px">`+
@@ -9022,7 +9030,7 @@ function respTarget(type,det){
   if(!det) return null;
   if(type==='process') return det.pid!=null?Object.assign({pid:det.pid}, det.started?{started:det.started}:{}):null;
   if(type==='remote')  return det.raddr?{ip:det.raddr}:null;
-  if(type==='file'||type==='download'||type==='ai-context') return det.path&&!det.folder?{path:det.path}:null;
+  if(type==='file'||type==='download'||type==='ai-context') return det.path&&!det.folder&&!det.gone?{path:det.path}:null;
   // an untrusted MCP server entry — reversibly removable from its config (Phase 6 config-quarantine)
   // a version that was checked and is not yet pinned exactly lets it be pinned (pin_mcp) instead
   // two projects in one config can each have a server by this name: block_key and project say which entry

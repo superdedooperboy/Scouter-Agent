@@ -149,9 +149,11 @@ registered bundle id, or runs from a suspicious location.
 > and the startup banner / `meta.tcc.status` reports `noaccess`. Tune with `--tcc-interval`;
 > disable with `--no-tcc`. On macOS 27.3 and later, a Full Disk Access grant limited to chosen folders gives the
 > service no access at all: Choose **Bypass System Protections** (see [Installation](installation.md)). On macOS 27
-> each user's `TCC.db` is no longer in `~/Library/Application Support/com.apple.TCC/`; the Sensor Health card says
-> so (`meta.tcc.absent`; a database macOS blocks is `noaccess`, not absent), and per-user grants aren't watched
-> until Scouter reads the new place. Allowed permission types Scouter doesn't know yet, such as 27.3's System & App
+> each user's `TCC.db` is no longer in `~/Library/Application Support/com.apple.TCC/`, and no app can read the new
+> place, so per-user grants aren't watched. `meta.tcc.coverage` says what was read (`full`, `partial`, `blocked` or
+> `unknown`) and lists what wasn't: `blocked` by macOS, `failed` (damaged, or the system's own is missing) and
+> `unsupported` (macOS 27, where there is nothing to grant). The installer, `--service-status`, the Sensor Health
+> card and the fleet report all go by it. Allowed permission types Scouter doesn't know yet, such as 27.3's System & App
 > Protection Override, are listed in `meta.tcc.unrecognized`.
 
 ## Remote access (services + SSH keys)

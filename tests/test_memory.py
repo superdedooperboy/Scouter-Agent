@@ -255,7 +255,9 @@ class Cases(unittest.TestCase):
         with open(self.path, "w") as f:
             json.dump({"x1": rec, "bad": 3}, f)
         was = read(self.path)
-        s = self.store()
+        with mock.patch("builtins.print"):
+            s = self.store()
+        self.assertEqual([x["id"] for x in s.skipped], ["bad"])
         self.assertEqual(s.get("x1")["member_meta"], {"a": {"label": "A"}})
         s.set_title("x1", "mine")
         self.assertEqual(self.store().get("x1")["title"], "mine")           # not taken over twice
@@ -265,8 +267,210 @@ class Cases(unittest.TestCase):
         late = int(time.time()) + 50
         with open(self.path, "w") as f:
             json.dump({"x1": dict(rec, title="theirs", ts=late), "x2": dict(rec, id="x2", case_no=8)}, f)
+        with mock.patch("builtins.print"):
+            s = self.store()
+        self.assertEqual((s.get("x1")["title"], s.get("x2")["case_no"], s._next_case), ("mine", 8, 9))
+        self.assertEqual([x["id"] for x in s.skipped], [])
+        self.assertTrue([e for e in s.get("x1")["events"] if e["kind"] == "conflict"])
+
+    def older(self):
+        """The case store of Scouter 1.18.3, working on incidents.json as it did."""
+        with open(os.path.join(HERE, "fixtures", "incident_store_1_18_3.py.txt"), encoding="utf-8") as f:
+            src = f.read()
+        ns = dict(vars(agent))
+        exec(compile(src, "incident_store_1_18_3", "exec"), ns)        # noqa: S102 - a fixed copy of released code
+        return ns["IncidentStore"](path=self.path)
+
+    def test_the_older_store_is_the_released_one(self):
+        try:
+            rel = subprocess.run(["git", "-C", AGENT_DIR, "show", "a8b4fb0:./agent.py"], capture_output=True,
+                                 text=True, timeout=30)
+        except OSError:
+            self.skipTest("no git")
+        if rel.returncode:
+            self.skipTest("the 1.18.3 commit isn't in this checkout")
+        src = rel.stdout[rel.stdout.index("class IncidentStore:"):]
+        src = src[:re.search(r"\n(?=class |def |[A-Za-z_]+ = |# ----)", src).start()]
+        with open(os.path.join(HERE, "fixtures", "incident_store_1_18_3.py.txt"), encoding="utf-8") as f:
+            fixture = f.read()
+        fixture = fixture[fixture.index("class IncidentStore:"):]
+        squeeze = lambda s: [ln.rstrip() for ln in s.splitlines() if ln.strip()]
+        self.assertEqual(squeeze(fixture), squeeze(src))
+
+    def legacy(self, **cases):
+        with open(self.path, "w") as f:
+            json.dump(cases, f)
+
+    def test_one_bad_record_takes_nothing_else_offline(self):
         s = self.store()
-        self.assertEqual((s.get("x1")["title"], s.get("x2")["case_no"], s._next_case), ("theirs", 8, 9))
+        mine = self.closed_case(s, "a", "b")                    # only in incidents.db
+        s.db.close()
+        good = {"id": "g1", "status": "open", "created": 5, "last_seen": int(time.time()), "case_no": 40,
+                "members": ["c", "d"], "manual": True, "notes": [{"ts": 1, "text": "legacy note"}]}
+        self.legacy(g1=good, bad=dict(good, id="bad", case_no="bad"), worse=dict(good, id="worse", members="x"))
+        with mock.patch("builtins.print") as said:
+            s = self.store()
+        self.assertIsNotNone(s.db)
+        self.assertEqual(s.problem, "")
+        self.assertEqual([n for n in os.listdir(self.dir) if ".corrupt-" in n], [])
+        self.assertEqual({c["id"] for c in s.list()}, {mine, "g1"})
+        self.assertEqual([(x["id"], x["fields"]) for x in s.skipped], [("bad", ["case_no"]), ("worse", ["members"])])
+        self.assertIn("bad, worse", str(said.call_args_list))
+        self.assertIsNotNone(s.add_note("g1", "after"))
+        s.db.close()
+        for _ in range(2):                                      # and after two more restarts
+            with mock.patch("builtins.print"):
+                s = self.store()
+            self.assertEqual([n["text"] for n in s.get("g1")["notes"]], ["legacy note", "after"])
+            self.assertEqual(s.get(mine)["notes"][0]["text"], "what I found")
+            self.assertEqual(len(s.skipped), 2)
+            s.db.close()
+
+    def test_a_case_the_database_cannot_read_is_left_alone(self):
+        s = self.store()
+        keep = self.closed_case(s, "a", "b")
+        hurt = self.closed_case(s, "c", "d")
+        broken = '{"status": "closed", "case_no": 2, "members": 7}'
+        s.db.execute("UPDATE cases SET body=? WHERE id=?", (broken, hurt))
+        s.db.commit()
+        s.db.close()
+        with mock.patch("builtins.print"):
+            s = self.store()
+        self.assertEqual(([c["id"] for c in s.list()], [x["id"] for x in s.skipped]), ([keep], [hurt]))
+        n = s.add_members("new", [{"id": "e"}])[0]["case_no"]
+        self.assertGreater(n, 2)
+        s._save(force=True)
+        row = s.db.execute("SELECT body FROM cases WHERE id=?", (hurt,)).fetchone()[0]
+        self.assertEqual(row, broken)
+
+    def test_nothing_looks_saved_that_was_not(self):
+        with mock.patch.object(agent.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+                mock.patch("builtins.print"):
+            s = self.store()
+        self.assertIsNone(s.db)
+        self.assertIn("database is locked", s.problem)
+        self.assertEqual([n for n in os.listdir(self.dir) if ".corrupt-" in n], [])
+        s.reconcile([cluster("a", "b")])                        # correlation goes on, in memory
+        iid = next(iter(s.data))
+        self.assertIsNone(s.add_note(iid, "x"))
+        self.assertIsNone(s.set_title(iid, "x"))
+        self.assertIsNone(s.set_status(iid, "closed", "Benign"))
+        self.assertEqual(s.set_status_many([iid], "closed"), [])
+        self.assertEqual(s.add_members("new", [{"id": "q"}]), (None, "new"))
+        self.assertIsNone(s.remove_members(iid, ["a"]))
+        self.assertNotIn("notes", s.data[iid])
+        # and the console says why
+        cache = mock.Mock(incidents=s, mesh_write_token="", console_auth=None)
+        hd = agent.make_handler(cache).__new__(agent.make_handler(cache))
+        sent = {}
+        hd._send_json = lambda body, status=200: sent.update(body=body, status=status)
+        self.assertTrue(hd._case_refused())
+        self.assertEqual((sent["status"], sent["body"]["ok"]), (503, False))
+        self.assertIn("database is locked", sent["body"]["error"])
+
+    def test_a_save_that_fails_is_not_acknowledged(self):
+        s = self.store()
+        iid = self.closed_case(s, "a", "b")
+        real, s.db = s.db, mock.MagicMock()
+        s.db.__enter__.side_effect = sqlite3.OperationalError("disk I/O error")
+        self.assertIsNone(s.add_note(iid, "kept for later"))
+        self.assertIn("disk I/O error", s.problem)
+        s.db = real
+        self.assertTrue(s._save(force=True))
+        self.assertEqual(s.problem, "")
+        self.assertEqual(self.store().get(iid)["notes"][-1]["text"], "kept for later")
+
+    def test_edits_made_by_the_older_version_come_back(self):
+        s = self.store()
+        iid = self.closed_case(s, "a", "b")
+        s.WARM_SECS = -1
+        s._save(force=True)
+        with open(self.path, "w") as f:                         # as 1.18.3 had it when the user upgraded
+            json.dump({iid: dict(s.get(iid), id=iid)}, f)
+        s.db.execute("DELETE FROM meta")
+        s.db.commit()
+        s.db.close()
+        s = self.store()                                        # the upgrade: taken over
+        s.db.close()
+        old = self.older()                                      # back to 1.18.3, within the same second
+        old.add_note(iid, "written in 1.18.3")
+        old.set_title(iid, "from 1.18.3")
+        old.add_members(iid, [{"id": "c", "label": "C"}])
+        old.remove_members(iid, ["a"])
+        old._save(force=True)
+        s = self.store()                                        # and up again
+        got = s.get(iid)
+        self.assertEqual([n["text"] for n in got["notes"]], ["what I found", "written in 1.18.3"])
+        self.assertEqual(got["title"], "from 1.18.3")
+        self.assertEqual((got["manual_members"], got["removed_members"]), (["c"], ["a"]))
+        self.assertEqual(s._read(iid)["member_meta"]["c"]["label"], "C")
+        s.db.close()
+        s = self.store()                                        # a second start takes nothing twice
+        again = s.get(iid)
+        self.assertEqual((again["notes"], again["events"]), (got["notes"], got["events"]))
+
+    def test_both_versions_changed_the_case(self):
+        s = self.store()
+        iid = self.closed_case(s, "a", "b")
+        with open(self.path, "w") as f:
+            json.dump({iid: dict(s.get(iid), id=iid)}, f)
+        s.db.execute("DELETE FROM meta")
+        s.db.commit()
+        s.db.close()
+        s = self.store()
+        s.set_title(iid, "mine")
+        s.add_note(iid, "noted here")
+        s.db.close()
+        old = self.older()
+        old.set_title(iid, "theirs")
+        old.add_note(iid, "noted there")
+        old._save(force=True)
+        s = self.store()
+        got = s.get(iid)
+        self.assertEqual(got["title"], "mine")
+        self.assertEqual(sorted(n["text"] for n in got["notes"]), ["noted here", "noted there", "what I found"])
+        clash = [e["detail"] for e in got["events"] if e["kind"] == "conflict"]
+        self.assertEqual(len(clash), 1)
+        self.assertIn('"theirs"', clash[0])
+        self.assertIn('"mine"', clash[0])
+
+    def test_case_numbers_are_never_shared(self):
+        s = self.store()
+        one = self.closed_case(s, "a", "b")
+        self.assertEqual(s.get(one)["case_no"], 1)
+        with open(self.path, "w") as f:
+            json.dump({one: dict(s.get(one), id=one)}, f)
+        s.db.execute("DELETE FROM meta")
+        s.db.commit()
+        s.db.close()
+        s = self.store()
+        two = s.add_members("new", [{"id": "x"}])[1]            # #2, here
+        s.db.close()
+        old = self.older()                                      # 1.18.3 also makes its #2
+        theirs = old.add_members("new", [{"id": "y"}])[1]
+        old._save(force=True)
+        for _ in range(3):                                      # and the numbers hold across restarts
+            s = self.store()
+            nums = {i: s.get(i)["case_no"] for i in (one, two, theirs)}
+            self.assertEqual((nums[one], nums[two]), (1, 2))
+            self.assertEqual(len(set(nums.values())), 3)
+            self.assertTrue(any("#2" in e["detail"] for e in s.get(theirs)["events"] if e["kind"] == "renumbered"))
+            s.db.close()
+
+    def test_a_database_made_before_copies_were_kept(self):
+        rec = {"id": "x1", "status": "open", "created": 5, "last_seen": int(time.time()), "case_no": 3, "manual": True,
+               "members": ["a", "b"], "title": "first"}
+        self.legacy(x1=rec)
+        s = self.store()
+        s.db.execute("DELETE FROM legacy")
+        s.db.execute("DELETE FROM meta WHERE key='json_base'")
+        s.db.commit()
+        s.set_title("x1", "mine")
+        s.db.close()
+        s = self.store()                                        # the file is unchanged: no conflict, nothing lost
+        self.assertEqual(s.get("x1")["title"], "mine")
+        self.assertFalse([e for e in s.get("x1").get("events") or [] if e["kind"] == "conflict"])
+        self.assertEqual(s.db.execute("SELECT COUNT(*) FROM legacy").fetchone()[0], 1)
 
     def test_a_damaged_database_is_kept_aside(self):
         with open(self.path, "w") as f:
@@ -429,7 +633,8 @@ class AlertArchive(unittest.TestCase):
         self.assertNotIn("fetch('/api/alerts?all=1')", page)
         self.assertIn("if(alertsBusy){ alertsAgain=alertsAgain||full; return; }", page)
 
-    def test_the_page_puts_new_answers_into_the_archive(self):
+    def page(self, script):
+        """Run the page's own alert code with a fetch the test answers, in order. Returns what `script` printed."""
         jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
         engine = jsc if os.path.exists(jsc) else shutil.which("node")
         if not engine:
@@ -438,33 +643,81 @@ class AlertArchive(unittest.TestCase):
         code = page[page.index("let alertsBusy=false"):page.index("function timeAgo(sec){")]
         sup = page[page.index("function suppressOpenFromAlert("):page.index("function suppressOpenManage(")]
         js = """var histAlerts=[], histIndex=new Map(), asked=[], waiting=[], currentTab='alerts', showClosed=false, pendingAlertOpen=null;
-var R=new Map(), shown=0, el={style:{}}, document={hidden:false, getElementById:()=>el}, suppressState={};
+var R=new Map(), shown=0, el={style:{}}, document={hidden:false, getElementById:()=>el}, suppressState={}, toasts=[];
 var updateSevCounts=()=>{}, renderAlerts=()=>{shown++;}, triageSelectOpen=()=>false, selectAlert=()=>{};
 var wantsFullAlerts=()=>currentTab==='alerts', suppressFields=f=>Object.keys(f.detail), suppressLoad=()=>{}, suppressRender=()=>{};
-var suppressNodeFor=id=>histIndex.get(id);
-var fetch=u=>{ asked.push(u); return new Promise(r=>waiting.push(v=>r({json:()=>v}))); };
-var A=(id,st,d)=>Object.assign({node_id:id,triage_status:st,last_seen:1}, d?{detail:{exe:id}}:{});
-var tick=async()=>{ for(let i=0;i<12;i++) await null; }, answer=async l=>{ waiting.shift()({ok:true,alerts:l}); await tick(); };
+var suppressNodeFor=id=>histIndex.get(id), esc=s=>String(s);
+var fetch=u=>{ asked.push(u); return new Promise(r=>{ const f=v=>r({json:()=>v}); f.u=u; waiting.push(f); }); };
+var A=(id,st,d,seen)=>Object.assign({node_id:id,triage_status:st,last_seen:seen||1}, d?{detail:{exe:id}}:{});
+var tick=async()=>{ for(let i=0;i<12;i++) await null; };
+var reply=async v=>{ waiting.shift()(v); await tick(); }, answer=l=>reply({ok:true,alerts:l});
+var answerTo=async (u,l)=>{ const i=waiting.findIndex(f=>f.u===u); waiting.splice(i,1)[0]({ok:true,alerts:l}); await tick(); };
 """ + code + sup + """
+retryToast=(title,body,again)=>toasts.push([title,body,again]);
+var show=()=>histAlerts.map(a=>a.node_id+':'+a.triage_status+':'+a.last_seen+(a.detail?':e':'')).sort();
 (async()=>{ var out={};
-fetchHistAlerts(); fetchHistAlerts(); fetchHistAlerts(); out.first=asked.slice();
-await answer([A('a','closed'),A('b','open',1),A('c','closed')]); out.again=asked.length-1; if(waiting.length) await answer([A('a','closed'),A('b','open',1),A('c','closed')]);
-asked=[]; fetchHistAlerts(); out.poll=asked.slice(); await answer([A('d','open',1)]);
-out.state=histAlerts.map(a=>a.node_id+':'+a.triage_status).sort(); out.stale=alertsStale;
-asked=[]; suppressOpenFromAlert('a'); out.one=asked.slice(); out.before=el.style.display||''; await answer([A('a','closed',1)]); out.open=el.style.display; out.fields=suppressState.ctx.fields;
-asked=[]; needAlert('a'); out.none=asked.length; document.hidden=true; alertsFullAt=1; fetchHistAlerts(); out.hidden=asked.slice();
-(typeof print==='function'?print:console.log)(JSON.stringify(out)); })();"""
+""" + script + """
+(typeof print==='function'?print:console.log)(JSON.stringify(out)); })().catch(e=>(typeof print==='function'?print:console.log)(JSON.stringify({error:String(e)})));"""
         path = os.path.join(self.dir, "t.js")
         with open(path, "w", encoding="utf-8") as f:
             f.write(js)
         p = subprocess.run([engine, path], capture_output=True, text=True, timeout=60)
         out = json.loads(p.stdout.strip() or p.stderr)
+        self.assertNotIn("error", out)
+        return out
+
+    def test_the_page_puts_new_answers_into_the_archive(self):
+        out = self.page("""
+fetchHistAlerts(); fetchHistAlerts(); fetchHistAlerts(); out.first=asked.slice();
+await answer([A('a','closed'),A('b','open',1),A('c','closed')]); out.again=asked.length-1; if(waiting.length) await answer([A('a','closed'),A('b','open',1),A('c','closed')]);
+asked=[]; fetchHistAlerts(); out.poll=asked.slice(); await answer([A('d','open',1)]);
+out.state=histAlerts.map(a=>a.node_id+':'+a.triage_status).sort(); out.stale=alertsStale;
+asked=[]; suppressOpenFromAlert('a'); out.one=asked.slice(); out.before=el.style.display||''; await answer([A('a','closed',1)]); out.open=el.style.display; out.fields=suppressState.ctx.fields;
+asked=[]; loadAlert('a'); out.none=asked.length; document.hidden=true; alertsFullAt=1; fetchHistAlerts(); out.hidden=asked.slice();
+""")
         self.assertEqual(out["first"], ["/api/alerts?all=1&brief=1"])
         self.assertLessEqual(out["again"], 1)                         # however often it was asked meanwhile
         self.assertEqual(out["poll"], ["/api/alerts"])
         self.assertEqual((out["state"], out["stale"]), (["a:closed", "b:closed", "c:closed", "d:open"], True))
         self.assertEqual((out["one"], out["before"], out["open"], out["fields"]), (["/api/alerts?id=a"], "", "flex", ["exe"]))
         self.assertEqual((out["none"], out["hidden"]), (0, ["/api/alerts"]))
+
+    def test_suppress_waits_for_the_evidence_the_detail_view_asked_for(self):
+        out = self.page("""
+await (fetchHistAlerts(), answer([A('a','closed'), A('b','closed')]));
+asked=[]; loadAlert('a'); suppressOpenFromAlert('a'); suppressOpenFromAlert('a');
+out.asked=asked.slice(); out.early=el.style.display||'';
+await answer([A('a','closed',1)]); out.open=el.style.display; out.fields=suppressState.ctx.fields;
+el.style.display=''; asked=[]; suppressOpenFromAlert('b'); await reply({ok:false, error:'database is locked'});
+out.failed=[el.style.display||'', toasts.length, toasts[0][1]];
+asked=[]; toasts[0][2](); out.retry=asked.slice(); await answer([A('b','closed',1)]); out.after=[el.style.display, suppressState.ctx.fields];
+el.style.display=''; histAlerts.push(A('z','closed')); histIndex.set('z', histAlerts[histAlerts.length-1]);
+suppressOpenFromAlert('z'); await answer([]); out.empty=[el.style.display||'', toasts.length];
+""")
+        self.assertEqual((out["asked"], out["early"]), (["/api/alerts?id=a"], ""))     # one request, no dialog yet
+        self.assertEqual((out["open"], out["fields"]), ("flex", ["exe"]))
+        self.assertEqual(out["failed"], ["", 1, "database is locked"])
+        self.assertEqual((out["retry"], out["after"]), (["/api/alerts?id=b"], ["flex", ["exe"]]))
+        self.assertEqual(out["empty"], ["", 2])
+
+    def test_a_late_answer_never_undoes_a_newer_poll(self):
+        out = self.page("""
+await (fetchHistAlerts(), answer([A('a','closed'), A('b','closed'), A('c','closed'), A('d','closed', 0, 5)]));
+var pa=loadAlert('a'), pb=loadAlert('b'), pc=loadAlert('c');
+await answerTo('/api/alerts?id=a', [A('a','closed',1,1)]);     // a: its answer first, then the poll
+fetchHistAlerts();
+await answerTo('/api/alerts', [A('a','open',1,2), A('b','open',0,1), A('c','open',1,2)]);   // b reopened in the same second; c moved on
+await answerTo('/api/alerts?id=b', [A('b','closed',1,1)]);     // b's answer: the same alert, as it was
+await answerTo('/api/alerts?id=c', [A('c','closed',1,1)]);     // c's late answer: older than the poll
+out.state=show(); out.c=await pc;
+alertsFullAt=0; currentTab='alerts'; var pd=loadAlert('d'); fetchHistAlerts(30000);
+await answerTo('/api/alerts?all=1&brief=1', [A('a','open',1,2)]);   // a full read without d: it was removed
+await answerTo('/api/alerts?id=d', [A('d','closed',1,5)]); out.d=await pd; out.after=show();
+""")
+        self.assertEqual(out["state"], ["a:open:2:e", "b:open:1:e", "c:open:2:e", "d:closed:5"])
+        self.assertEqual(out["c"]["triage_status"], "open")
+        self.assertIsNone(out["d"])
+        self.assertEqual(out["after"], ["a:open:2:e"])
 
 
 class VirusTotalCache(unittest.TestCase):

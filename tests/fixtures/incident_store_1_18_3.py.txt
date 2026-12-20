@@ -1,0 +1,418 @@
+# IncidentStore as released in Scouter 1.18.3 (commit a8b4fb0, agent.py), unchanged. tests/test_memory.py runs it
+# against this version's incidents.db, as the older version a user goes back to. Not imported by the agent.
+class IncidentStore:
+    """Persists correlated-incident identity + case management across snapshots (incidents.json). Each
+    snapshot recomputes clusters (correlate_incidents); reconcile() matches each cluster to an existing
+    incident by member overlap, so an incident keeps a **stable id** — plus its shared status, human case
+    number, title, running case notes, activity log, and any *manually pinned/removed* member alerts — as
+    auto members join and leave. Incidents are the 'case object' analysts work: notes and manual
+    add/remove of alerts survive the auto-correlation. Distinct from the per-node triage in TriageStore."""
+
+    def __init__(self, path=INCIDENTS_FILE):
+        self.path = path
+        self.lock = threading.Lock()
+        self.data = {}          # incident id -> record
+        self._last_save = 0.0
+        self._next_case = 1     # monotonic human case number (#1, #2, …)
+        self._upgrades = []     # severity upgrades since the last take_upgrades() (drained, not kept)
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                self.data = {k: v for k, v in d.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            self.data = {}
+        self._next_case = 1 + max([r.get("case_no", 0) for r in self.data.values()] or [0])
+
+    def _save(self, force=False):
+        # Reconcile runs every snapshot (~3s); throttle disk writes to keep I/O sane. Case edits
+        # (status / notes / membership) force an immediate save.
+        now = time.time()
+        if not force and now - self._last_save < 10:
+            return
+        self._last_save = now
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def _assign_case_no(self, rec):
+        if not rec.get("case_no"):
+            rec["case_no"] = self._next_case
+            self._next_case += 1
+
+    MEMBER_META_MAX = 400          # per incident; an investigation is a case file, not an archive
+
+    @staticmethod
+    def capture_member(m):
+        """A bounded snapshot of one alert, kept ON the incident.
+
+        An investigation outlives its evidence: `proc:<pid>` node ids die with the process, and the
+        alerts table is capped, so a case opened last month can end up listing five members that exist
+        nowhere — no live node, no stored alert, nothing to drill into. Capturing the alert when it
+        joins the case is what makes the case readable later."""
+        if not isinstance(m, dict):
+            return None
+        det = m.get("detail") or {}
+        if isinstance(det, dict):
+            det = {k: (str(v)[:600] if not isinstance(v, (int, float, bool, type(None))) else v)
+                   for k, v in list(det.items())[:40]}
+        else:
+            det = {}
+        reasons = [{"text": str((r or {}).get("text") or "")[:300], "mitre": (r or {}).get("mitre")}
+                   for r in (m.get("reasons") or [])[:8] if isinstance(r, dict)]
+        return {"label": m.get("label"), "type": m.get("type"), "severity": m.get("severity"),
+                "score": m.get("score"), "techniques": (m.get("techniques") or [])[:8],
+                "reasons": reasons, "detail": det,
+                "first_seen": m.get("first_seen"), "last_seen": m.get("last_seen"),
+                "captured": int(time.time())}
+
+    def _capture_members(self, rec, members):
+        """Record evidence for members we have not captured before. First capture wins: a later
+        snapshot of the same node is usually thinner, and the point is what it looked like when it
+        mattered."""
+        meta = rec.setdefault("member_meta", {})
+        for m in (members or []):
+            mid = m.get("id") if isinstance(m, dict) else m
+            if not mid or mid in meta:
+                continue
+            cap = self.capture_member(m) if isinstance(m, dict) else None
+            if cap:
+                meta[mid] = cap
+        if len(meta) > self.MEMBER_META_MAX:
+            for k in list(meta)[: len(meta) - self.MEMBER_META_MAX]:
+                meta.pop(k, None)
+
+    def _event(self, rec, kind, detail):
+        """Append to the incident's append-only activity log (created / member add-remove / status / note)."""
+        rec.setdefault("events", []).append(
+            {"ts": int(time.time()), "iso": iso_utc_ms(), "kind": kind, "detail": str(detail)[:400]})
+        rec["events"] = rec["events"][-300:]
+
+    def _public(self, rec, iid=None):
+        """A copy safe to hand the UI/API. member_meta rides along: it is the only record of members
+        whose node is gone and whose stored alert has aged out, and without it the case reads as a
+        list of names with nothing behind them."""
+        o = dict(rec)
+        o["member_meta"] = {k: v for k, v in (rec.get("member_meta") or {}).items()
+                            if k in set(rec.get("members") or [])}
+        if iid:
+            o["id"] = iid
+        o["first_seen"] = rec.get("created")
+        return o
+
+    def _emit(self, iid, rec, base, now, member_to_incident, out):
+        """Merge manual membership into `base` (a cluster dict, possibly empty), recompute the display
+        fields over the EFFECTIVE member set (auto ∪ pinned − removed), and record the output incident."""
+        manual = rec.get("manual_members") or []
+        removed = set(rec.get("removed_members") or [])
+        auto_members = base.get("members") or []
+        eff = [m for m in dict.fromkeys(list(auto_members) + list(manual)) if m not in removed]
+        meta = rec.setdefault("member_meta", {})
+        for _mid, _cap in (base.get("member_meta") or {}).items():
+            if _mid and _cap and _mid not in meta:
+                meta[_mid] = _cap                 # auto-correlated members get evidence too
+        if len(meta) > self.MEMBER_META_MAX:
+            for _k in list(meta)[: len(meta) - self.MEMBER_META_MAX]:
+                meta.pop(_k, None)
+        labels = dict(base.get("member_labels") or {})
+        types = dict(base.get("types") or {})
+        techniques = set(base.get("techniques") or [])
+        sevs = [base.get("severity") or "info"]
+        for m in manual:
+            if m not in eff:
+                continue
+            md = meta.get(m, {})
+            labels.setdefault(m, md.get("label") or m)
+            if m not in auto_members:                # a purely-manual member: fold its meta into the totals
+                types[md.get("type") or m.split(":")[0]] = types.get(md.get("type") or m.split(":")[0], 0) + 1
+                sevs.append(md.get("severity") or "info")
+                techniques.update(md.get("techniques") or [])
+        severity = max(sevs, key=lambda s: SEVERITY_ORDER.index(s) if s in SEVERITY_ORDER else 0)
+        # A case gets worse the moment a member worse than anything already in it correlates in, and
+        # that is the single most decision-relevant thing an investigation ever does. It used to
+        # happen entirely silently: the number changed between two glances at the console and
+        # nothing recorded it, nothing said so, and nothing reconsidered the response that was
+        # chosen back when the case looked milder. Record it, announce it, and re-open the decision.
+        #
+        # Only UPGRADES. A case drifts back down as members are triaged closed, which is ordinary
+        # housekeeping and not worth a line in the log, let alone a banner.
+        prior = rec.get("severity")
+        if prior and prior != severity and _sev_rank(severity) > _sev_rank(prior):
+            self._event(rec, "severity", "Raised %s \u2192 %s by %s"
+                        % (prior, severity, self._upgrade_cause(rec, eff, meta, labels, severity)))
+            rec["severity_raised_at"] = now
+            self._upgrades.append({"id": iid, "case_no": rec.get("case_no"),
+                                   "title": rec.get("title") or "", "from": prior, "to": severity,
+                                   "members": list(eff), "size": len(eff), "ts": now})
+        rec.update({"members": eff, "last_seen": now, "severity": severity, "size": len(eff),
+                    "techniques": sorted(techniques),
+                    "indicators": base.get("indicators") or rec.get("indicators") or [],
+                    "types": types, "member_labels": labels})
+        rec.setdefault("created", now)
+        self._assign_case_no(rec)
+        for m in eff:
+            member_to_incident[m] = iid
+        out.append(self._public(rec, iid))
+
+    def _upgrade_cause(self, rec, eff, meta, labels, severity):
+        """Which member pushed the case to this level. "Raised medium to high" is a fact; "raised by
+        Keychain dumped via security CLI" is the thing an analyst can act on, so name it — and name
+        the newest one, because on a tie that is the alert that just arrived."""
+        seen = set(rec.get("members") or [])
+        culprits = [m for m in eff
+                    if (meta.get(m, {}).get("severity") or "info") == severity]
+        fresh = [m for m in culprits if m not in seen] or culprits
+        if not fresh:
+            return "a new member alert"
+        m = fresh[-1]
+        return "\u201c%s\u201d" % (labels.get(m) or meta.get(m, {}).get("label") or m)
+
+    def log_event(self, iid, kind, detail):
+        """Append to one case's activity log from outside the store (a case-wide action, say), so
+        what was done to a case is recorded on the case rather than only in the response audit."""
+        with self.lock:
+            rec = self.data.get(iid)
+            if not rec:
+                return {"ok": False, "error": "no such case"}
+            self._event(rec, kind, detail)
+            self._save(force=True)
+        return {"ok": True}
+
+    def take_upgrades(self):
+        """Drain the severity upgrades seen since the last call. The store records them; deciding
+        what they mean — notify, re-evaluate, both — belongs to the snapshot that asked."""
+        with self.lock:
+            out, self._upgrades = list(self._upgrades), []
+        return out
+
+    def reconcile(self, clusters):
+        """Assign a stable id to each cluster (matching prior incidents by member overlap), merge any
+        manual membership, and return enriched incident dicts + a member->id mapping."""
+        now = int(time.time())
+        with self.lock:
+            member_index = {}
+            sig_index = {}
+            for iid, rec in self.data.items():
+                for m in (rec.get("members") or []):
+                    member_index.setdefault(m, []).append(iid)
+                s = rec.get("sig")
+                if s:
+                    sig_index.setdefault(s, []).append(iid)
+            out, used, member_to_incident = [], set(), {}
+            for c in clusters:
+                iid = None
+                # First match on the cluster's STABLE signature (see correlate_incidents): this is what
+                # keeps a recurring cluster — a daemon churning ephemeral listen ports, a parent
+                # respawning short-lived children — on ONE investigation instead of minting a new one
+                # every snapshot. Member-overlap stays as the fallback for legacy incidents written
+                # before sigs were stable and for manually pinned membership.
+                csig = c.get("sig")
+                if csig:
+                    for cand_iid in sig_index.get(csig, []):
+                        if cand_iid not in used and cand_iid in self.data:
+                            iid = cand_iid
+                            break
+                if iid is None:
+                    cand = {}
+                    for m in c["members"]:
+                        for mi in member_index.get(m, []):
+                            cand[mi] = cand.get(mi, 0) + 1
+                    if cand:                                # reuse the best-overlap prior incident (tiebreak oldest)
+                        iid = sorted(cand.items(),
+                                     key=lambda kv: (-kv[1], self.data.get(kv[0], {}).get("created", now)))[0][0]
+                if iid is None or iid in used:              # new incident (or a split producing a fresh one)
+                    iid = uuid.uuid4().hex[:12]
+                    self.data[iid] = {"id": iid, "created": now, "status": "open"}
+                    self._event(self.data[iid], "created", "Auto-created from correlated alerts")
+                if csig:
+                    self.data[iid]["sig"] = csig            # keep the incident's stable id current
+                used.add(iid)
+                self._emit(iid, self.data[iid], c, now, member_to_incident, out)
+            # manual cases (or auto ones with pinned members) that no cluster matched this cycle still emit
+            for iid, rec in list(self.data.items()):
+                if iid in used:
+                    continue
+                pinned = [m for m in (rec.get("manual_members") or [])
+                          if m not in set(rec.get("removed_members") or [])]
+                if rec.get("manual") or pinned:
+                    used.add(iid)
+                    self._emit(iid, rec, {"members": [], "member_labels": {}, "severity": "info",
+                                          "techniques": [], "indicators": rec.get("indicators") or [],
+                                          "types": {}}, now, member_to_incident, out)
+            # prune OPEN auto incidents not seen for a week; never prune manual/annotated cases
+            for iid in list(self.data):
+                r = self.data[iid]
+                keep = r.get("manual") or r.get("manual_members") or r.get("notes")
+                if not keep and r.get("status", "open") == "open" and r.get("last_seen", now) < now - 7 * 86400:
+                    del self.data[iid]
+            self._save()
+            return out, member_to_incident
+
+    def set_status(self, iid, status, substatus=None, note=None):
+        with self.lock:
+            rec = self.data.get(iid)
+            if not rec:
+                return None
+            self._apply_status(rec, status, substatus, note)
+            self._save(force=True)
+            return self._public(rec)
+
+    def set_status_many(self, iids, status, substatus=None, note=None):
+        """One status change for several investigations: every known id updated under one lock, then a
+        single save. Unknown ids are skipped. Returns the public records that were updated."""
+        with self.lock:
+            out = []
+            for iid in dict.fromkeys(i for i in (iids or []) if isinstance(i, str) and i):
+                rec = self.data.get(iid)
+                if rec:
+                    self._apply_status(rec, status, substatus, note)
+                    out.append(self._public(rec))
+            if out:
+                self._save(force=True)
+            return out
+
+    def _apply_status(self, rec, status, substatus, note):
+        rec["status"] = status if status in TRIAGE_STATUSES else "open"
+        if rec["status"] == "closed":
+            rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
+            if note:
+                rec["note"] = str(note)[:1000]
+        rec["ts"] = int(time.time())
+        lbl = f"Status → {rec['status']}" + (f" ({rec.get('substatus')})" if rec["status"] == "closed" else "")
+        self._event(rec, "status", lbl + (f" — {note}" if note else ""))
+
+    def add_members(self, iid, members, title=None):
+        """Pin one or more alerts to a case (survives auto-correlation). `members` is a list of
+        {id,label,type,severity,techniques} dicts (metadata captured client-side, so historical/closed
+        alerts pin cleanly). iid='new'/unknown creates a manual case. Returns (public_record, iid)."""
+        with self.lock:
+            if not iid or iid == "new" or iid not in self.data:
+                iid = uuid.uuid4().hex[:12]
+                rec = self.data[iid] = {"id": iid, "created": int(time.time()), "status": "open", "manual": True}
+                self._assign_case_no(rec)
+                self._event(rec, "created", "Case created manually")
+            else:
+                rec = self.data[iid]
+            if title is not None:
+                rec["title"] = str(title)[:120]
+            manual = rec.setdefault("manual_members", [])
+            removed = rec.setdefault("removed_members", [])
+            meta = rec.setdefault("member_meta", {})
+            added = []
+            for m in (members or []):
+                mid = m.get("id") if isinstance(m, dict) else m
+                if not mid:
+                    continue
+                if mid in removed:
+                    removed.remove(mid)
+                if mid not in manual:
+                    manual.append(mid)
+                    added.append(mid)
+                if isinstance(m, dict):
+                    meta[mid] = {"label": m.get("label"), "type": m.get("type"),
+                                 "severity": m.get("severity"), "techniques": m.get("techniques") or []}
+            if added:
+                names = ", ".join(str((meta.get(a) or {}).get("label") or a) for a in added)
+                self._event(rec, "member_add", f"Added {len(added)} alert(s): {names}")
+            self._save(force=True)
+            return self._public(rec, iid), iid
+
+    def remove_members(self, iid, member_ids):
+        with self.lock:
+            rec = self.data.get(iid)
+            if not rec:
+                return None
+            manual = rec.setdefault("manual_members", [])
+            removed = rec.setdefault("removed_members", [])
+            meta = rec.get("member_meta") or {}
+            labels = rec.get("member_labels") or {}
+            gone = []
+            for mid in (member_ids or []):
+                if mid in manual:
+                    manual.remove(mid)
+                if mid not in removed:
+                    removed.append(mid)
+                gone.append(str((meta.get(mid) or {}).get("label") or labels.get(mid) or mid))
+            if gone:
+                self._event(rec, "member_remove", f"Removed {len(gone)} alert(s): " + ", ".join(gone))
+            self._save(force=True)
+            return self._public(rec)
+
+    def add_note(self, iid, text):
+        with self.lock:
+            rec = self.data.get(iid)
+            if not rec or not (text or "").strip():
+                return None
+            rec.setdefault("notes", []).append(
+                {"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:4000]})
+            rec["notes"] = rec["notes"][-500:]
+            self._event(rec, "note", "Case note added")
+            self._save(force=True)
+            return self._public(rec)
+
+    def set_title(self, iid, title):
+        with self.lock:
+            rec = self.data.get(iid)
+            if not rec:
+                return None
+            rec["title"] = str(title or "")[:120]
+            self._event(rec, "title", f"Title set to “{rec['title']}”" if rec["title"] else "Title cleared")
+            self._save(force=True)
+            return self._public(rec)
+
+    def auto_close_resolved(self, member_close_sub):
+        """Close any still-open incident whose members are ALL closed. `member_close_sub(node_id)`
+        returns the member's close sub-status if it's closed, else None. This catches incidents whose
+        alerts were all triaged out one-by-one (or before incidents existed) so a fully-resolved case
+        doesn't linger as 'open'. The incident inherits the members' verdict when they agree, else
+        'Unknown'. Runs every snapshot, so it's self-maintaining for any close path."""
+        now = int(time.time())
+        changed = False
+        with self.lock:
+            for rec in self.data.values():
+                if rec.get("status", "open") == "closed":
+                    continue
+                if rec.get("manual"):        # a human-created case is opened deliberately (e.g. a retroactive
+                    continue                 # review of already-closed alerts) — only a human closes it
+                members = rec.get("members") or []
+                if not members:
+                    continue
+                subs = [member_close_sub(m) for m in members]
+                if any(s is None for s in subs):        # a member is still open/active → keep the case open
+                    continue
+                uniq = {s for s in subs if s}
+                rec["status"] = "closed"
+                rec["substatus"] = next(iter(uniq)) if len(uniq) == 1 else "Unknown"
+                rec["note"] = "Auto-closed: all member alerts were closed."
+                rec["ts"] = now
+                self._event(rec, "status", f"Auto-closed ({rec['substatus']}): all member alerts were closed")
+                changed = True
+        if changed:
+            self._save(force=True)
+        return changed
+
+    def list(self):
+        with self.lock:
+            recs = [r for r in self.data.values()
+                    if r.get("size", 0) >= 2 or r.get("manual") or r.get("manual_members") or r.get("notes")]
+            # Open work first, then severity, then most recent activity. Without the status bucket a
+            # closed critical sits above an open high whenever closed cases are shown.
+            recs.sort(key=lambda r: (
+                1 if r.get("status") == "closed" else 0,
+                -(SEVERITY_ORDER.index(r.get("severity", "info")) if r.get("severity") in SEVERITY_ORDER else 0),
+                -r.get("last_seen", 0), -(r.get("case_no") or 0)))
+            return [self._public(r) for r in recs]
+
+
+# Only these closure verdicts create a *silencing* signature (so the same finding stays closed when
+# its process comes back with a new pid / after a restart). A "Security Testing" or "Malicious"
+# closure must NOT silence future recurrences — you deliberately want your red-team tests, and any
+# repeat of a malicious thing, to fire again. This is the difference between "I've decided this is
+# benign, stop showing me" and "I looked at this once."

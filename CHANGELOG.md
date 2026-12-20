@@ -19,6 +19,15 @@ same amount of data went from 1,666 MB to 156 MB, and the rewriting is gone. Not
 - **Investigations moved to a small database** (`incidents.db`). All of them were kept in memory and written again every
   few seconds. Now only a case that changes is written, and closed cases are read when you open them. Your cases are
   taken over at the first start, and the old `incidents.json` stays as it was.
+
+  - **Going back to an older version and returning:** What the older version changed comes back with you. Its notes
+    and activity are added. Where both versions changed the same thing, such as the title, this version's change
+    stays and the other one is written to the case's activity. A case it opened under a number that is taken here
+    gets a new number.
+  - **A case that can't be read:** It is left as it is and listed in Sensor Health and on the Investigations tab. The
+    others stay available.
+  - **If the database can't be used:** Changes to investigations are refused with the reason, instead of seeming to
+    work and being lost at the next restart.
 - **The Alerts page no longer reloads every alert every three seconds.** With 95,000 stored alerts, an open page could
   push the agent past 3 GB. The page now asks for the open alerts, reads the closed ones when a view needs them, and
   loads the evidence of a closed alert when you open it. It never has two of these requests running. With 93,866 alerts

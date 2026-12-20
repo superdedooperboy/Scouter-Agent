@@ -2251,7 +2251,7 @@ function incidentCapture(id){
 function renderDetail(id){
   autoExpandRight(id);           // if a new node/alert was just selected, un-collapse the right pane
   lastDetailSig=detailSig(id);   // sync the sig so poll refreshes skip until the content changes
-  shownAlert=id; let loadingEvidence=false;
+  shownAlert=id; let loadingEvidence=false, evidenceFailed='';
   const whenLoaded=()=>{ if(shownAlert===id && !triageSelectOpen()) renderDetail(id); };
   const host=document.getElementById('detail');
   // Source from a live snapshot node, or fall back to a historical alert (node no longer live).
@@ -2268,12 +2268,15 @@ function renderDetail(id){
     // Last resort: the snapshot an investigation kept when this alert joined it. A case outlives its
     // evidence, so without this a member of an older case opens onto nothing at all.
     const cap=a?null:incidentCapture(id);
-    if(id && !a) needAlert(id, whenLoaded);              // newer than the list this page has
+    if(id && !a && !alertFailed.has(id)) loadAlert(id).then(whenLoaded, ()=>{});   // newer than the list this page has
     if(!a && !cap){
       host.innerHTML=(id&&incMetaPending(id))?'<div class="empty">Loading captured evidence…</div>':'<div class="empty">Click a node to inspect it.</div>';
       return;
     }
-    if(a && !a.detail) loadingEvidence=needAlert(id, whenLoaded);
+    if(a && !a.detail){
+      if(alertFailed.has(id) && !alertAsk.has(id)) evidenceFailed=alertFailed.get(id);
+      else { loadingEvidence=true; loadAlert(id).then(whenLoaded, whenLoaded); }
+    }
     const src=a||cap;
     n={type:src.type,sev:src.severity,label:src.label,score:src.score,
        headline:headlineOf(src.headline, src.label, src.detail)};
@@ -2284,6 +2287,8 @@ function renderDetail(id){
   let html=`<div class="dhead">${badge(n.sev)}<span class="dt" title="${esc(n.headline||n.label)}">${esc(n.headline||n.label)}</span><button class="dexpand" title="Suppress alerts like this…" onclick="suppressOpenFromAlert(${jsq(id)})">🔕</button><button class="dexpand" title="Expand / collapse panel" onclick="detailExpandToggle()">⤢</button><button class="dclose" title="Close (deselect)" onclick="deselectNode()">✕</button></div>
             ${(n.headline&&n.headline!==n.label)?`<div class="dsubj" title="${esc(n.label)}">${esc(n.label)}</div>`:''}<div class="dtype">${esc(n.type)} · score ${n.score}${historical?` · <span style="color:var(--muted)">${fromCase?'from the investigation record':'historical'} · last seen ${esc(timeAgo(lastSeen))}</span>`:''}</div>`;
   if(loadingEvidence) html+='<div class="hint" style="margin:4px 0">Loading the evidence…</div>';
+  if(evidenceFailed) html+=`<div class="hint" style="margin:4px 0">Couldn't load the evidence: ${esc(evidenceFailed)}. `+
+    `<a href="#" onclick="alertFailed.delete(${esc(JSON.stringify(id))}); renderDetail(${esc(JSON.stringify(id))}); return false">Retry</a></div>`;
   if(fromCase) html+='<div class="hint" style="margin:4px 0">\ud83d\uddc2 This alert is no longer live and has aged out of the alert store. '+
     'Shown from the snapshot the investigation kept when it was added.</div>';
   if(det.vuln_context){
@@ -2919,7 +2924,7 @@ function wantsFullAlerts(){   // views that display CLOSED alerts need the full 
   return currentTab==='alerts' || currentTab==='incidents' || (ob && ob.style.display==='flex');
 }
 let alertsBusy=false, alertsAgain=false, alertsFullAt=0, alertsStale=true;
-const alertAsk=new Map();             // node_id -> when its evidence was asked for
+const alertAsk=new Map();             // node_id -> its evidence request, while one runs
 function takeAlerts(list, full){
   const now=new Map(list.map(a=>[a.node_id,a]));
   if(full){
@@ -2947,18 +2952,38 @@ function fetchHistAlerts(maxAge){
     if(pendingAlertOpen){ const _p=pendingAlertOpen; pendingAlertOpen=null; selectAlert(_p); } }).catch(()=>{}).finally(()=>{
       alertsBusy=false; if(alertsAgain){ alertsAgain=false; fetchHistAlerts(maxAge); } });
 }
-// Read one alert with its evidence, if this page doesn't have it: true when it was asked for, and `then` runs once it is
-// there. At most every 30 s for the same alert.
-function needAlert(id, then){
-  const a=histIndex.get(id); if(a && a.detail) return false;
-  if(!id || Date.now()-(alertAsk.get(id)||0)<30000) return false;
-  alertAsk.set(id, Date.now());
-  fetch('/api/alerts?id='+encodeURIComponent(id)).then(r=>r.json()).then(res=>{
-    const got=((res&&res.alerts)||[])[0]; if(!got) return;
-    const i=histAlerts.findIndex(x=>x.node_id===id); if(i<0) histAlerts.push(got); else histAlerts[i]=got;
-    histIndex.set(id, got); alertAsk.delete(id);
-    if(then) then(); }).catch(()=>{ alertAsk.delete(id); });
-  return true;
+// One alert with its evidence, for the alerts this page has without it. Everyone asking for the same alert shares one
+// request. Resolves to the alert, or null if it left the list while it loaded; rejects if the agent couldn't give it.
+const alertFailed=new Map();          // node_id -> why its evidence couldn't be loaded, until asked again
+function loadAlert(id){
+  const a=histIndex.get(id); if(a && a.detail) return Promise.resolve(a);
+  if(alertAsk.has(id)) return alertAsk.get(id);
+  const had=!!a;
+  const p=fetch('/api/alerts?id='+encodeURIComponent(id)).then(r=>r.json()).then(res=>{
+    const got=((res&&res.alerts)||[])[0];
+    if(!got || !got.detail) throw new Error((res&&res.error)||'the agent has no evidence for this alert');
+    return mergeAlert(id, had, got); });
+  alertAsk.set(id, p);
+  p.then(()=>{ alertAsk.delete(id); alertFailed.delete(id); },
+         e=>{ alertAsk.delete(id); alertFailed.set(id, String((e&&e.message)||e)); });
+  return p;
+}
+// Put a loaded alert into the list, unless the list moved on while it loaded: the polls know the alert's state best.
+function mergeAlert(id, had, got){
+  const cur=histIndex.get(id);
+  if(had && !cur) return null;                                          // gone from the list meanwhile
+  if(cur && (cur.last_seen||0)>(got.last_seen||0)) return cur;          // a newer one came in meanwhile
+  if(cur && (cur.last_seen||0)===(got.last_seen||0)){ if(!cur.detail) cur.detail=got.detail; return cur; }   // only its evidence
+  const i=histAlerts.findIndex(x=>x.node_id===id); if(i<0) histAlerts.push(got); else histAlerts[i]=got;
+  histIndex.set(id, got); return got;
+}
+function retryToast(title, body, again){
+  const host=document.getElementById('toasts'); if(!host) return;
+  const el=document.createElement('div'); el.className='toast';
+  el.innerHTML=`<span class="x">×</span><div class="tt">${esc(title)}</div><div class="tb">${esc(body)}</div><button class="btn" style="margin-top:6px">Retry</button>`;
+  el.querySelector('.x').onclick=ev=>{ ev.stopPropagation(); el.remove(); };
+  el.querySelector('button').onclick=ev=>{ ev.stopPropagation(); el.remove(); again(); };
+  host.appendChild(el);
 }
 function timeAgo(sec){
   if(!sec) return ''; const s=Math.max(0,Math.floor(Date.now()/1000-sec));
@@ -3664,6 +3689,9 @@ function renderIncidents(refresh){
       `<button class="btn" onclick="openIncidents(true)" title="Reload incidents" style="margin-left:auto">↻ Refresh</button>`+
       `<label class="hint" style="cursor:pointer;margin-left:10px"><input type="checkbox" ${showClosedInc?'checked':''} onchange="toggleClosedInc(this.checked)"> Show closed</label></div>`+
       `<div class="hint" style="margin:2px 0 10px">Two or more alerts sharing a process ancestor or an indicator (hash / IP / file path) are grouped into one investigation. Click a card to expand; click a member to inspect it.</div><div id="incBulk">${incBulkBarHTML()}</div>`;
+    if(d.problem) h+=`<div class="hint" style="margin:0 0 10px;color:var(--sev-high)">⚠ ${esc(d.problem)}</div>`;
+    if((d.skipped||[]).length) h+=`<div class="hint" style="margin:0 0 10px">⚠ ${d.skipped.length} investigation(s) can't be read and were left as they are, not deleted: `+
+      d.skipped.slice(0,10).map(s=>`<code>${esc(s.id)}</code> (${esc((s.fields||[]).join(', '))}, in ${esc(s.where||'')})`).join(', ')+'</div>';
     if(!list.length){ box.innerHTML=h+'<div class="empty-big">No correlated investigations to show.</div>'; return; }
     h+=list.slice(0, incShowN).map(incidentCard).join('');
     if(list.length>incShowN){ const rem=list.length-incShowN;
@@ -4407,7 +4435,14 @@ function suppressNodeFor(id){
   return a?{type:a.type,label:a.label,detail:a.detail||{}}:null;
 }
 function suppressOpenFromAlert(id){
-  if(!R.get(id) && needAlert(id, ()=>suppressOpenFromAlert(id))) return;   // the suggestion is made from the evidence
+  const have=histIndex.get(id);
+  if(!R.get(id) && !(have && have.detail)){            // the suggestion is made from the evidence, so wait for it
+    loadAlert(id).then(got=>{
+      if(got && got.detail) suppressOpenFromAlert(id);
+      else retryToast("Couldn't load this alert's evidence", got?'It has none yet.':'It left the list while it loaded.', ()=>suppressOpenFromAlert(id));
+    }, e=>retryToast("Couldn't load this alert's evidence", String((e&&e.message)||e), ()=>suppressOpenFromAlert(id)));
+    return;
+  }
   const full=suppressNodeFor(id);
   suppressState.ctx = full ? {type:full.type, label:full.label, fields:suppressFields(full)} : null;
   document.getElementById('suppressModal').style.display='flex';
@@ -4963,7 +4998,8 @@ function sensorCards(m){
          near?`Approaching the size cap (${h.pct||90}%) — back up ${h.path||'the DB'} before the oldest rows are purged.`:'SQLite history powering Hunt & timeline.');
   } else push('Detection & storage','History database','off','—','In-memory only (--no-db) — no Hunt/timeline history.');
   const inc=m.incidents||{};
-  if(inc.enabled) push('Detection & storage','Investigation correlation','ok', `${inc.count||0} open investigation(s)`,'Correlating alerts into investigations.');
+  if(inc.enabled) push('Detection & storage','Investigation correlation', inc.problem?'blind':inc.skipped?'warn':'ok', `${inc.count||0} open investigation(s)`,
+    inc.problem || (inc.skipped?`${inc.skipped} investigation(s) can't be read and were left as they are. The Investigations tab lists them.`:'Correlating alerts into investigations.'));
   else push('Detection & storage','Incident correlation','off','—','Disabled with --no-incidents.');
 
   return cards;

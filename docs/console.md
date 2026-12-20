@@ -240,6 +240,12 @@ techniques, and the shared indicators. Case triage is one click — *Investigati
 sub-status — and can optionally cascade to every member alert at once. A correlated alert also shows
 a 🔗 part of an N-alert incident chip in its own detail panel. Disable with `--no-incidents`.
 
+If the investigations database can't be used, Sensor Health shows Investigation correlation as a blind spot with the
+reason, and changes to investigations are refused until it works again. A case that can't be read is left in the
+database as it is and listed on the Investigations tab. Up to 1.18.3, cases were in `incidents.json`. Scouter takes
+them over at the first start and again after an older version ran: it compares each case with its copy from the last
+import, adds new notes and activity, and logs any change both versions made to the same field.
+
 ## ATT&CK coverage matrix
 
 The ATT&CK tab lays out the full MITRE ATT&CK Enterprise matrix — every technique in its tactic

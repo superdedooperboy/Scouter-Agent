@@ -13,3 +13,7 @@ project (OWASP Foundation).
 
 Full validation also needs the `jsonschema` package (`python3 -m pip install jsonschema`). Without it,
 that one test is skipped and the stdlib rule checks in the same file still run.
+
+`incident_store_1_18_3.py.txt` is the investigations store as released in Scouter 1.18.3 (commit `a8b4fb0`), unchanged.
+`test_memory.py` runs it as the older version a user goes back to, to check that its edits come back after the next
+upgrade. A test compares it with the release whenever the git history is there.

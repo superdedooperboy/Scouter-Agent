@@ -29983,6 +29983,8 @@ class IncidentStore:
         self._last_save = 0.0
         self._next_case = 1     # monotonic human case number (#1, #2, …)
         self._upgrades = []     # severity upgrades since the last take_upgrades() (drained, not kept)
+        self.problem = ""       # why changes can't be kept right now; shown in the console
+        self.skipped = []       # cases that couldn't be read: [{id, where, fields}]
         self._load()
 
     # ---- storage ----
@@ -29995,15 +29997,58 @@ class IncidentStore:
             self.db.execute("CREATE TABLE IF NOT EXISTS evidence(case_id TEXT, member TEXT, body TEXT, "
                             "PRIMARY KEY(case_id, member))")
             self.db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            # Each case as incidents.json had it at the last import (the fields a person changes, and a digest of
+            # the rest), to tell what an older version changed if it runs again.
+            self.db.execute("CREATE TABLE IF NOT EXISTS legacy(id TEXT PRIMARY KEY, base TEXT)")
+
+    # Checked when a case comes from incidents.json or is read back, so one bad record can't take the others with it.
+    _NUMS = ("created", "last_seen", "ts", "severity_raised_at", "size")
+    _TEXTS = ("status", "substatus", "note", "title", "severity", "sig")
+    _IDS = ("members", "manual_members", "removed_members")
+    # What a person changes, merged field by field when an older version changed the case too.
+    HAND = ("title", "status", "substatus", "note", "manual")
+    HAND_LISTS = ("manual_members", "removed_members")
+    LOGS = (("notes", 500), ("events", 300))
+
+    @classmethod
+    def _problems(cls, rec):
+        """The fields that make a case unusable, or [] if it is fine."""
+        if not isinstance(rec, dict):
+            return ["record"]
+        bad = [k for k in cls._NUMS if rec.get(k) is not None and type(rec[k]) not in (int, float)]
+        n = rec.get("case_no")
+        if n is not None and (type(n) is not int or n < 0):
+            bad.append("case_no")
+        bad += [k for k in cls._TEXTS if rec.get(k) is not None and not isinstance(rec[k], str)]
+        bad += [k for k in cls._IDS if rec.get(k) is not None
+                and not (isinstance(rec[k], list) and all(isinstance(x, str) for x in rec[k]))]
+        bad += [k for k in ("notes", "events") if rec.get(k) is not None
+                and not (isinstance(rec[k], list) and all(isinstance(x, dict) for x in rec[k]))]
+        bad += [k for k in ("member_labels", "types") if rec.get(k) is not None and not isinstance(rec[k], dict)]
+        meta = rec.get("member_meta")
+        if meta is not None and not (isinstance(meta, dict) and all(isinstance(v, dict) for v in meta.values())):
+            bad.append("member_meta")
+        return bad
 
     def _load(self):
         for again in (False, True):
             try:
                 self._open()
                 self._import_json()
-                for iid, body in self.db.execute("SELECT id, body FROM cases ORDER BY rowid"):
-                    rec = json.loads(body)
-                    self._next_case = max(self._next_case, 1 + int(rec.get("case_no") or 0))
+                rows = self.db.execute("SELECT id, body FROM cases ORDER BY rowid").fetchall()
+                for iid, body in rows:
+                    try:
+                        rec = json.loads(body)
+                        why = self._problems(rec)
+                    except (ValueError, RecursionError):
+                        rec, why = None, ["record"]
+                    if why:                            # left in the database as it is, and never written over
+                        self.skipped.append({"id": iid, "where": "database", "fields": why[:8]})
+                        n = rec.get("case_no") if isinstance(rec, dict) else None
+                        if type(n) is int:
+                            self._next_case = max(self._next_case, 1 + n)
+                        continue
+                    self._next_case = max(self._next_case, 1 + (rec.get("case_no") or 0))
                     if rec.get("status") == "closed":
                         self._briefs.add(iid)
                         self.data[iid] = self._brief(rec)
@@ -30012,44 +30057,146 @@ class IncidentStore:
                 for iid in self.data.keys() - self._briefs:
                     self.data[iid]["member_meta"] = self._evidence(iid)
                     self._stored[iid] = dict(self.data[iid]["member_meta"])
+                if self.skipped:
+                    print("  ⚠ investigations: %d case(s) can't be read and were left as they are: %s"
+                          % (len(self.skipped), ", ".join(s["id"] for s in self.skipped[:10])))
                 return
-            except (sqlite3.Error, OSError, ValueError, TypeError) as e:
-                print("  ⚠ investigations database: %s" % str(e)[:200])
+            except (sqlite3.Error, OSError) as e:
                 if self.db is not None:
                     self.db.close()
                 self.db = None
-                self.data, self._briefs, self._stored = {}, set(), {}
-                if again or not isinstance(e, (sqlite3.DatabaseError, ValueError, TypeError)) \
-                        or isinstance(e, sqlite3.OperationalError):
-                    return                             # without a database, cases last until the agent stops
-                try:                                   # damaged: keep it aside and start over from incidents.json
-                    os.replace(self.db_path, "%s.corrupt-%s" % (self.db_path, time.strftime("%Y%m%d-%H%M%S")))
-                except OSError:
+                self.data, self._briefs, self._stored, self.skipped = {}, set(), {}, []
+                # Only a damaged file is set aside. Anything else (locked, no space, no access) leaves it alone, and the
+                # console refuses changes until the next start, so nothing looks saved that isn't.
+                if again or type(e) is not sqlite3.DatabaseError:
+                    self.problem = ("The investigations database can't be used (%s). New investigations last only "
+                                    "until Scouter stops, and changes to them are refused." % str(e)[:160])
+                    print("  ⚠ " + self.problem)
                     return
+                aside = "%s.corrupt-%s" % (self.db_path, time.strftime("%Y%m%d-%H%M%S"))
+                try:
+                    os.replace(self.db_path, aside)
+                except OSError:
+                    self.problem = "The investigations database is damaged and can't be moved aside (%s)." % str(e)[:160]
+                    print("  ⚠ " + self.problem)
+                    return
+                print("  ⚠ investigations database damaged (%s): kept as %s, cases read again from %s"
+                      % (str(e)[:120], aside, os.path.basename(self.path)))
+
+    @staticmethod
+    def _digest(rec):
+        return hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
 
     def _import_json(self):
-        """Take over the cases an older version kept, also when it ran again after this one."""
+        """Take over the cases an older version kept, also when it ran again after this one.
+
+        Each case is compared with the copy kept at its last import, not by its timestamps: an older version records a
+        note or a new title without changing them. A case it changed is merged with what changed here meanwhile."""
         try:
             st = os.stat(self.path)
             mark = "%d:%d" % (st.st_mtime_ns, st.st_size)
-            done = self.db.execute("SELECT value FROM meta WHERE key='json'").fetchone()
-            if done and done[0] == mark:
+            done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped')"))
+            if done.get("json") == mark and done.get("json_base") == mark:
+                self.skipped = json.loads(done.get("skipped") or "[]")
                 return
             with open(self.path, encoding="utf-8") as f:
                 old = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
-        newest = lambda r: max([r[k] for k in ("last_seen", "ts", "created") if isinstance(r.get(k), (int, float))] or [0])
+        if not isinstance(old, dict):
+            return
+        # Imported by a build that kept no copies: what is here came from this very file.
+        backfill = done.get("json") == mark
+        skipped = []
         with self.db:
-            for iid, rec in (old.items() if isinstance(old, dict) else ()):
-                if not isinstance(rec, dict):
+            numbers = {}                                   # case number -> the case that has it
+            for iid, body in self.db.execute("SELECT id, body FROM cases"):
+                try:
+                    n = json.loads(body).get("case_no")
+                except (ValueError, AttributeError, RecursionError):
                     continue
+                if type(n) is int and n:
+                    numbers.setdefault(n, iid)
+            for iid, rec in old.items():
+                why = self._problems(rec) if isinstance(iid, str) and 0 < len(iid) <= 64 else ["id"]
+                if why:
+                    skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": why[:8]})
+                    continue
+                rec = dict(rec, id=iid)
+                digest = self._digest(rec)
+                row = self.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()
+                base = json.loads(row[0]) if row else None
+                if base and base.get("digest") == digest:
+                    continue                               # the older version didn't change it
                 have = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
-                if have and newest(json.loads(have[0])) >= newest(rec):
-                    continue
-                rec["id"] = iid
-                self._write(iid, rec, {})
+                if have and not (backfill and base is None):
+                    cur = json.loads(have[0])
+                    cur["member_meta"] = self._evidence(iid)
+                    self._write(iid, self._merge(cur, rec, base), cur["member_meta"])
+                elif not have:                             # new, or removed here while the older version kept it
+                    n = rec.get("case_no")
+                    if n and numbers.get(n, iid) != iid:
+                        fresh = max([self._next_case, 1 + max(numbers)])
+                        rec["case_no"] = fresh
+                        self._event(rec, "renumbered", "Case #%d in an older version's file; #%d was already "
+                                                       "another investigation here, so this one is #%d" % (n, n, fresh))
+                    if rec.get("case_no"):
+                        numbers[rec["case_no"]] = iid
+                    self._write(iid, rec, {})
+                base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
+                base["digest"] = digest
+                self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('skipped', ?)", (json.dumps(skipped),))
+        self.skipped = skipped
+        if skipped:
+            print("  ⚠ investigations: %d case(s) in %s can't be read and were not taken over: %s"
+                  % (len(skipped), os.path.basename(self.path), ", ".join(s["id"] for s in skipped[:10])))
+
+    def _merge(self, cur, old, base):
+        """This version's copy of a case, with what an older version changed in `old` since `base` (its copy at the
+        last import; None if there is none). When both changed the same field, this version's value stays and the
+        other is written to the case's activity log."""
+        out = dict(cur)
+        for k, cap in self.LOGS:                           # notes and events are only ever added to
+            have = list(cur.get(k) or [])
+            seen = {json.dumps(x, sort_keys=True, default=str) for x in have}
+            extra = [x for x in old.get(k) or [] if json.dumps(x, sort_keys=True, default=str) not in seen]
+            if extra:
+                out[k] = sorted(have + extra, key=lambda x: x.get("ts") if type(x.get("ts")) in (int, float) else 0)[-cap:]
+        b = base or {}
+        for k in self.HAND:
+            mine, theirs = cur.get(k), old.get(k)
+            if theirs == mine or (base is not None and theirs == b.get(k)):
+                continue
+            if base is not None and mine == b.get(k):
+                if theirs is None:
+                    out.pop(k, None)
+                else:
+                    out[k] = theirs
+                continue
+            self._event(out, "conflict", "While an older version of Scouter ran, %s was changed to %s; this version "
+                                         "had changed it to %s and keeps that" % (k, json.dumps(theirs), json.dumps(mine)))
+        for k in self.HAND_LISTS:
+            mine, theirs = list(cur.get(k) or []), list(old.get(k) or [])
+            if base is None:
+                res = mine + [x for x in theirs if x not in mine]
+            else:
+                was = b.get(k) or []
+                gone = {x for x in was if x not in theirs}
+                res = [x for x in mine if x not in gone] + [x for x in theirs if x not in was and x not in mine]
+            if res or k in cur:
+                out[k] = res
+        for k, pick in (("last_seen", max), ("ts", max), ("created", min)):
+            vals = [r.get(k) for r in (cur, old) if type(r.get(k)) in (int, float)]
+            if vals:
+                out[k] = pick(vals)
+        meta = dict(cur.get("member_meta") or {})
+        for m, v in (old.get("member_meta") or {}).items():
+            meta.setdefault(m, v)                          # evidence kept here is never replaced
+        out["member_meta"] = meta
+        return out
 
     def _write(self, iid, rec, stored):
         """Write one case, and the evidence that differs from what is `stored`. The caller commits."""
@@ -30066,14 +30213,23 @@ class IncidentStore:
                             [(iid, m, json.dumps(v, default=str)) for m, v in meta.items() if stored.get(m) is not v])
 
     def _evidence(self, iid):
-        return {m: json.loads(b) for m, b in self.db.execute(
-            "SELECT member, body FROM evidence WHERE case_id=? ORDER BY rowid", (iid,))}
+        out = {}
+        for m, b in self.db.execute("SELECT member, body FROM evidence WHERE case_id=? ORDER BY rowid", (iid,)):
+            try:
+                v = json.loads(b)
+            except (ValueError, RecursionError):
+                continue                                   # one member's evidence; the rest of the case is fine
+            if isinstance(v, dict):
+                out[m] = v
+        return out
 
     def _read(self, iid, evidence=True):
         """A case from the database, or None if it can't be read."""
         try:
             row = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
             rec = json.loads(row[0])
+            if self._problems(rec):
+                return None
             rec["member_meta"] = self._evidence(iid) if evidence else {}
             return rec
         except (sqlite3.Error, ValueError, TypeError, AttributeError):
@@ -30113,11 +30269,14 @@ class IncidentStore:
         return rec
 
     def _save(self, force=False):
-        # Reconcile runs every snapshot (~3s); throttle disk writes to keep I/O sane. Case edits
-        # (status / notes / membership) force an immediate save.
+        """Write what changed. False when it couldn't be written; it stays marked and the next save tries again.
+        Reconcile runs every snapshot (~3s), so writes are throttled; case edits (status / notes / membership) force
+        an immediate save."""
         now = time.time()
-        if self.db is None or (not force and now - self._last_save < 10):
-            return
+        if self.db is None:
+            return False
+        if not force and now - self._last_save < 10:
+            return True
         self._last_save = now
         if self._dirty or self._gone:
             try:
@@ -30127,8 +30286,11 @@ class IncidentStore:
                         self.db.execute("DELETE FROM evidence WHERE case_id=?", (iid,))
                     for iid in [i for i in self.data if i in self._dirty]:     # oldest first, as they are read back
                         self._write(iid, self.data[iid], self._stored.get(iid) or {})
-            except (sqlite3.Error, OSError):
-                return                                 # still marked, so the next save tries again
+            except (sqlite3.Error, OSError) as e:
+                self.problem = ("The investigations database can't be written (%s). Changes are kept until Scouter "
+                                "stops and saved when it can write again." % str(e)[:160])
+                return False
+            self.problem = ""
             for iid in self._dirty:
                 self._stored[iid] = dict(self.data[iid].get("member_meta") or {})
             self._dirty.clear()
@@ -30142,6 +30304,7 @@ class IncidentStore:
                 self._briefs.add(iid)
                 self._stored.pop(iid, None)
                 del self._used[iid]
+        return True
 
     def _assign_case_no(self, rec):
         if not rec.get("case_no"):
@@ -30375,25 +30538,30 @@ class IncidentStore:
 
     def set_status(self, iid, status, substatus=None, note=None):
         with self.lock:
+            if self.db is None:
+                return None
             rec = self._edit(iid)
             if not rec:
                 return None
             self._apply_status(rec, status, substatus, note)
-            self._save(force=True)
+            if not self._save(force=True):
+                return None
             return self._public(rec)
 
     def set_status_many(self, iids, status, substatus=None, note=None):
         """One status change for several investigations: every known id updated under one lock, then a
         single save. Unknown ids are skipped. Returns the public records that were updated."""
         with self.lock:
+            if self.db is None:
+                return []
             out = []
             for iid in dict.fromkeys(i for i in (iids or []) if isinstance(i, str) and i):
                 rec = self._edit(iid)
                 if rec:
                     self._apply_status(rec, status, substatus, note)
                     out.append(self._public(rec))
-            if out:
-                self._save(force=True)
+            if out and not self._save(force=True):
+                return []
             return out
 
     def _apply_status(self, rec, status, substatus, note):
@@ -30413,6 +30581,8 @@ class IncidentStore:
         {id,label,type,severity,techniques} dicts (metadata captured client-side, so historical/closed
         alerts pin cleanly). iid='new'/unknown creates a manual case. Returns (public_record, iid)."""
         with self.lock:
+            if self.db is None:
+                return None, iid
             rec = None if not iid or iid == "new" else self._edit(iid)
             if rec is None and iid in self.data:
                 return None, iid                       # it can't be read right now
@@ -30443,11 +30613,14 @@ class IncidentStore:
             if added:
                 names = ", ".join(str((meta.get(a) or {}).get("label") or a) for a in added)
                 self._event(rec, "member_add", f"Added {len(added)} alert(s): {names}")
-            self._save(force=True)
+            if not self._save(force=True):
+                return None, iid
             return self._public(rec, iid), iid
 
     def remove_members(self, iid, member_ids):
         with self.lock:
+            if self.db is None:
+                return None
             rec = self._edit(iid)
             if not rec:
                 return None
@@ -30464,11 +30637,14 @@ class IncidentStore:
                 gone.append(str((meta.get(mid) or {}).get("label") or labels.get(mid) or mid))
             if gone:
                 self._event(rec, "member_remove", f"Removed {len(gone)} alert(s): " + ", ".join(gone))
-            self._save(force=True)
+            if not self._save(force=True):
+                return None
             return self._public(rec)
 
     def add_note(self, iid, text):
         with self.lock:
+            if self.db is None:
+                return None
             rec = self._edit(iid)
             if not rec or not (text or "").strip():
                 return None
@@ -30476,17 +30652,21 @@ class IncidentStore:
                 {"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:4000]})
             rec["notes"] = rec["notes"][-500:]
             self._event(rec, "note", "Case note added")
-            self._save(force=True)
+            if not self._save(force=True):
+                return None
             return self._public(rec)
 
     def set_title(self, iid, title):
         with self.lock:
+            if self.db is None:
+                return None
             rec = self._edit(iid)
             if not rec:
                 return None
             rec["title"] = str(title or "")[:120]
             self._event(rec, "title", f"Title set to “{rec['title']}”" if rec["title"] else "Title cleared")
-            self._save(force=True)
+            if not self._save(force=True):
+                return None
             return self._public(rec)
 
     def auto_close_resolved(self, member_close_sub):
@@ -33590,6 +33770,7 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
             # re-formed from THIS snapshot's live alerts (inc_list) — so the badge/left-pane match the tab.
             open_count = incident_store.open_count()
             incidents_meta = {"enabled": True, "count": len(inc_list), "multi": len(inc_list),
+                          "problem": incident_store.problem, "skipped": len(incident_store.skipped),
                               "open": open_count, "by_severity": inc_sev,
                               "incidents": [{k: v for k, v in c.items() if k != "member_meta"} for c in inc_list]}
         except Exception:  # noqa: BLE001 — never break the snapshot on an incident-correlation bug
@@ -38290,6 +38471,13 @@ def make_handler(cache):
             for piece in pieces:
                 self.wfile.write(piece if small else unpack.decompress(piece))
 
+        def _case_refused(self):
+            """Answer a case change that wasn't kept because the investigations can't be saved. False otherwise."""
+            why = getattr(cache.incidents, "problem", "") if cache.incidents else ""
+            if why:
+                self._send_json({"ok": False, "error": why}, status=503)
+            return bool(why)
+
         def _ioc_status(self):
             """IOC feed status with VirusTotal prepended as the first 'feed' row."""
             enr = cache.enrich
@@ -38763,7 +38951,8 @@ def make_handler(cache):
                                 for c in cache.incidents.list(evidence=False)]
                     else:
                         incs = cache.incidents.list()
-                    self._send_json({"enabled": True, "incidents": incs})
+                    self._send_json({"enabled": True, "incidents": incs, "problem": cache.incidents.problem,
+                                     "skipped": cache.incidents.skipped[:50]})
             elif path == "/api/ai-analysis":
                 # Retrieve a previously-produced AI analysis for one alert (restart-stable lookup),
                 # so a closure can reuse it. Read-only; whitelisted so the mesh can pull it via the relay.
@@ -39006,8 +39195,9 @@ def make_handler(cache):
                             if cache.lifecycle:
                                 cache.lifecycle.on_status(mid, status, substatus, note)
                     cache.invalidate()
-                    self._send_json({"ok": bool(rec), "incident": rec} if rec
-                                    else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
+                    if rec or not self._case_refused():
+                        self._send_json({"ok": bool(rec), "incident": rec} if rec
+                                        else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
             elif u.path == "/api/extip":
                 # Opt-in: resolve this host's external IP (one outbound request) for the device
                 # layer of the Authentications map. Off by default; a deliberate operator choice.
@@ -39151,7 +39341,9 @@ def make_handler(cache):
                             if cache.lifecycle:
                                 cache.lifecycle.on_status(mid, status, substatus, note)
                     cache.invalidate()
-                    self._send_json({"ok": True, "count": len(recs), "missing": max(0, len(set(ids[:5000])) - len(recs))})
+                    if recs or not self._case_refused():
+                        self._send_json({"ok": True, "count": len(recs),
+                                         "missing": max(0, len(set(ids[:5000])) - len(recs))})
             elif u.path == "/api/incident-members":
                 # Manually pin/unpin alerts to a case (survives auto-correlation). Body:
                 #   {op:"add", id:"<iid>"|"new", members:[{id,label,type,severity,techniques}], title?}
@@ -39170,13 +39362,15 @@ def make_handler(cache):
                     rec, new_iid = cache.incidents.add_members(iid, payload.get("members") or [],
                                                                title=payload.get("title"))
                     cache.invalidate()
-                    self._send_json({"ok": True, "id": new_iid, "incident": rec} if rec
-                                    else {"ok": False, "error": "the investigation can't be read right now"})
+                    if rec or not self._case_refused():
+                        self._send_json({"ok": True, "id": new_iid, "incident": rec} if rec
+                                        else {"ok": False, "error": "the investigation can't be read right now"})
                 else:
                     rec = cache.incidents.remove_members(iid, payload.get("ids") or [])
                     cache.invalidate()
-                    self._send_json({"ok": bool(rec), "incident": rec} if rec
-                                    else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
+                    if rec or not self._case_refused():
+                        self._send_json({"ok": bool(rec), "incident": rec} if rec
+                                        else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
             elif u.path == "/api/incident-note":
                 # Append a case note (freeform investigation log) + record it in the activity log.
                 # Body: {id:"<iid>", text:"..."}  — or {id, title:"..."} to (re)name the case.
@@ -39192,14 +39386,16 @@ def make_handler(cache):
                 elif "title" in payload and "text" not in payload:
                     rec = cache.incidents.set_title(iid, payload.get("title") or "")
                     cache.invalidate()
-                    self._send_json({"ok": bool(rec), "incident": rec} if rec
-                                    else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
+                    if rec or not self._case_refused():
+                        self._send_json({"ok": bool(rec), "incident": rec} if rec
+                                        else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
                 else:
                     rec = cache.incidents.add_note(iid, payload.get("text") or "")
                     cache.invalidate()
-                    self._send_json({"ok": bool(rec), "incident": rec} if rec
-                                    else {"ok": False, "error": "no such incident / empty note"},
-                                    status=200 if rec else 400)
+                    if rec or not self._case_refused():
+                        self._send_json({"ok": bool(rec), "incident": rec} if rec
+                                        else {"ok": False, "error": "no such incident / empty note"},
+                                        status=200 if rec else 400)
             elif u.path == "/api/triage":
                 qs = parse_qs(u.query)
                 node_id = (qs.get("id") or [""])[0]

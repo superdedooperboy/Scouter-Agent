@@ -485,30 +485,42 @@ class Cases(unittest.TestCase):
         return ids
 
     def test_a_case_that_cannot_be_merged_waits_for_its_change(self):
-        hurt, fine = self.upgraded(("a", "b"), ("c", "d"))
-        s = self.store()
-        body = s.db.execute("SELECT body FROM cases WHERE id=?", (hurt,)).fetchone()[0]
-        s.db.execute("UPDATE cases SET body='{not json' WHERE id=?", (hurt,))
-        s.db.commit()
-        s.db.close()
-        old = self.older()
-        old.add_note(hurt, "written in 1.18.3")
-        old._save(force=True)
-        with mock.patch("builtins.print"):
-            s = self.store()                                    # no exception, and the other case works
-        self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(hurt, "database")])
-        self.assertIsNotNone(s.add_note(fine, "still works"))
-        self.assertEqual(s.db.execute("SELECT body FROM cases WHERE id=?", (hurt,)).fetchone()[0], "{not json")
-        s.db.execute("UPDATE cases SET body=? WHERE id=?", (body, hurt))      # repaired
-        s.db.commit()
-        s.db.close()
-        for _ in range(2):
-            s = self.store()
-            texts = [n["text"] for n in s.get(hurt)["notes"]]
-            self.assertEqual(texts.count("written in 1.18.3"), 1)
-            self.assertEqual(s.skipped, [])
-            self.assertEqual(s.get(fine)["notes"][-1]["text"], "still works")
-            s.db.close()
+        """This version's copy, or the copy from the last import, damaged in one value; then 1.18.3 changes the case."""
+        damage = [("cases", "body", "{not json", "database"), ("cases", "body", None, "database"),
+                  ("legacy", "base", "{not json", "import copy"), ("legacy", "base", "[1]", "import copy"),
+                  ("legacy", "base", '{"digest": 5}', "import copy")]
+        for table, column, value, where in damage:
+            with self.subTest(table=table, value=value):
+                self.setUp()
+                hurt, fine = self.upgraded(("a", "b"), ("c", "d"))
+                s = self.store()
+                good = s.db.execute("SELECT %s FROM %s WHERE id=?" % (column, table), (hurt,)).fetchone()[0]
+                s.db.execute("UPDATE %s SET %s=? WHERE id=?" % (table, column), (value, hurt))
+                s.db.commit()
+                s.db.close()
+                old = self.older()
+                old.add_note(hurt, "written in 1.18.3")
+                old._save(force=True)
+                with mock.patch("builtins.print"):
+                    s = self.store()                            # no exception, and the other case works
+                self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(hurt, where)])
+                self.assertIsNotNone(s.add_note(fine, "still works"))
+                self.assertEqual(s.db.execute("SELECT %s FROM %s WHERE id=?" % (column, table), (hurt,)).fetchone()[0],
+                                 value)                         # left as it was
+                s.db.close()
+                with mock.patch("builtins.print"):
+                    s = self.store()                            # still waiting, still untouched
+                self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(hurt, where)])
+                s.db.execute("UPDATE %s SET %s=? WHERE id=?" % (table, column), (good, hurt))      # repaired
+                s.db.commit()
+                s.db.close()
+                for _ in range(2):
+                    s = self.store()
+                    texts = [n["text"] for n in s.get(hurt)["notes"]]
+                    self.assertEqual(texts.count("written in 1.18.3"), 1)
+                    self.assertEqual(s.skipped, [])
+                    self.assertEqual(s.get(fine)["notes"][-1]["text"], "still works")
+                    s.db.close()
 
     def test_a_case_without_a_time_is_kept(self):
         now = int(time.time())
@@ -559,6 +571,101 @@ class Cases(unittest.TestCase):
             self.assertEqual(got["member_meta"], before["member_meta"])
             s.reconcile([])
             s.db.close()
+
+    def test_a_case_closed_and_reopened_by_the_older_version_stays(self):
+        """Open before the downgrade and open after it, so the status alone doesn't show the reopen."""
+        now = time.time()
+        with mock.patch("time.time", return_value=now - 20 * 86400):
+            old = self.older()
+            old.reconcile([cluster("a", "b"), cluster("c", "d")])
+            kept, control = (next(i for i, r in old.data.items() if m in r["members"]) for m in ("a", "c"))
+            old._save(force=True)
+        with mock.patch("time.time", return_value=now - 20 * 86400):
+            s = self.store()                                    # the upgrade, and an empty scan
+            s.reconcile([])
+            before = s.get(kept)
+            s.db.close()
+        with mock.patch("time.time", return_value=now - 19 * 86400):
+            old = self.older()                                  # back to 1.18.3: both closed, and the control reopened
+            old.set_status(kept, "closed", "Benign")
+            old.set_status(control, "closed", "Benign")
+        with mock.patch("time.time", return_value=now - 9 * 86400):
+            old.set_status(control, "open")                     # reopened 9 days ago, then left: it ages out
+        with mock.patch("time.time", return_value=now):
+            old.set_status(kept, "open")                        # reopened now
+            old._save(force=True)
+        s = self.store()
+        self.assertEqual(s.get(kept)["status"], "open")
+        self.assertEqual(s.get(control)["status"], "open")
+        s.reconcile([])
+        s._save(force=True)
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            got = s.get(kept)
+            self.assertIsNotNone(got)
+            self.assertEqual((got["status"], got.get("case_no"), got["members"]),
+                             ("open", before.get("case_no"), before["members"]))
+            self.assertEqual(got["member_meta"], before["member_meta"])
+            self.assertIsNone(s.get(control))
+            s.reconcile([])
+            s.db.close()
+
+    def test_no_database_value_breaks_the_store(self):
+        """Every column of every table, with values of each kind, in the row of a case that 1.18.3 then changes. Nothing
+        may raise, and a healthy case next to it stays usable."""
+        values = [None, 0, 7, 1.5, "", "x", "{not json", "null", "[]", "[1]", "{}", '{"a": 1}', '{"digest": null}',
+                  b"\x00\xff", "9" * 400]
+        failed = []
+        columns = [("cases", "id"), ("cases", "closed"), ("cases", "body"), ("evidence", "case_id"),
+                   ("evidence", "member"), ("evidence", "body"), ("legacy", "id"), ("legacy", "base"),
+                   ("meta", "value")]
+        for n, ((table, column), value) in enumerate((c, v) for c in columns for v in values):
+            self.path = os.path.join(self.dir, "%d" % n, "incidents.json")
+            os.mkdir(os.path.dirname(self.path))
+            step = "setup"
+            try:
+                with mock.patch("builtins.print"):
+                    hurt, fine = self.upgraded(("a", "b"), ("c", "d"))
+                    s = self.store()
+                    where = {"meta": "key IN ('json', 'json_base', 'skipped')",
+                             "evidence": "rowid=(SELECT min(rowid) FROM evidence WHERE case_id=?)"}.get(table, "id=?")
+                    args = () if table == "meta" else (hurt,)
+                    s.db.execute("UPDATE %s SET %s=? WHERE %s" % (table, column, where), (value,) + args)
+                    s.db.commit()
+                    s.db.close()
+                    old = self.older()
+                    old.add_note(hurt, "written in 1.18.3")
+                    old.set_status(hurt, "open")
+                    old._save(force=True)
+                    for step in ("load", "reconcile", "list", "edit", "edit-hurt", "restart", "again"):
+                        if step == "load":
+                            s = self.store()
+                        elif step == "reconcile":
+                            s.reconcile([])
+                            s.reconcile([cluster("a", "b"), cluster("c", "d")])
+                        elif step == "list":
+                            s.list()
+                            s.list(evidence=False)
+                            s.get(hurt)
+                            s.open_count()
+                            s.member_severity()
+                        elif step == "edit":
+                            self.assertIsNotNone(s.add_note(fine, "ok"))
+                        elif step == "edit-hurt":
+                            s.add_note(hurt, "y")
+                            s.set_title(hurt, "z")
+                        elif step == "restart":
+                            s.db.close()
+                            s = self.store()
+                            self.assertIsNotNone(s.get(fine))
+                        else:
+                            s.reconcile([cluster("a", "b")])
+                            s._save(force=True)
+                    s.db.close()
+            except Exception as e:  # noqa: BLE001 - every failure is collected and reported together
+                failed.append("%s.%s=%r, at %s: %r" % (table, column, value, step, e))
+        self.assertEqual(failed, [])
 
     def test_no_value_in_any_field_breaks_the_store(self):
         """Every field of a manual and an automatic case, with values of every kind, from incidents.json, from the

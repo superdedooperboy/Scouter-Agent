@@ -20569,6 +20569,34 @@ class IncidentStore:
         return (None, why) if why else (cls._clean(rec), [])
 
     @staticmethod
+    def _case_no(body):
+        """The case number a stored body holds, also when the rest of it can't be used; None if there is none."""
+        try:
+            n = json.loads(body).get("case_no")
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return None
+        return n if type(n) is int and n > 0 else None
+
+    @classmethod
+    def _base(cls, body):
+        """The copy kept at the last import: (copy, []) or (None, the fields at fault)."""
+        try:
+            base = json.loads(body)
+        except (ValueError, TypeError, RecursionError):
+            return None, ["copy"]
+        if not isinstance(base, dict):
+            return None, ["copy"]
+        why = [] if isinstance(base.get("digest"), str) else ["digest"]
+        why += [k for k in cls.HAND if not (base.get(k) is None or type(base.get(k)) in (str, bool, int))]
+        why += [k for k in cls.HAND_LISTS if not (base.get(k) is None or
+                                                  (isinstance(base.get(k), list) and all(isinstance(x, str) for x in base[k])))]
+        return (None, why) if why else (base, [])
+
+    @staticmethod
+    def _id_ok(iid):
+        return isinstance(iid, str) and 0 < len(iid) <= 64
+
+    @staticmethod
     def _reopened_at(rec):
         """When the case was last set to open or investigating, from its activity log; None if never."""
         at = [e.get("ts") for e in rec.get("events") or [] if isinstance(e, dict) and e.get("kind") == "status"
@@ -20584,6 +20612,7 @@ class IncidentStore:
             rec["last_seen"] = at
 
     def _note_skipped(self, iid, where, why):
+        iid = str(iid)[:64]
         if not any(s["id"] == iid and s["where"] == where for s in self.skipped):
             self.skipped.append({"id": iid, "where": where, "fields": why[:8]})
 
@@ -20594,15 +20623,10 @@ class IncidentStore:
                 self._import_json()
                 rows = self.db.execute("SELECT id, body FROM cases ORDER BY rowid").fetchall()
                 for iid, body in rows:
-                    rec, why = self._row(body)
+                    rec, why = self._row(body) if self._id_ok(iid) else (None, ["id"])
                     if why:                            # left in the database as it is, and never written over
                         self._note_skipped(iid, "database", why)
-                        try:
-                            n = json.loads(body).get("case_no")
-                        except (ValueError, TypeError, AttributeError, RecursionError):
-                            n = None
-                        if type(n) is int:
-                            self._next_case = max(self._next_case, 1 + n)
+                        self._next_case = max(self._next_case, 1 + (self._case_no(body) or 0))
                         continue
                     self._next_case = max(self._next_case, 1 + (rec.get("case_no") or 0))
                     if rec.get("status") == "closed":
@@ -20653,7 +20677,9 @@ class IncidentStore:
             mark = "%d:%d" % (st.st_mtime_ns, st.st_size)
             done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped')"))
             if done.get("json") == mark and done.get("json_base") == mark:
-                self.skipped = json.loads(done.get("skipped") or "[]")
+                listed = json.loads(done.get("skipped") or "[]")
+                self.skipped = [s for s in listed if isinstance(s, dict) and isinstance(s.get("id"), str)
+                                and isinstance(s.get("where"), str)] if isinstance(listed, list) else []
                 return
             with open(self.path, encoding="utf-8") as f:
                 old = json.load(f)
@@ -20667,56 +20693,16 @@ class IncidentStore:
         with self.db:
             numbers = {}                                   # case number -> the case that has it
             for iid, body in self.db.execute("SELECT id, body FROM cases"):
-                try:
-                    n = json.loads(body).get("case_no")
-                except (ValueError, AttributeError, RecursionError):
-                    continue
-                if type(n) is int and n:
+                n = self._case_no(body)                    # also from a case that can't be read: its number is taken
+                if n:
                     numbers.setdefault(n, iid)
             for iid, rec in old.items():
-                why = self._problems(rec) if isinstance(iid, str) and 0 < len(iid) <= 64 else ["id"]
-                if why:
-                    skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": why[:8]})
-                    continue
-                rec = self._clean(dict(rec, id=iid))
-                digest = self._digest(rec)
-                row = self.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()
-                base = json.loads(row[0]) if row else None
-                if base and base.get("digest") == digest:
-                    continue                               # the older version didn't change it
-                have = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
-                if have and not (backfill and base is None):
-                    cur, why = self._row(have[0])
-                    if why:
-                        # This version's copy can't be read: both stay as they are, the older version's change waits
-                        # (its copy isn't updated), and the import runs again at the next start.
-                        skipped.append({"id": iid, "where": "database", "fields": why[:8]})
-                        waiting = True
-                        continue
-                    cur["member_meta"] = self._evidence(iid)
-                    try:
-                        merged = self._merge(cur, rec, base)
-                    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
-                        skipped.append({"id": iid, "where": os.path.basename(self.path), "fields": [str(e)[:80]]})
-                        waiting = True
-                        continue
-                    if merged.get("status") == rec.get("status") != cur.get("status"):
-                        self._keep_reopened(merged)        # the older version reopened it
-                    self._write(iid, merged, cur["member_meta"])
-                elif not have:                             # new, or removed here while the older version kept it
-                    self._keep_reopened(rec)
-                    n = rec.get("case_no")
-                    if n and numbers.get(n, iid) != iid:
-                        fresh = max([self._next_case, 1 + max(numbers)])
-                        rec["case_no"] = fresh
-                        self._event(rec, "renumbered", "Case #%d in an older version's file; #%d was already "
-                                                       "another investigation here, so this one is #%d" % (n, n, fresh))
-                    if rec.get("case_no"):
-                        numbers[rec["case_no"]] = iid
-                    self._write(iid, rec, {})
-                base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
-                base["digest"] = digest
-                self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))
+                try:
+                    waiting |= self._import_one(iid, rec, numbers, backfill, skipped)
+                except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+                    # Not foreseen by the checks: this case waits as it is, and the rest is taken over.
+                    skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": [str(e)[:80]]})
+                    waiting = True
             if not waiting:                                # else read again next time, until every change is in
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
@@ -20725,6 +20711,51 @@ class IncidentStore:
         if skipped:
             print("  ⚠ investigations: %d case(s) in %s can't be read and were not taken over: %s"
                   % (len(skipped), os.path.basename(self.path), ", ".join(s["id"] for s in skipped[:10])))
+
+    def _import_one(self, iid, rec, numbers, backfill, skipped):
+        """One case of the older version's file. True when its change has to wait for a later start."""
+        why = self._problems(rec) if self._id_ok(iid) else ["id"]
+        if why:
+            skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": why[:8]})
+            return False
+        rec = self._clean(dict(rec, id=iid))
+        digest = self._digest(rec)
+        row = self.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()
+        base, why = self._base(row[0]) if row else (None, [])
+        if why:
+            # The copy from the last import can't be read, so what the older version changed can't be told
+            # apart: both versions stay as they are, and the change waits.
+            skipped.append({"id": iid, "where": "import copy", "fields": why[:8]})
+            return True
+        if base and base["digest"] == digest:
+            return False                           # the older version didn't change it
+        have = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
+        if have and not (backfill and base is None):
+            cur, why = self._row(have[0])
+            if why:
+                # This version's copy can't be read: both stay as they are, the older version's change waits
+                # (its copy isn't updated), and the import runs again at the next start.
+                skipped.append({"id": iid, "where": "database", "fields": why[:8]})
+                return True
+            cur["member_meta"] = self._evidence(iid)
+            merged = self._merge(cur, rec, base)
+            self._keep_reopened(merged)            # a reopen in either log, at the time it happened
+            self._write(iid, merged, cur["member_meta"])
+        elif not have:                             # new, or removed here while the older version kept it
+            self._keep_reopened(rec)
+            n = rec.get("case_no")
+            if n and numbers.get(n, iid) != iid:
+                fresh = max([self._next_case, 1 + max(numbers)])
+                rec["case_no"] = fresh
+                self._event(rec, "renumbered", "Case #%d in an older version's file; #%d was already "
+                                               "another investigation here, so this one is #%d" % (n, n, fresh))
+            if rec.get("case_no"):
+                numbers[rec["case_no"]] = iid
+            self._write(iid, rec, {})
+        base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
+        base["digest"] = digest
+        self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))
+        return False
 
     def _merge(self, cur, old, base):
         """This version's copy of a case, with what an older version changed in `old` since `base` (its copy at the
@@ -20789,9 +20820,9 @@ class IncidentStore:
         for m, b in self.db.execute("SELECT member, body FROM evidence WHERE case_id=? ORDER BY rowid", (iid,)):
             try:
                 v = json.loads(b)
-            except (ValueError, RecursionError):
+            except (ValueError, TypeError, RecursionError):
                 continue                                   # one member's evidence; the rest of the case is fine
-            if isinstance(v, dict):
+            if isinstance(m, str) and isinstance(v, dict):
                 out[m] = v
         return out
 

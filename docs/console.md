@@ -246,7 +246,8 @@ database as it is and listed on the Investigations tab. Up to 1.18.3, cases were
 them over at the first start and again after an older version ran: it compares each case with its copy from the last
 import, adds new notes and activity, and logs any change both versions made to the same field. A case the older
 version reopened counts as active from the time it was reopened. If this version's copy of a case can't be read, the
-older version's change to it waits, and is added once when the case is readable again. An open case with no time
+older version's change to it waits, and is added once when the case is readable again. The same goes for a case whose
+copy from the last import can't be read; it is listed as "import copy". An open case with no time
 recorded is never closed for its age.
 
 ## ATT&CK coverage matrix

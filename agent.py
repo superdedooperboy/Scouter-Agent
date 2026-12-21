@@ -20503,6 +20503,7 @@ class IncidentStore:
         self._upgrades = []     # severity upgrades since the last take_upgrades() (drained, not kept)
         self.problem = ""       # why changes can't be kept right now; shown in the console
         self.skipped = []       # cases that couldn't be read: [{id, where, fields}]
+        self._waiting = set()   # cases with an older version's change still to take in; never aged out meanwhile
         self._load()
 
     # ---- storage ----
@@ -20646,6 +20647,7 @@ class IncidentStore:
                     self.db.close()
                 self.db = None
                 self.data, self._briefs, self._stored, self.skipped = {}, set(), {}, []
+                self._waiting = set()
                 # Only a damaged file is set aside. Anything else (locked, no space, no access) leaves it alone, and the
                 # console refuses changes until the next start, so nothing looks saved that isn't.
                 if again or type(e) is not sqlite3.DatabaseError:
@@ -20689,7 +20691,7 @@ class IncidentStore:
             return
         # Imported by a build that kept no copies: what is here came from this very file.
         backfill = done.get("json") == mark
-        skipped, waiting = [], False
+        skipped, waiting, self._waiting = [], False, set()
         with self.db:
             numbers = {}                                   # case number -> the case that has it
             for iid, body in self.db.execute("SELECT id, body FROM cases"):
@@ -20698,11 +20700,13 @@ class IncidentStore:
                     numbers.setdefault(n, iid)
             for iid, rec in old.items():
                 try:
-                    waiting |= self._import_one(iid, rec, numbers, backfill, skipped)
+                    if self._import_one(iid, rec, numbers, backfill, skipped):
+                        self._waiting.add(iid)
                 except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
                     # Not foreseen by the checks: this case waits as it is, and the rest is taken over.
                     skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": [str(e)[:80]]})
-                    waiting = True
+                    self._waiting.add(iid)
+            waiting = bool(self._waiting)
             if not waiting:                                # else read again next time, until every change is in
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
@@ -21126,10 +21130,11 @@ class IncidentStore:
                     self._emit(iid, rec, {"members": [], "member_labels": {}, "severity": "info",
                                           "techniques": [], "indicators": rec.get("indicators") or [],
                                           "types": {}}, now, member_to_incident, out)
-            # prune OPEN auto incidents not seen for a week; never prune manual/annotated cases
+            # prune OPEN auto incidents not seen for a week; never prune manual/annotated cases, nor one whose
+            # change from an older version is still waiting (its reopen may be in it)
             for iid in list(self.data):
                 r = self.data[iid]
-                keep = r.get("manual") or r.get("manual_members") or r.get("notes")
+                keep = r.get("manual") or r.get("manual_members") or r.get("notes") or iid in self._waiting
                 seen = r.get("last_seen")
                 if not keep and r.get("status", "open") == "open" and type(seen) in (int, float) and seen < now - 7 * 86400:
                     del self.data[iid]

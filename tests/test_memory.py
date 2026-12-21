@@ -611,6 +611,65 @@ class Cases(unittest.TestCase):
             s.reconcile([])
             s.db.close()
 
+    def test_a_case_waiting_for_its_change_is_not_aged_out(self):
+        """The copy from the last import damaged while 1.18.3 reopens an old case: what only this version has stays."""
+        now = time.time()
+        with mock.patch("time.time", return_value=now - 10 * 86400):
+            old = self.older()
+            old.reconcile([cluster("x", "y"), cluster("c", "d")])
+            iid, control = (next(i for i, r in old.data.items() if m in r["members"]) for m in ("x", "c"))
+            old._save(force=True)
+            s = self.store()                                    # the upgrade; then Z joins and the case gets a title
+            s.reconcile([cluster("x", "y", "z")])
+            s.set_title(iid, "analyst title")
+            before = s.get(iid)
+            good = s.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()[0]
+            s.db.execute("UPDATE legacy SET base='{not json' WHERE id=?", (iid,))
+            s.db.commit()
+            s.db.close()
+        self.assertEqual(sorted(before["member_meta"]), ["x", "y", "z"])
+        old = self.older()                                      # back to 1.18.3: closed, and reopened now
+        old.set_status(iid, "closed", "Benign")
+        old.set_status(iid, "open")
+        old._save(force=True)
+
+        def same(s):
+            got = s.get(iid)
+            self.assertIsNotNone(got)
+            self.assertEqual((got.get("title"), got.get("case_no"), sorted(got["member_meta"])),
+                             ("analyst title", before.get("case_no"), ["x", "y", "z"]))
+            self.assertEqual(got["member_meta"], before["member_meta"])
+            return got
+
+        for _ in range(2):                                      # waiting: two empty scans and restarts
+            with mock.patch("builtins.print"):
+                s = self.store()
+            self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(iid, "import copy")])
+            same(s)
+            s.reconcile([])
+            s._save(force=True)
+            same(s)
+            self.assertIsNone(s.get(control))                   # an unrelated stale case still ages out
+            s.db.close()
+        with mock.patch("builtins.print"):
+            s = self.store()
+        s.db.execute("UPDATE legacy SET base=? WHERE id=?", (good, iid))                  # repaired
+        s.db.commit()
+        s.db.close()
+        for _ in range(2):                                      # the reopen comes in once, and the case stays
+            s = self.store()
+            self.assertEqual(s.skipped, [])
+            got = same(s)
+            self.assertEqual(got["status"], "open")
+            reopens = [e for e in got["events"] if e.get("kind") == "status"
+                       and str(e.get("detail") or "").startswith("Status → open")]
+            self.assertEqual(len(reopens), 1)
+            s.reconcile([])
+            s._save(force=True)
+            same(s)
+            self.assertIsNone(s.get(control))
+            s.db.close()
+
     def test_no_database_value_breaks_the_store(self):
         """Every column of every table, with values of each kind, in the row of a case that 1.18.3 then changes. Nothing
         may raise, and a healthy case next to it stays usable."""

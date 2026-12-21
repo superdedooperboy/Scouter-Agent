@@ -27,7 +27,8 @@ same amount of data went from 1,666 MB to 156 MB, and the rewriting is gone. Not
     when it was open before.
   - **A case that can't be read:** It is left as it is and listed in Sensor Health and on the Investigations tab. The
     others stay available. A change the older version made to it is kept until the case can be read again, and then
-    added once. The same goes for a case whose copy from the last import can't be read.
+    added once. The same goes for a case whose copy from the last import can't be read. While a change waits, the
+    case isn't closed for its age, so nothing this version added to it is lost.
   - **A case without a time:** It is kept until it has one, instead of stopping the correlation.
   - **If the database can't be used:** Changes to investigations are refused with the reason, instead of seeming to
     work and being lost at the next restart.

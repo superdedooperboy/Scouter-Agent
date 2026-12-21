@@ -29966,6 +29966,7 @@ class IncidentStore:
     BRIEF = ("id", "sig", "status", "severity", "size", "case_no", "created", "last_seen", "members",
              "manual", "manual_members", "removed_members")
     WARM_SECS = 600                # how long a closed case stays whole in memory after its last use
+    RETRY_SECS = 300               # how often an older version's file that couldn't be read is tried again
     LIST_EVIDENCE_MAX = 500        # members of closed cases that come with their evidence when all cases are listed
 
     def __init__(self, path=INCIDENTS_FILE):
@@ -29986,6 +29987,9 @@ class IncidentStore:
         self.problem = ""       # why changes can't be kept right now; shown in the console
         self.skipped = []       # cases that couldn't be read: [{id, where, fields}]
         self._waiting = set()   # cases with an older version's change still to take in; never aged out meanwhile
+        self._held = ""         # why the older version's file can't be read now; its cases aren't aged out
+        self._held_ids, self._held_all, self._held_at = set(), False, 0.0
+        self._took = set()      # cases the last import wrote
         self._load()
 
     # ---- storage ----
@@ -30129,7 +30133,7 @@ class IncidentStore:
                     self.db.close()
                 self.db = None
                 self.data, self._briefs, self._stored, self.skipped = {}, set(), {}, []
-                self._waiting = set()
+                self._waiting, self._held = set(), ""
                 # Only a damaged file is set aside. Anything else (locked, no space, no access) leaves it alone, and the
                 # console refuses changes until the next start, so nothing looks saved that isn't.
                 if again or type(e) is not sqlite3.DatabaseError:
@@ -30156,24 +30160,31 @@ class IncidentStore:
 
         Each case is compared with the copy kept at its last import, not by its timestamps: an older version records a
         note or a new title without changing them. A case it changed is merged with what changed here meanwhile."""
+        done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped', "
+                                    "'waiting')"))
+        self._took = set()
         try:
             st = os.stat(self.path)
-            mark = "%d:%d" % (st.st_mtime_ns, st.st_size)
-            done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped')"))
-            if done.get("json") == mark and done.get("json_base") == mark:
-                listed = json.loads(done.get("skipped") or "[]")
-                self.skipped = [s for s in listed if isinstance(s, dict) and isinstance(s.get("id"), str)
-                                and isinstance(s.get("where"), str)] if isinstance(listed, list) else []
-                return
+        except FileNotFoundError:                          # no older version here, or its file was removed
+            self._held, self._waiting = "", set()
+            return
+        except OSError as e:
+            return self._hold(e, done)
+        mark = "%d:%d" % (st.st_mtime_ns, st.st_size)
+        if done.get("json") == mark and done.get("json_base") == mark:
+            self._held, self._waiting = "", set()          # taken over, nothing waiting
+            self.skipped = self._skipped_list(done.get("skipped"))
+            return
+        try:
             with open(self.path, encoding="utf-8") as f:
                 old = json.load(f)
-        except (OSError, ValueError, RecursionError):
-            return
+        except (OSError, ValueError, RecursionError) as e:
+            return self._hold(e, done)
         if not isinstance(old, dict):
-            return
+            return self._hold("not a list of cases", done)
         # Imported by a build that kept no copies: what is here came from this very file.
         backfill = done.get("json") == mark
-        skipped, waiting, self._waiting = [], False, set()
+        skipped, self._waiting = [], set()
         with self.db:
             numbers = {}                                   # case number -> the case that has it
             for iid, body in self.db.execute("SELECT id, body FROM cases"):
@@ -30188,15 +30199,84 @@ class IncidentStore:
                     # Not foreseen by the checks: this case waits as it is, and the rest is taken over.
                     skipped.append({"id": str(iid)[:64], "where": os.path.basename(self.path), "fields": [str(e)[:80]]})
                     self._waiting.add(iid)
-            waiting = bool(self._waiting)
-            if not waiting:                                # else read again next time, until every change is in
+            if not self._waiting:                          # else read again next time, until every change is in
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json', ?)", (mark,))
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('json_base', ?)", (mark,))
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('skipped', ?)", (json.dumps(skipped),))
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('waiting', ?)", (json.dumps(sorted(self._waiting)),))
+        self._held = ""
         self.skipped = skipped
         if skipped:
             print("  ⚠ investigations: %d case(s) in %s can't be read and were not taken over: %s"
                   % (len(skipped), os.path.basename(self.path), ", ".join(s["id"] for s in skipped[:10])))
+
+    @staticmethod
+    def _skipped_list(body):
+        """The well-formed entries of a stored list of cases that couldn't be read."""
+        try:
+            listed = json.loads(body or "[]")
+        except (ValueError, TypeError, RecursionError):
+            return []
+        return [s for s in listed if isinstance(s, dict) and isinstance(s.get("id"), str)
+                and isinstance(s.get("where"), str)] if isinstance(listed, list) else []
+
+    def _hold(self, why, done):
+        """The older version's file is there but can't be read now. Until it can, no case that may have a change in it
+        is closed for its age: one taken over from it, one whose change was already waiting, or every case if no
+        import was ever completed with copies. The import is tried again every few minutes, and at the next start."""
+        was, self._held = self._held, (getattr(why, "strerror", None) or str(why) or "unreadable")[:120]
+        self._held_at = time.time()
+        try:
+            listed = json.loads(done.get("waiting") or "[]")
+        except (ValueError, TypeError, RecursionError):
+            listed = []
+        waiting = {i for i in listed if isinstance(i, str)} if isinstance(listed, list) else set()
+        self._waiting = waiting | self._waiting
+        self._held_all = not done.get("json_base")
+        self._held_ids = {i for (i,) in self.db.execute("SELECT id FROM legacy")} | self._waiting
+        name = os.path.basename(self.path)
+        self.skipped = self._skipped_list(done.get("skipped")) + [
+            {"id": name, "where": "older version's file", "fields": ["can't be read now: " + self._held]}]
+        if not was:
+            print("  ⚠ investigations: %s can't be read now (%s). Its cases are kept until it can be taken over."
+                  % (name, self._held))
+
+    def _protected(self, iid):
+        """Not to be closed for its age: an older version's change to it may still have to come in."""
+        return iid in self._waiting or bool(self._held and (self._held_all or iid in self._held_ids))
+
+    def _retry_import(self):
+        """Take over the older version's file once it can be read again, without waiting for a restart."""
+        self._held_at = time.time()
+        if self.db is None or not self._save(force=True):     # what changed here goes in first, so it is merged
+            return
+        bad = [s for s in self.skipped if s.get("where") == "database"]
+        before = set(self._waiting)
+        try:
+            self._import_json()
+        except sqlite3.Error:                                  # rolled back: still held, and tried again later
+            self._waiting = before | self._waiting
+            return
+        for s in bad:
+            self._note_skipped(s["id"], "database", s.get("fields") or [])
+        for iid in self._took:                                 # what the import wrote, as it now is
+            rec = self._read(iid)
+            if rec is None:
+                continue
+            self._next_case = max(self._next_case, 1 + (rec.get("case_no") or 0))
+            self._dirty.discard(iid)
+            self._gone.discard(iid)
+            self._used.pop(iid, None)
+            if rec.get("status") == "closed":
+                self.data[iid] = self._brief(rec)
+                self._briefs.add(iid)
+                self._stored.pop(iid, None)
+            else:
+                self.data[iid] = rec
+                self._briefs.discard(iid)
+                self._stored[iid] = dict(rec["member_meta"])
+        if not self._held:
+            print("  investigations: %s can be read again and was taken over" % os.path.basename(self.path))
 
     def _import_one(self, iid, rec, numbers, backfill, skipped):
         """One case of the older version's file. True when its change has to wait for a later start."""
@@ -30227,6 +30307,7 @@ class IncidentStore:
             merged = self._merge(cur, rec, base)
             self._keep_reopened(merged)            # a reopen in either log, at the time it happened
             self._write(iid, merged, cur["member_meta"])
+            self._took.add(iid)
         elif not have:                             # new, or removed here while the older version kept it
             self._keep_reopened(rec)
             n = rec.get("case_no")
@@ -30238,6 +30319,7 @@ class IncidentStore:
             if rec.get("case_no"):
                 numbers[rec["case_no"]] = iid
             self._write(iid, rec, {})
+            self._took.add(iid)
         base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
         base["digest"] = digest
         self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))
@@ -30550,6 +30632,8 @@ class IncidentStore:
         manual membership, and return enriched incident dicts + a member->id mapping."""
         now = int(time.time())
         with self.lock:
+            if self._held and time.time() - self._held_at >= self.RETRY_SECS:
+                self._retry_import()
             member_index = {}
             sig_index = {}
             for iid, rec in self.data.items():
@@ -30613,10 +30697,10 @@ class IncidentStore:
                                           "techniques": [], "indicators": rec.get("indicators") or [],
                                           "types": {}}, now, member_to_incident, out)
             # prune OPEN auto incidents not seen for a week; never prune manual/annotated cases, nor one whose
-            # change from an older version is still waiting (its reopen may be in it)
+            # change from an older version is still waiting or can't be read yet (its reopen may be in it)
             for iid in list(self.data):
                 r = self.data[iid]
-                keep = r.get("manual") or r.get("manual_members") or r.get("notes") or iid in self._waiting
+                keep = r.get("manual") or r.get("manual_members") or r.get("notes") or self._protected(iid)
                 seen = r.get("last_seen")
                 if not keep and r.get("status", "open") == "open" and type(seen) in (int, float) and seen < now - 7 * 86400:
                     del self.data[iid]

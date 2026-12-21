@@ -5,7 +5,9 @@ Run:  python3 -m unittest discover -s tests
 Covers the shared "lean stores" block (byte-identical in both agents): the on-disk location index, the list of known
 files and the start from compiled code. Also the cases in incidents.db and how often the VirusTotal cache is saved.
 """
+import builtins
 import csv
+import errno
 import gzip
 import io
 import ipaddress
@@ -669,6 +671,176 @@ class Cases(unittest.TestCase):
             same(s)
             self.assertIsNone(s.get(control))
             s.db.close()
+
+    def unreadable(self, how):
+        """The older version's file there, but failing to be read in one way, for as long as the context lasts."""
+        real_open, real_stat = builtins.open, os.stat
+        eio = OSError(errno.EIO, "Input/output error")
+
+        def fake_open(f, *a, **k):
+            if f == self.path:
+                raise eio
+            return real_open(f, *a, **k)
+
+        def fake_stat(f, *a, **k):
+            if f == self.path:
+                raise eio
+            return real_stat(f, *a, **k)
+        if how == "open":
+            return mock.patch("builtins.open", fake_open)
+        if how == "stat":
+            return mock.patch("os.stat", fake_stat)
+        with open(self.path, "rb") as f:                        # cut short, as by a write that didn't finish
+            whole = f.read()
+        test = self
+
+        class Cut:
+            def __enter__(self):
+                with open(test.path, "wb") as f:
+                    f.write(whole[:len(whole) // 2])
+
+            def __exit__(self, *_):
+                with open(test.path, "wb") as f:
+                    f.write(whole)
+        return Cut()
+
+    def reopened_while_away(self, damage=False):
+        """1.18.3 makes an automatic case and a stale control 10 days back; this version adds Z, a title and a case of
+        its own; then 1.18.3 closes the case and reopens it now. Returns (id, the case before, control, own)."""
+        now = time.time()
+        with mock.patch("time.time", return_value=now - 10 * 86400):
+            old = self.older()
+            old.reconcile([cluster("x", "y"), cluster("c", "d")])
+            iid, control = (next(i for i, r in old.data.items() if m in r["members"]) for m in ("x", "c"))
+            old._save(force=True)
+            s = self.store()
+            s.reconcile([cluster("x", "y", "z"), cluster("p", "q")])
+            own = next(i for i, r in s.data.items() if "p" in r["members"])
+            s.set_title(iid, "analyst title")
+            before = s.get(iid)
+            self.good_copy = s.db.execute("SELECT base FROM legacy WHERE id=?", (iid,)).fetchone()[0]
+            if damage:                                          # the copy from the import damaged meanwhile
+                s.db.execute("UPDATE legacy SET base='{not json' WHERE id=?", (iid,))
+                s.db.commit()
+            s.db.close()
+        old = self.older()
+        old.set_status(iid, "closed", "Benign")
+        old.set_status(iid, "open")
+        old._save(force=True)
+        return iid, before, control, own
+
+    def same_case(self, s, iid, before):
+        got = s.get(iid)
+        self.assertIsNotNone(got)
+        self.assertEqual((got.get("title"), got.get("case_no"), sorted(got["member_meta"])),
+                         ("analyst title", before.get("case_no"), ["x", "y", "z"]))
+        self.assertEqual(got["member_meta"], before["member_meta"])
+        return got
+
+    def reopened_once(self, got):
+        self.assertEqual(got["status"], "open")
+        self.assertEqual(len([e for e in got["events"] if e.get("kind") == "status"
+                              and str(e.get("detail") or "").startswith("Status → open")]), 1)
+
+    def test_a_case_is_kept_while_the_older_file_cannot_be_read(self):
+        for how in ("open", "stat", "cut short"):
+            with self.subTest(how=how):
+                self.setUp()
+                iid, before, control, own = self.reopened_while_away()
+                with self.unreadable(how):
+                    for _ in range(2):                          # two starts and empty scans while it fails
+                        with mock.patch("builtins.print"):
+                            s = self.store()
+                        self.assertEqual([x["where"] for x in s.skipped], ["older version's file"])   # shown
+                        s.reconcile([])
+                        s._save(force=True)
+                        self.same_case(s, iid, before)
+                        self.assertIsNotNone(s.get(control))    # it came from the file: it may have a change too
+                        self.assertIsNone(s.get(own))           # this version's own stale case still ages out
+                        s.db.close()
+                for _ in range(2):                              # readable again
+                    s = self.store()
+                    self.assertEqual(s.skipped, [])
+                    self.reopened_once(self.same_case(s, iid, before))
+                    s.reconcile([])
+                    s._save(force=True)
+                    self.same_case(s, iid, before)
+                    self.assertIsNone(s.get(control))           # taken over, so normal retention again
+                    s.db.close()
+
+    def test_the_older_file_is_taken_over_once_it_can_be_read_again(self):
+        """Without a restart: tried again every few minutes while the service runs."""
+        iid, before, control, own = self.reopened_while_away()
+        with self.unreadable("open"), mock.patch("builtins.print"):
+            s = self.store()
+            s.reconcile([])
+            s.add_note(own if s.get(own) else iid, "made while it waited")
+        self.assertIsNotNone(s.get(control))
+        later = time.time() + s.RETRY_SECS + 1
+        with mock.patch("time.time", return_value=later), mock.patch("builtins.print"):
+            s.reconcile([])                                     # tried again: merged, and the control ages out
+        self.assertEqual(s.skipped, [])
+        got = self.same_case(s, iid, before)
+        self.reopened_once(got)
+        self.assertEqual([n["text"] for n in got["notes"]].count("made while it waited"), 1)
+        self.assertIsNone(s.get(control))
+        s._save(force=True)
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            self.assertEqual(s.skipped, [])
+            self.reopened_once(self.same_case(s, iid, before))
+            s.reconcile([])
+            self.assertIsNone(s.get(control))
+            s.db.close()
+
+    def test_a_waiting_case_stays_protected_when_the_file_then_fails(self):
+        """The update-5 sequence, and then a read error at the next start."""
+        iid, before, control, own = self.reopened_while_away(damage=True)
+        good = self.good_copy
+        with mock.patch("builtins.print"):
+            s = self.store()
+        self.assertEqual(s.db.execute("SELECT value FROM meta WHERE key='waiting'").fetchone()[0], json.dumps([iid]))
+        s.reconcile([])
+        s._save(force=True)
+        self.same_case(s, iid, before)
+        s.db.close()
+        with self.unreadable("open"):
+            for _ in range(2):
+                with mock.patch("builtins.print"):
+                    s = self.store()
+                s.reconcile([])
+                s._save(force=True)
+                self.same_case(s, iid, before)
+                s.db.close()
+        with mock.patch("builtins.print"):
+            s = self.store()                                    # readable, but the copy is still damaged
+        self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(iid, "import copy")])
+        s.reconcile([])
+        self.same_case(s, iid, before)
+        s.db.execute("UPDATE legacy SET base=? WHERE id=?", (good, iid))
+        s.db.commit()
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            self.assertEqual(s.skipped, [])
+            self.same_case(s, iid, before)
+            s.reconcile([])
+            s._save(force=True)
+            self.same_case(s, iid, before)
+            self.assertIsNone(s.get(control))
+            s.db.close()
+
+    def test_without_an_older_file_old_cases_age_out(self):
+        with mock.patch("time.time", return_value=time.time() - 10 * 86400):
+            s = self.store()
+            s.reconcile([cluster("a", "b")])
+            iid = next(iter(s.data))
+        self.assertFalse(os.path.exists(self.path))
+        s.reconcile([])
+        self.assertIsNone(s.get(iid))
+        self.assertEqual(s.skipped, [])
+        s.db.close()
 
     def test_no_database_value_breaks_the_store(self):
         """Every column of every table, with values of each kind, in the row of a case that 1.18.3 then changes. Nothing

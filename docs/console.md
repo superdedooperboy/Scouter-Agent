@@ -248,7 +248,9 @@ import, adds new notes and activity, and logs any change both versions made to t
 version reopened counts as active from the time it was reopened. If this version's copy of a case can't be read, the
 older version's change to it waits, and is added once when the case is readable again. The same goes for a case whose
 copy from the last import can't be read; it is listed as "import copy". While a change waits, the case isn't
-closed for its age, so its title and evidence from this version stay. An open case with no time
+closed for its age, so its title and evidence from this version stay. If `incidents.json` is there but can't be read,
+for example after a disk error or a write that didn't finish, it is listed as "older version's file", no case taken
+over from it is closed for its age, and Scouter tries again every five minutes and at each start. An open case with no time
 recorded is never closed for its age.
 
 ## ATT&CK coverage matrix

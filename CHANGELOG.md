@@ -4,7 +4,7 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [1.18.4] — Unreleased
+## [1.18.4] — 2026-12-21
 
 Fewer alerts about everyday activity. On a developer's Mac, five days of real alerts went from 4,053 to about 70 when
 replayed through this version. Each exclusion below is tested next to the attack it resembles, which still alerts.

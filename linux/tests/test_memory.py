@@ -831,6 +831,95 @@ class Cases(unittest.TestCase):
             self.assertIsNone(s.get(control))
             s.db.close()
 
+    def test_a_merge_taken_over_while_running_stays_when_a_read_fails(self):
+        """The retry merges and commits; one read of the database right after it fails; then a scheduled save."""
+        iid, before, control, own = self.reopened_while_away()
+        with self.unreadable("open"), mock.patch("builtins.print"):
+            s = self.store()
+        real_import, real_read, armed = agent.IncidentStore._import_json, agent.IncidentStore._read, []
+
+        def import_then_fail(store):
+            real_import(store)
+            armed.append(True)
+
+        def read(store, case, *a, **k):
+            if armed and armed.pop():
+                return None                                     # as when loading its evidence raises once
+            return real_read(store, case, *a, **k)
+        later = time.time() + s.RETRY_SECS + 1
+        with mock.patch.object(agent.IncidentStore, "_import_json", import_then_fail), \
+                mock.patch.object(agent.IncidentStore, "_read", read), mock.patch("builtins.print"):
+            with mock.patch("time.time", return_value=later):
+                s.reconcile([])                                 # the retry
+            self.assertEqual(s.skipped, [])
+            self.reopened_once(self.same_case(s, iid, before))
+            with mock.patch("time.time", return_value=later + 15):
+                s.reconcile([])                                 # an ordinary scan, and its scheduled save
+            self.reopened_once(self.same_case(s, iid, before))
+            self.assertIsNone(s.get(control))
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            self.assertEqual(s.skipped, [])
+            self.reopened_once(self.same_case(s, iid, before))
+            s.reconcile([])
+            s._save(force=True)
+            self.assertIsNone(s.get(control))
+            s.db.close()
+
+    def test_a_waiting_case_stays_while_the_older_file_is_missing(self):
+        iid, before, control, own = self.reopened_while_away(damage=True)
+        with mock.patch("builtins.print"):
+            s = self.store()
+        self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(iid, "import copy")])
+        s.reconcile([])
+        s._save(force=True)
+        self.same_case(s, iid, before)
+        s.db.close()
+        aside = self.path + ".aside"
+        os.replace(self.path, aside)
+        for _ in range(2):                                      # two starts without the file
+            with mock.patch("builtins.print"):
+                s = self.store()
+            self.assertIn(("incidents.json", "older version's file"), [(x["id"], x["where"]) for x in s.skipped])
+            s.reconcile([])
+            s._save(force=True)
+            self.same_case(s, iid, before)
+            self.assertIsNone(s.get(own))                       # nothing waits for these: they age out
+            self.assertIsNone(s.get(control))
+            s.db.close()
+        os.replace(aside, self.path)
+        with mock.patch("builtins.print"):
+            s = self.store()                                    # back, with the copy still damaged
+        self.assertEqual([(x["id"], x["where"]) for x in s.skipped], [(iid, "import copy")])
+        s.reconcile([])
+        self.same_case(s, iid, before)
+        s.db.execute("UPDATE legacy SET base=? WHERE id=?", (self.good_copy, iid))
+        s.db.commit()
+        s.db.close()
+        for _ in range(2):
+            s = self.store()
+            self.assertEqual(s.skipped, [])
+            self.reopened_once(self.same_case(s, iid, before))
+            s.reconcile([])
+            s._save(force=True)
+            self.reopened_once(self.same_case(s, iid, before))
+            s.db.close()
+
+    def test_a_removed_older_file_with_nothing_waiting_lets_cases_age_out(self):
+        with mock.patch("time.time", return_value=time.time() - 10 * 86400):
+            old = self.older()
+            old.reconcile([cluster("a", "b")])
+            iid = next(iter(old.data))
+            old._save(force=True)
+            self.store().db.close()                             # taken over, nothing waiting
+        os.remove(self.path)
+        s = self.store()
+        self.assertEqual(s.skipped, [])
+        s.reconcile([])
+        self.assertIsNone(s.get(iid))
+        s.db.close()
+
     def test_without_an_older_file_old_cases_age_out(self):
         with mock.patch("time.time", return_value=time.time() - 10 * 86400):
             s = self.store()

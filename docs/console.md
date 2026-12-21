@@ -250,7 +250,9 @@ older version's change to it waits, and is added once when the case is readable 
 copy from the last import can't be read; it is listed as "import copy". While a change waits, the case isn't
 closed for its age, so its title and evidence from this version stay. If `incidents.json` is there but can't be read,
 for example after a disk error or a write that didn't finish, it is listed as "older version's file", no case taken
-over from it is closed for its age, and Scouter tries again every five minutes and at each start. An open case with no time
+over from it is closed for its age, and Scouter tries again every five minutes and at each start. If it is missing
+while changes in it still wait, those cases are kept and it is listed the same way until it is back; with nothing
+waiting, a missing file counts as removed. An open case with no time
 recorded is never closed for its age.
 
 ## ATT&CK coverage matrix

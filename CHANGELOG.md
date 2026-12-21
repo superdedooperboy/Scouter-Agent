@@ -29,8 +29,8 @@ same amount of data went from 1,666 MB to 156 MB, and the rewriting is gone. Not
     others stay available. A change the older version made to it is kept until the case can be read again, and then
     added once. The same goes for a case whose copy from the last import can't be read. While a change waits, the
     case isn't closed for its age, so nothing this version added to it is lost. The same holds while the older
-    version's file can't be read, for example after a disk error: its cases are kept, Sensor Health and the
-    Investigations tab say so, and Scouter tries again every five minutes.
+    version's file can't be read, for example after a disk error, or is missing while changes in it still wait:
+    its cases are kept, Sensor Health and the Investigations tab say so, and Scouter tries again every five minutes.
   - **A case without a time:** It is kept until it has one, instead of stopping the correlation.
   - **If the database can't be used:** Changes to investigations are refused with the reason, instead of seeming to
     work and being lost at the next restart.

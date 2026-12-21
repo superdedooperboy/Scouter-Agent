@@ -20507,7 +20507,7 @@ class IncidentStore:
         self._waiting = set()   # cases with an older version's change still to take in; never aged out meanwhile
         self._held = ""         # why the older version's file can't be read now; its cases aren't aged out
         self._held_ids, self._held_all, self._held_at = set(), False, 0.0
-        self._took = set()      # cases the last import wrote
+        self._took = {}         # id -> each case the last import wrote, as it wrote it
         self._load()
 
     # ---- storage ----
@@ -20680,11 +20680,14 @@ class IncidentStore:
         note or a new title without changing them. A case it changed is merged with what changed here meanwhile."""
         done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped', "
                                     "'waiting')"))
-        self._took = set()
+        self._took = {}
+        self._waiting = self._waiting_list(done.get("waiting")) | self._waiting    # from the last import, first
         try:
             st = os.stat(self.path)
-        except FileNotFoundError:                          # no older version here, or its file was removed
-            self._held, self._waiting = "", set()
+        except FileNotFoundError as e:
+            if self._waiting:                              # gone with changes still to come in: kept until it's back
+                return self._hold(e, done, missing=True)
+            self._held = ""                                # no older version here, or its file was removed
             return
         except OSError as e:
             return self._hold(e, done)
@@ -20738,26 +20741,33 @@ class IncidentStore:
         return [s for s in listed if isinstance(s, dict) and isinstance(s.get("id"), str)
                 and isinstance(s.get("where"), str)] if isinstance(listed, list) else []
 
-    def _hold(self, why, done):
+    @staticmethod
+    def _waiting_list(body):
+        """The stored ids of cases whose change from the older version is still to come in."""
+        try:
+            listed = json.loads(body or "[]")
+        except (ValueError, TypeError, RecursionError):
+            return set()
+        return {i for i in listed if isinstance(i, str)} if isinstance(listed, list) else set()
+
+    def _hold(self, why, done, missing=False):
         """The older version's file is there but can't be read now. Until it can, no case that may have a change in it
         is closed for its age: one taken over from it, one whose change was already waiting, or every case if no
-        import was ever completed with copies. The import is tried again every few minutes, and at the next start."""
+        import was ever completed with copies. If it is missing while changes wait, only those cases are kept. The
+        import is tried again every few minutes, and at the next start."""
         was, self._held = self._held, (getattr(why, "strerror", None) or str(why) or "unreadable")[:120]
         self._held_at = time.time()
-        try:
-            listed = json.loads(done.get("waiting") or "[]")
-        except (ValueError, TypeError, RecursionError):
-            listed = []
-        waiting = {i for i in listed if isinstance(i, str)} if isinstance(listed, list) else set()
-        self._waiting = waiting | self._waiting
-        self._held_all = not done.get("json_base")
-        self._held_ids = {i for (i,) in self.db.execute("SELECT id FROM legacy")} | self._waiting
+        self._held_all = not missing and not done.get("json_base")
+        self._held_ids = set(self._waiting) if missing else (
+            {i for (i,) in self.db.execute("SELECT id FROM legacy")} | self._waiting)
         name = os.path.basename(self.path)
+        why = ("missing, and %d case(s) wait for their changes in it" % len(self._waiting) if missing
+               else "can't be read now: " + self._held)
         self.skipped = self._skipped_list(done.get("skipped")) + [
-            {"id": name, "where": "older version's file", "fields": ["can't be read now: " + self._held]}]
+            {"id": name, "where": "older version's file", "fields": [why]}]
         if not was:
-            print("  ⚠ investigations: %s can't be read now (%s). Its cases are kept until it can be taken over."
-                  % (name, self._held))
+            print("  ⚠ investigations: %s is %s. Its cases are kept until it can be taken over."
+                  % (name, why.replace("can't be read now: ", "unreadable (") + ("" if missing else ")")))
 
     def _protected(self, iid):
         """Not to be closed for its age: an older version's change to it may still have to come in."""
@@ -20777,10 +20787,7 @@ class IncidentStore:
             return
         for s in bad:
             self._note_skipped(s["id"], "database", s.get("fields") or [])
-        for iid in self._took:                                 # what the import wrote, as it now is
-            rec = self._read(iid)
-            if rec is None:
-                continue
+        for iid, rec in self._took.items():                    # as committed: nothing to read back that could fail
             self._next_case = max(self._next_case, 1 + (rec.get("case_no") or 0))
             self._dirty.discard(iid)
             self._gone.discard(iid)
@@ -20790,6 +20797,7 @@ class IncidentStore:
                 self._briefs.add(iid)
                 self._stored.pop(iid, None)
             else:
+                rec["member_meta"] = dict(rec.get("member_meta") or {})
                 self.data[iid] = rec
                 self._briefs.discard(iid)
                 self._stored[iid] = dict(rec["member_meta"])
@@ -20825,7 +20833,7 @@ class IncidentStore:
             merged = self._merge(cur, rec, base)
             self._keep_reopened(merged)            # a reopen in either log, at the time it happened
             self._write(iid, merged, cur["member_meta"])
-            self._took.add(iid)
+            self._took[iid] = merged
         elif not have:                             # new, or removed here while the older version kept it
             self._keep_reopened(rec)
             n = rec.get("case_no")
@@ -20837,7 +20845,7 @@ class IncidentStore:
             if rec.get("case_no"):
                 numbers[rec["case_no"]] = iid
             self._write(iid, rec, {})
-            self._took.add(iid)
+            self._took[iid] = rec
         base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
         base["digest"] = digest
         self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))

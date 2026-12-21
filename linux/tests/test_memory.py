@@ -838,8 +838,8 @@ class Cases(unittest.TestCase):
             s = self.store()
         real_import, real_read, armed = agent.IncidentStore._import_json, agent.IncidentStore._read, []
 
-        def import_then_fail(store):
-            real_import(store)
+        def import_then_fail(store, *a, **k):
+            real_import(store, *a, **k)
             armed.append(True)
 
         def read(store, case, *a, **k):
@@ -918,6 +918,60 @@ class Cases(unittest.TestCase):
         self.assertEqual(s.skipped, [])
         s.reconcile([])
         self.assertIsNone(s.get(iid))
+        s.db.close()
+
+    def evidence_held(self, s):
+        """Closed cases whose evidence the store holds anywhere in memory, found by walking what it keeps."""
+        closed = {i for i, r in s.data.items() if r.get("status") == "closed"}
+        found, seen, todo = set(), set(), [v for k, v in vars(s).items() if k != "db"]
+        while todo:
+            v = todo.pop()
+            if id(v) in seen or not isinstance(v, (dict, list, tuple, set)):
+                continue
+            seen.add(id(v))
+            if isinstance(v, dict):
+                if v.get("member_meta") and v.get("id") in closed:
+                    found.add(v["id"])
+                todo.extend(v.values())
+            else:
+                todo.extend(v)
+        return found
+
+    def big_closed_cases(self, old, n=64):
+        ids = []
+        for k in range(n):
+            c = cluster("a%d" % k, "b%d" % k)
+            for m in c["member_meta"].values():
+                m["detail"]["cmdline"] = "c" * 8192
+            old.reconcile([c])
+            iid = next(i for i, r in old.data.items() if "a%d" % k in r["members"])
+            old.set_status(iid, "closed", "Benign")
+            ids.append(iid)
+        old._save(force=True)
+        return ids
+
+    def test_an_import_keeps_only_summaries_of_closed_cases(self):
+        ids = self.big_closed_cases(self.older())
+        s = self.store()                                        # the first migration
+        self.assertEqual(self.evidence_held(s), set())
+        self.assertIsNone(s._took)
+        self.assertEqual(sorted(s.get(ids[0])["member_meta"]), ["a0", "b0"])         # still there when opened
+        self.assertEqual(len(s.get(ids[0])["member_meta"]["a0"]["detail"]["cmdline"]), 8192)
+        s.db.close()
+        old = self.older()                                      # 1.18.3 again: a note on each, read while running
+        for iid in ids:
+            old.add_note(iid, "noted in 1.18.3")
+        old._save(force=True)
+        with self.unreadable("open"), mock.patch("builtins.print"):
+            s = self.store()
+        with mock.patch("time.time", return_value=time.time() + s.RETRY_SECS + 1), mock.patch("builtins.print"):
+            s.reconcile([])                                     # the retry merges all of them
+        self.assertEqual(s.skipped, [])
+        self.assertEqual(self.evidence_held(s), set())
+        self.assertIsNone(s._took)
+        got = s.get(ids[-1])
+        self.assertEqual(len(got["member_meta"]["a63"]["detail"]["cmdline"]), 8192)
+        self.assertEqual([n["text"] for n in got["notes"]].count("noted in 1.18.3"), 1)
         s.db.close()
 
     def test_without_an_older_file_old_cases_age_out(self):

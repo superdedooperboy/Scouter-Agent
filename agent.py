@@ -20507,7 +20507,7 @@ class IncidentStore:
         self._waiting = set()   # cases with an older version's change still to take in; never aged out meanwhile
         self._held = ""         # why the older version's file can't be read now; its cases aren't aged out
         self._held_ids, self._held_all, self._held_at = set(), False, 0.0
-        self._took = {}         # id -> each case the last import wrote, as it wrote it
+        self._took = None       # while a retry runs: id -> each case its import wrote, as it wrote it
         self._load()
 
     # ---- storage ----
@@ -20673,14 +20673,14 @@ class IncidentStore:
     def _digest(rec):
         return hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
 
-    def _import_json(self):
+    def _import_json(self, keep=False):
         """Take over the cases an older version kept, also when it ran again after this one.
 
         Each case is compared with the copy kept at its last import, not by its timestamps: an older version records a
         note or a new title without changing them. A case it changed is merged with what changed here meanwhile."""
         done = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('json', 'json_base', 'skipped', "
                                     "'waiting')"))
-        self._took = {}
+        self._took = {} if keep else None                 # only a retry needs what it wrote; a start reads it back
         self._waiting = self._waiting_list(done.get("waiting")) | self._waiting    # from the last import, first
         try:
             st = os.stat(self.path)
@@ -20781,13 +20781,15 @@ class IncidentStore:
         bad = [s for s in self.skipped if s.get("where") == "database"]
         before = set(self._waiting)
         try:
-            self._import_json()
+            self._import_json(keep=True)
         except sqlite3.Error:                                  # rolled back: still held, and tried again later
             self._waiting = before | self._waiting
             return
+        finally:
+            took, self._took = self._took or {}, None          # held only until it is in memory, below
         for s in bad:
             self._note_skipped(s["id"], "database", s.get("fields") or [])
-        for iid, rec in self._took.items():                    # as committed: nothing to read back that could fail
+        for iid, rec in took.items():                          # as committed: nothing to read back that could fail
             self._next_case = max(self._next_case, 1 + (rec.get("case_no") or 0))
             self._dirty.discard(iid)
             self._gone.discard(iid)
@@ -20833,7 +20835,8 @@ class IncidentStore:
             merged = self._merge(cur, rec, base)
             self._keep_reopened(merged)            # a reopen in either log, at the time it happened
             self._write(iid, merged, cur["member_meta"])
-            self._took[iid] = merged
+            if self._took is not None:
+                self._took[iid] = merged
         elif not have:                             # new, or removed here while the older version kept it
             self._keep_reopened(rec)
             n = rec.get("case_no")
@@ -20845,7 +20848,8 @@ class IncidentStore:
             if rec.get("case_no"):
                 numbers[rec["case_no"]] = iid
             self._write(iid, rec, {})
-            self._took[iid] = rec
+            if self._took is not None:
+                self._took[iid] = rec
         base = {k: rec.get(k) for k in self.HAND + self.HAND_LISTS}
         base["digest"] = digest
         self.db.execute("INSERT OR REPLACE INTO legacy VALUES(?,?)", (iid, json.dumps(base, default=str)))

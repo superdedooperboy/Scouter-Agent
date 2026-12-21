@@ -1397,6 +1397,9 @@ class StartFromCompiledCode(unittest.TestCase):
     """With a small stand-in for agent.py that holds the real function."""
 
     def setUp(self):
+        # As for the service, which starts with umask 022. A user's own may let the group write (002 on Ubuntu), and a
+        # compiled file the group can change is rightly refused.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.dir = os.path.join(folder(self), "a folder")
         os.mkdir(self.dir)
         src = read(os.path.join(AGENT_DIR, "agent.py"))

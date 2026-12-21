@@ -729,16 +729,17 @@ class Files(test_local_safety.Temp):
         whole still ends on time."""
         body = b'{"ok": true, "meta": {}}'
         head = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
-        split = self._trickle((0.6, head), (0.6, body))
-        drip = self._trickle((0.0, head), *((0.15, body[i:i + 1]) for i in range(len(body))))
-        for folder in (split, drip):
+        split = ((0.6, head), (0.6, body))
+        drip = ((0.0, head),) + tuple((0.15, body[i:i + 1]) for i in range(len(body)))
+        for steps in (split, drip):
             start = time.monotonic()
-            st, why = agent.console_local(1, "/api/health", timeout=1.0, folder=folder, ways=(True,),
+            st, why = agent.console_local(1, "/api/health", timeout=1.0, folder=self._trickle(*steps), ways=(True,),
                                           deadline=start + 1.0)
             took = time.monotonic() - start
             self.assertIsNone(st)
             self.assertLess(took, 1.3)                                                  # not 1.2 or 3.6 seconds
-            st, d = agent.console_local(1, "/api/health", timeout=1.0, folder=folder, ways=(True,),
+            # a server of its own: one still sending to the first question would answer this one late
+            st, d = agent.console_local(1, "/api/health", timeout=1.0, folder=self._trickle(*steps), ways=(True,),
                                         deadline=time.monotonic() + 8)
             self.assertEqual((st, d.get("ok")), (200, True))                           # in time, it is read whole
 

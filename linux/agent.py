@@ -5067,8 +5067,13 @@ def start_compiled(notes=()):
         return notes
     try:
         source = os.path.abspath(__file__)
-        given = getattr(sys, "orig_argv", [sys.executable] + sys.argv)
-        flags = given[1:len(given) - len(sys.argv)]        # what was given to Python itself, such as -I
+        given = getattr(sys, "orig_argv", None)
+        if given is not None:
+            flags = given[1:len(given) - len(sys.argv)]    # what was given to Python itself, such as -I
+        else:                                               # Python 3.9: the flags that matter, from what they set
+            f = sys.flags
+            flags = (["-I"] if f.isolated else ["-E"] * bool(f.ignore_environment) + ["-s"] * bool(f.no_user_site)) \
+                + ["-B"] * bool(f.dont_write_bytecode) + ["-O"] * f.optimize
         if os.path.basename(source) != "agent.py" or not sys.executable or any(f[:2] in ("-c", "-m") for f in flags):
             return notes
         cached = importlib.util.cache_from_source(source)

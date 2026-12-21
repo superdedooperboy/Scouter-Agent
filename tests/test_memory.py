@@ -9,6 +9,7 @@ import builtins
 import csv
 import errno
 import gzip
+import importlib.util
 import io
 import ipaddress
 import json
@@ -1409,6 +1410,8 @@ class StartFromCompiledCode(unittest.TestCase):
                      "getattr(sys, '_scouter_compiled', False), sys.flags.isolated, sys.path[0]]))\n")
         self.file = os.path.join(self.dir, "agent.py")
         self.put(self.text)
+        if sys.pycache_prefix:                          # Apple's own Python keeps compiled files under ~/Library/Caches
+            self.addCleanup(shutil.rmtree, os.path.dirname(self.cache()), True)
 
     def put(self, text):
         with open(self.file, "w") as f:
@@ -1448,9 +1451,12 @@ class StartFromCompiledCode(unittest.TestCase):
         os.utime(self.file, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertEqual(self.go()[1][0], 2)
 
+    def cache(self):
+        return importlib.util.cache_from_source(self.file)
+
     def compiled(self):
-        folder = os.path.join(self.dir, "__pycache__")
-        return os.path.join(folder, os.listdir(folder)[0])
+        self.assertTrue(os.path.isfile(self.cache()))
+        return self.cache()
 
     def test_a_damaged_compiled_file_is_made_again(self):
         self.go()
@@ -1472,7 +1478,8 @@ class StartFromCompiledCode(unittest.TestCase):
         self.assertTrue(self.go()[1][4])
 
     def test_it_starts_anyway_when_the_compiled_file_cannot_be_written(self):
-        with open(os.path.join(self.dir, "__pycache__"), "w"):
+        os.makedirs(os.path.dirname(os.path.dirname(self.cache())), exist_ok=True)
+        with open(os.path.dirname(self.cache()), "w"):
             pass
         lines, got = self.go()
         self.assertFalse(got[4])

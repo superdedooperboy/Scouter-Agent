@@ -34568,16 +34568,19 @@ class RealtimeEvents:
 
     @staticmethod
     def _proc_read(pid):
-        """Enrich an exec from /proc (best-effort — the pid may already be gone)."""
+        """Enrich an exec from /proc (best-effort — the pid may already be gone): (exe, command line, ppid, uid, and the
+        exact arguments of a possible AI platform). Read once: a short-lived program is gone by a second look."""
         exe = cmdline = ""
-        ppid = uid = None
+        ppid = uid = args = None
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             pass
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmdline = hide_secrets(f.read().replace(b"\x00", b" ").strip().decode("utf-8", "replace"))
+                raw = f.read()
+            cmdline = hide_secrets(raw.replace(b"\x00", b" ").strip().decode("utf-8", "replace"))
+            args = ai_platform_args(exe, split_args(raw))
         except OSError:
             pass
         try:
@@ -34591,15 +34594,14 @@ class RealtimeEvents:
                         break
         except OSError:
             pass
-        return exe, cmdline, ppid, uid
+        return exe, cmdline, ppid, uid, args
 
     def _on_exec(self, pid):
         if pid is None or pid <= 0:
             return
-        exe, cmdline, ppid, uid = self._proc_read(pid)
+        exe, cmdline, ppid, uid, args = self._proc_read(pid)
         if not cmdline:
             cmdline = exe
-        args = ai_platform_args(exe, split_args(_read_proc(pid, "cmdline"))) if _AI_PLATFORM_HINT.search(cmdline) else None
         now = time.time()
         odd = uid == 0 and odd_root(pid, exe)
         if self.on_program:

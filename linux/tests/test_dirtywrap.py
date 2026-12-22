@@ -547,7 +547,7 @@ class OddRoot(unittest.TestCase):
         rt = agent.RealtimeEvents(history=None, enabled=False)
         rt.on_program = lambda exe, odd: seen.append((exe, odd))
         with mock.patch.object(agent, "odd_root", lambda pid, exe: True), \
-                mock.patch.object(rt, "_proc_read", lambda pid: ("/usr/bin/dash", "/bin/sh", 50, 0)):
+                mock.patch.object(rt, "_proc_read", lambda pid: ("/usr/bin/dash", "/bin/sh", 50, 0, None)):
             rt._on_exec(60)
         self.assertEqual(seen, [("/usr/bin/dash", True)])
 
@@ -671,7 +671,7 @@ class Hunts(unittest.TestCase):
             rt = agent.RealtimeEvents(history=h, enabled=False)
             for pid, proc in ((41, ("/usr/bin/setpriv", "setpriv", 1, 0)), (41, ("/usr/bin/bash", "bash", 1, 1000)),
                               (42, ("/usr/bin/dash", "/bin/sh", 41, 0))):
-                with mock.patch.object(rt, "_proc_read", lambda _pid, p=proc: p):
+                with mock.patch.object(rt, "_proc_read", lambda _pid, p=proc: p + (None,)):
                     rt._on_exec(pid)
             rt._flush()
             rows = h.conn.execute(self.ADV["hunts"][1]["sql"]).fetchall()

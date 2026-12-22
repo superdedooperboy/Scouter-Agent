@@ -10,6 +10,7 @@ test folders.
 
 Pure stdlib. Run from the agent folder:  python3 -m unittest discover -s tests -v
 """
+import io
 import os
 import re
 import shlex
@@ -561,6 +562,32 @@ class Artex(unittest.TestCase):
                     c.stdout.close()
         self.assertIsNone(procs[os.getpid()].get("args"))         # only for a process that may be a platform
 
+    @staticmethod
+    def gone_after_one_look(live, cmdline):
+        """Linux: Start process 10, whose command line can be read only once (None: never). How often it was opened."""
+        real, opened = open, []
+
+        def one_look(path, *a, **kw):
+            if path == "/proc/10/status":
+                return io.StringIO("Name:\tpython3\nPPid:\t1\nUid:\t0\t0\t0\t0\n")
+            if path != "/proc/10/cmdline":
+                return real(path, *a, **kw)
+            opened.append(path)
+            if cmdline is None or len(opened) > 1:
+                raise FileNotFoundError(path)
+            return io.BytesIO(cmdline)
+        with mock.patch("builtins.open", one_look), mock.patch.object(agent.os, "readlink", lambda path: "/usr/bin/python3"), \
+                mock.patch.object(agent, "odd_root", lambda *a: False):
+            live._on_exec(10)
+        return len(opened)
+
+    @unittest.skipIf(MAC, "reads /proc")
+    def test_a_program_that_ended_before_it_could_be_read(self):
+        live = agent.RealtimeEvents()
+        self.assertEqual(self.gone_after_one_look(live, None), 1)
+        self.assertEqual({k: live.live[10][k] for k in ("exe", "cmdline", "ppid", "uid", "args")},
+                         {"exe": "/usr/bin/python3", "cmdline": "/usr/bin/python3", "ppid": 1, "uid": 0, "args": None})
+
     def test_the_arguments_stay_apart_for_a_program_that_already_ended(self):
         for want, args in self.LABELS:
             args = ["python3", "-m", "gunicorn"] + args
@@ -569,9 +596,7 @@ class Artex(unittest.TestCase):
                 live._on_exec({"args": args, "target": {"executable": {"path": "/usr/bin/python3"}, "audit_token": {"pid": 10, "euid": 0},
                                                         "ppid": 1}}, {})
             else:
-                with mock.patch.object(live, "_proc_read", lambda pid: ("/usr/bin/python3", " ".join(args), 1, 0)), \
-                        mock.patch.object(agent, "_read_proc", lambda pid, name: "\0".join(args + [""]).encode()):
-                    live._on_exec(10)
+                self.assertEqual(self.gone_after_one_look(live, "\0".join(args + [""]).encode()), 1)
             with mock.patch.object(agent, "score_process", lambda *a: (50, [])):       # only a flagged one gets a node
                 live._on_exit({"process": {"audit_token": {"pid": 10}}} if MAC else 10)
             (_, node), = live.flagged_exec.values()

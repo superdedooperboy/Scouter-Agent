@@ -554,7 +554,7 @@ class Checker(Base):
         step(101, len(spaces), ["a1", "b1", "known-mcp"], old)         # one answered with an error
         answers[spaces[2]] = b'{"error": "busy"}'
         step(3601, len(spaces), ["a1", "b1", "known-mcp"], old)        # or with something that isn't a list
-        answers.update({spaces[0]: servers(spaces[0], "a2"), spaces[2]: b'{"servers": null}'})
+        answers.update({spaces[0]: servers(spaces[0], "a2"), spaces[2]: b'{"servers": []}'})
         step(3601, len(spaces), ["a2", "b1"], NOW + 10803)             # complete: what is gone is gone
         step(3601, 0, ["a2", "b1"], NOW + 10803)                       # then once a day
         answers.update({spaces[0]: servers(spaces[0], "a3"), spaces[1]: down})
@@ -562,6 +562,56 @@ class Checker(Base):
         with mock.patch.object(sc, "fetch", side_effect=AssertionError("asked again")):
             sc.refresh_targets(now[0] + 60)
         self.assertIn("b1", sc.targets()["npm"])
+
+    def test_an_answer_that_is_partly_wrong_changes_nothing(self):
+        """What a publisher had stays until an answer is whole; the next try is an hour later."""
+        ns, now, answer = agent.SC_TRUSTED_NAMESPACES[3], [NOW], [None]
+        mine, npm = ns + "/x", {"registryType": "npm", "identifier": "new-mcp"}
+
+        def row(**server):
+            return {"server": server}
+        asked = []
+
+        def fetch(url, timeout=15):
+            asked.append(url)
+            here = agent.urllib.parse.parse_qs(url.split("?")[1])["search"][0] == ns
+            return json.dumps(answer[0] if here else {"servers": []}).encode()
+        old = NOW - 2 * agent.SC_LOOKUP_TTL
+        good = row(name=mine, packages=[npm])
+        bad = [{"servers": [{}]}, {"servers": [None]}, {"servers": [row()]}, {"servers": [row(name=7)]}, {"servers": [{"server": []}]},
+               {"servers": None}, {"servers": {}}, {}, [], "x", None,
+               {"servers": [good, {}]}, {"servers": [good, row(name=mine, packages="unavailable")]}]
+        bad += [{"servers": [row(name=mine, packages=p)]} for p in (
+            "unavailable", None, {}, [None], ["new-mcp"], [npm, {}], [{"registryType": "npm"}], [{"identifier": "new-mcp"}],
+            [{"registryType": "npm", "identifier": ""}], [{"registryType": 1, "identifier": "new-mcp"}])]
+        whole = [([], []), ([good], ["new-mcp"]), ([row(name=mine)], []), ([row(name=mine, packages=[])], []),
+                 ([row(name=mine, packages=[npm, {"registryType": "nuget", "identifier": "N"}])], ["new-mcp"]),
+                 ([row(name="com.other/x", packages="unavailable"), good], ["new-mcp"])]       # another publisher's entry
+
+        def checker():
+            sc = agent.MCPSupplyChain(state_file=os.path.join(tempfile.mkdtemp(dir=self.tmp.name), "s.json"), clock=lambda: now[0], fetch=fetch)
+            sc.state["targets"] = {"ts": old, "names": {"npm": ["last-good"]}, "by": dict(
+                {n: {} for n in agent.SC_TRUSTED_NAMESPACES}, **{ns: {"npm": ["last-good"]}})}
+            return sc
+        for answer[0] in bad:
+            sc = checker()
+            sc.refresh_targets(NOW)
+            self.assertEqual(sc.state["targets"]["names"], {"npm": ["last-good"]}, answer[0])
+            self.assertEqual(sc.state["targets"]["ts"], old, answer[0])
+            asked.clear()
+            sc.refresh_targets(NOW + 3500)
+            self.assertEqual(asked, [])
+            answer[0] = {"servers": [good]}
+            sc.refresh_targets(NOW + 3601)                             # and a whole one replaces it
+            self.assertEqual(len(asked), len(agent.SC_TRUSTED_NAMESPACES))
+            self.assertEqual(sc.state["targets"]["names"], {"npm": ["new-mcp"]})
+            self.assertEqual(sc.state["targets"]["ts"], NOW + 3601)
+        for rows, names in whole:
+            answer[0] = {"servers": rows}
+            sc = checker()
+            sc.refresh_targets(NOW)
+            self.assertEqual(sc.state["targets"]["names"].get("npm") or [], names, rows)
+            self.assertEqual(sc.state["targets"]["ts"], NOW, rows)
 
     def test_one_failing_name_does_not_stop_the_others(self):
         asked = []

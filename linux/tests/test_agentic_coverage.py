@@ -414,7 +414,13 @@ class Artex(unittest.TestCase):
                  ("MLflow", "/usr/bin/python3", "python3 -X dev -Im mlflow server --port 5000"),
                  ("MLflow", "/usr/bin/python3", "/venv/bin/python /venv/bin/gunicorn -b 0.0.0.0:5000 -w 4 mlflow.server:app"),
                  ("MLflow", "/usr/bin/python3", "gunicorn: worker [mlflow.server:app]"),
-                 ("LiteLLM", "/usr/bin/python3", "uv run python3 -m uvicorn litellm.proxy.proxy_server:app"),
+                 ("LiteLLM", "/usr/bin/python3", "python3 -m uvicorn litellm.proxy.proxy_server:app"),
+                 # the servers' options, with and without a value, before the application
+                 ("MLflow", "/usr/bin/python3", "python3 -m uvicorn --factory --no-access-log --workers 4 mlflow.server.auth:create_app"),
+                 ("MLflow", "/usr/bin/python3", "python3 -m gunicorn -w4 --preload --name shop:app --timeout=9 mlflow.server:app"),
+                 ("MLflow", "/usr/bin/python3", "python3 -m gunicorn --reload -- mlflow.server:app"),
+                 ("Langflow", "/usr/bin/python3", "python3 -m hypercorn --debug --access-log - langflow.main:create_app()"),
+                 ("MLflow", "/usr/bin/python3", "python3 --check-hash-based-pycs always -W ignore /venv/bin/mlflow ui"),
                  ("LiteLLM", "/usr/bin/python3", "python3 -m litellm --config /etc/x.yaml"))
     NOT = (("/bin/sh", "sh -c tail -f langflow.log"), ("/usr/bin/vim", "vim mlflow server.md"), ("/usr/bin/array", "array ray"),
            ("/usr/bin/python3", "python3 train.py --tracking http://mlflow.example.com"), ("/usr/bin/grep", "grep ray:: a"),
@@ -427,6 +433,20 @@ class Artex(unittest.TestCase):
            ("/usr/bin/python3", "python3 notes.py --title mlflow server"), ("/usr/bin/python3", "python3 -c x mlflow server"),
            ("/usr/local/bin/node", "node /srv/web/server.js --root /srv/flowise/bin/run start"),
            ("/usr/local/bin/node", "node -e x /usr/local/bin/flowise start"), ("/usr/local/bin/node", "node /srv/flowise/dist/docs/web.js"),
+           # a label, an option's value or a longer name on an app server
+           ("/usr/bin/python3", "python3 -m gunicorn --name mlflow.server:app shop:app"),
+           ("/usr/bin/python3", "python3 -m gunicorn --name=mlflow.server:app shop:app"),
+           ("/usr/bin/python3", "python3 -m gunicorn --preload -n mlflow.server:app -w 2 shop:app"),
+           ("/usr/bin/python3", "python3 -m gunicorn -c conf.py --name mlflow.server:app"),
+           ("/usr/bin/python3", "python3 -m uvicorn mlflow.serverless:app"), ("/usr/bin/python3", "python3 -m uvicorn mlflow.server_x.y:app"),
+           ("/usr/bin/python3", "python3 -m uvicorn my.mlflow.server:app"), ("/usr/bin/python3", "python3 -m uvicorn mlflow.server"),
+           ("/usr/bin/python3", "python3 -m uvicorn shop:app --log-config mlflow.server:app"),
+           ("/usr/bin/python3", "python3 -m hypercorn --access-log langflow.main:app shop:app"),
+           ("/usr/bin/python3", "gunicorn: worker [mlflow.serverless:app]"), ("/usr/bin/python3", "gunicorn: worker [shop:app] mlflow.server:app"),
+           # the tool that starts a program, an option of the interpreter, or standard input
+           ("/usr/local/bin/uv", "uv run --with litellm app.py"), ("/usr/local/bin/uvx", "uvx --with langflow jupyter lab"),
+           ("/usr/bin/python3", "python3 -W mlflow app.py server"), ("/usr/bin/python3", "python3 - mlflow server"),
+           ("/usr/local/bin/node", "node --title flowise start.js"), ("/usr/local/bin/node", "node -r flowise start"),
            ("/bin/sh", "langflow.sh start"), ("/usr/bin/python3", "python3 langflow.py"))
 
     def test_platforms_are_known_by_what_they_run(self):

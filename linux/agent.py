@@ -14912,6 +14912,34 @@ class MCPSupplyChain:
             names.setdefault(eco, set()).update(extra)
         return names
 
+    @staticmethod
+    def _registry_names(data, ns):
+        """{ecosystem: [package, …]} of publisher `ns` in one answer of the MCP Registry. Raises ValueError if any of it
+        isn't as documented: part of an answer must not pass for all of it. What other publishers' entries hold is
+        theirs, so only their names are looked at. `packages` is left out by a server that is only reached online."""
+        rows = data.get("servers") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("no list of servers")
+        got = {}
+        for x in rows:
+            srv = x.get("server") if isinstance(x, dict) else None
+            name = srv.get("name") if isinstance(srv, dict) else None
+            if not isinstance(name, str) or not name:
+                raise ValueError("a server without a name")
+            if not name.startswith(ns + "/"):
+                continue                           # search matches substrings; keep the exact namespace
+            packages = srv.get("packages", [])
+            if not isinstance(packages, list):
+                raise ValueError("packages isn't a list")
+            for p in packages:
+                kind, ident = (p.get("registryType"), p.get("identifier")) if isinstance(p, dict) else (None, None)
+                if not isinstance(kind, str) or not isinstance(ident, str) or not kind or not ident:
+                    raise ValueError("a package without a type or a name")
+                eco = SC_REGISTRY_TYPES.get(kind.lower())
+                if eco:
+                    got.setdefault(eco, set()).add(sc_image_ref(ident)[0] if eco == "oci" else ident)
+        return {k: sorted(v) for k, v in got.items()}
+
     def refresh_targets(self, now):
         """Add trusted publishers' packages from the MCP Registry to the typosquat targets, once a day. Each publisher
         keeps its last good answer until there is a new one, and a pass that missed any is tried again in an hour."""
@@ -14926,26 +14954,13 @@ class MCPSupplyChain:
         for ns in SC_TRUSTED_NAMESPACES:
             url = SC_MCP_REGISTRY + "?" + urllib.parse.urlencode({"search": ns, "version": "latest", "limit": 100})
             try:
-                rows = json.loads(self.fetch(url).decode("utf-8", "replace"))["servers"]
-                if rows is not None and not isinstance(rows, list):
-                    continue
+                by[ns] = self._registry_names(json.loads(self.fetch(url).decode("utf-8", "replace")), ns)
             except urllib.error.HTTPError:
                 continue
             except OSError:                        # no way out: the other names would each wait as long
                 break
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - not an answer: the last good one stays
                 continue
-            got = {}
-            for x in _sc_rows(rows):
-                srv = _sc_map(_sc_map(x).get("server"))
-                if not str(srv.get("name") or "").startswith(ns + "/"):
-                    continue                       # search matches substrings; keep the exact namespace
-                for p in [p for p in _sc_rows(srv.get("packages")) if isinstance(p, dict)]:
-                    eco = SC_REGISTRY_TYPES.get(str(p.get("registryType") or "").lower())
-                    ident = str(p.get("identifier") or "")
-                    if eco and ident:
-                        got.setdefault(eco, set()).add(sc_image_ref(ident)[0] if eco == "oci" else ident)
-            by[ns] = {k: sorted(v) for k, v in got.items()}
             fresh += 1
         if all(ns in by for ns in SC_TRUSTED_NAMESPACES):
             by.pop("", None)
@@ -32641,42 +32656,72 @@ def _aad_program_names(exe, cmdline):
     return names
 
 
+_AAD_NODE_VALUES = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title",
+                    "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port", "--watch-path", "--run",
+                    "--diagnostic-dir", "--redirect-warnings", "--icu-data-dir", "--openssl-config"}
+
+
 def _aad_entry(cmdline):
-    """What a command line starts, as (program, its arguments, whether it is a Python module): For an interpreter or
-    launcher the script, module or command it was given, and "" for code given on the command line. The other arguments
-    never name it: they can be any folder or text."""
+    """What a command line runs, as (program, its arguments, whether it is a Python module): For Python and Node the
+    script or module they were given, and "" for code from the command line or standard input. The other arguments never
+    name it: they can be any folder or text. A tool that starts another program, such as uv or npx, is only itself."""
     toks = (cmdline or "").split()
-    for _ in range(4):                                               # uv run python3 -m uvicorn …
-        if not toks:
+    if not toks:
+        return "", [], False
+    first, rest, i = os.path.basename(toks[0]).lower(), toks[1:], 0
+    python = bool(re.fullmatch(r"python[\d.]*", first))
+    if not python and first not in ("node", "nodejs"):
+        return toks[0], rest, False
+    while i < len(rest):
+        t = rest[i]
+        if not t.startswith("-"):
+            return t, rest[i + 1:], False
+        m = re.match(r"-[bBdEiIOPqsSuvx]*([cmWX])(.*)", t) if python else None
+        if m and m.group(1) == "m":
+            rest = ([m.group(2)] if m.group(2) else []) + rest[i + 1:]
+            return (rest[0], rest[1:], True) if rest else ("", [], False)
+        if t == "-" or (m and m.group(1) == "c") or (not python and t in ("-c", "-e", "-p", "-pe", "--eval", "--print")):
             break
-        first, rest, i = os.path.basename(toks[0]).lower(), toks[1:], 0
-        python = bool(re.fullmatch(r"python[\d.]*", first))
-        if first not in _AAD_LAUNCHERS and not python:
-            return toks[0], rest, False
-        while i < len(rest):
-            t = rest[i]
-            m = re.match(r"-[bBdEiIOqsSuvx]*([cm])(.*)", t) if python else None
-            if m and m.group(1) == "m":
-                rest = ([m.group(2)] if m.group(2) else []) + rest[i + 1:]
-                return (rest[0], rest[1:], True) if rest else ("", [], False)
-            if m or (not python and t in ("-c", "-e", "-p", "-pe", "--eval", "--print")):
-                return "", [], False
-            if t in (("-X", "-W") if python else ("-r", "--require", "--import", "--loader")):
-                i += 2
-            elif t.startswith("-") or (t in ("run", "x", "exec", "tool") and first in ("uv", "uvx", "bun", "npx", "pipx")):
-                i += 1
-            else:
-                break
-        toks = rest[i:]
-    return (toks[0], toks[1:], False) if toks else ("", [], False)
+        own = (m and not m.group(2)) or t == "--check-hash-based-pycs" if python else t in _AAD_NODE_VALUES
+        i += 2 if own else 1                                         # the option's value is the next word
+    return "", [], False
 
 
 # AI platforms that run code for whoever reaches them. They run as python or node, so a process name or ancestry shows
 # only the interpreter; what the process runs names the platform.
 AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "LiteLLM"}
 _AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
-_AI_PLATFORM_APP = re.compile(r"\[?(mlflow\.server|langflow\.main|litellm\.proxy\.proxy_server)[\w.]*:\w.*")
+_AI_PLATFORM_APP = re.compile(r"(mlflow\.server|langflow\.main|litellm\.proxy\.proxy_server)(?:\.\w+)*:.+")
 _AI_PLATFORM_APPS = {"mlflow.server": "MLflow", "langflow.main": "Langflow", "litellm.proxy.proxy_server": "LiteLLM"}
+# The servers that run such an application, and their options without a value. Any other option takes the next word.
+_APP_SERVER_FLAGS = {
+    "uvicorn": """--reload --http2 --access-log --no-access-log --use-colors --no-use-colors --proxy-headers --no-proxy-headers
+        --server-header --no-server-header --date-header --no-date-header --reset-contextvars --factory --version --help""",
+    "gunicorn": """--reload --spew --check-config --print-config --preload --no-sendfile --reuse-port -D --daemon --initgroups
+        --disable-redirect-access-to-syslog --capture-output --log-syslog -R --enable-stdio-inheritance --proxy-protocol
+        --enable-backlog-metric --suppress-ragged-eofs --do-handshake-on-connect --permit-obsolete-folding
+        --strip-header-spaces --permit-unconventional-http-method --permit-unconventional-http-version
+        --casefold-http-method --no-control-socket -v --version -h --help""",
+    "hypercorn": "-D --daemon --debug --reload -h --help",
+}
+_APP_SERVER_FLAGS = {k: frozenset(v.split()) for k, v in _APP_SERVER_FLAGS.items()}
+
+
+def _served_app(server, args):
+    """The application an app server was given, found the way the server finds it: its first argument that is neither an
+    option nor an option's value."""
+    if server == "gunicorn:":                                        # its processes are titled "gunicorn: worker [app]"
+        return args[1].strip("[]") if len(args) > 1 else ""
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            return "".join(args[i + 1:i + 2])
+        if not t.startswith("-"):
+            return t
+        alone = t in _APP_SERVER_FLAGS[server] or "=" in t or (len(t) > 2 and t[1] != "-")       # the last: -w4
+        i += 1 if alone else 2
+    return ""
 
 
 def _ray_dashboard(cmdline):
@@ -32693,7 +32738,8 @@ def ai_platform_of(exe, cmdline):
         return "Ray"
     entry, args, module = _aad_entry(cmd)
     name = os.path.basename(entry).lower()
-    for prog in (os.path.basename(exe or "").lower(), name, name.split(".")[0] if module else ""):
+    name = name.split(".")[0] if module else name
+    for prog in (os.path.basename(exe or "").lower(), name):
         if prog in AI_PLATFORM_PROGRAMS:
             return AI_PLATFORM_PROGRAMS[prog]
     if _ray_dashboard(cmd):
@@ -32703,9 +32749,9 @@ def ai_platform_of(exe, cmdline):
     if (name == "flowise" or re.search(r"/flowise/bin/run(?:\.js)?$", entry)) and args[:1] == ["start"] \
             or re.search(r"/flowise/dist/index\.js$", entry):
         return "Flowise"
-    if name in ("uvicorn", "gunicorn", "hypercorn", "gunicorn:"):    # the last is how gunicorn titles its processes
-        for m in filter(None, map(_AI_PLATFORM_APP.fullmatch, args)):
-            return _AI_PLATFORM_APPS[m.group(1)]
+    if name in _APP_SERVER_FLAGS or name == "gunicorn:":
+        m = _AI_PLATFORM_APP.fullmatch(_served_app(name, args))
+        return _AI_PLATFORM_APPS[m.group(1)] if m else ""
     return ""
 
 

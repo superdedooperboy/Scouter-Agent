@@ -86,7 +86,7 @@ cd scouter/linux
 sudo python3 agent.py
 ```
 
-Your browser opens to `http://localhost:8787/` and asks for a one-time code, which the terminal shows. The
+Your browser opens to `http://localhost:28787/` and asks for a one-time code, which the terminal shows. The
 header shows whether you're running with full visibility. Press Ctrl-C to stop the agent.
 → [Signing in](docs/installation.md#signing-in-to-the-console)
 

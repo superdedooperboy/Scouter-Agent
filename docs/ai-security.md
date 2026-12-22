@@ -17,6 +17,8 @@ What's cataloged:
   `python` is still recognized by its package path.
 - **Local LLM runtimes** and the interface they listen on: Ollama, LM Studio, llama.cpp, vLLM, Jan,
   GPT4All and others.
+- **AI platforms:** Ray (its dashboard), Langflow, LiteLLM, MLflow and Flowise, and the ports they listen on. They run
+  as Python or Node, so Scouter knows them by the program they run, not by port number.
 - **MCP servers** declared in every client's config (Claude Code and Desktop, Cursor, VS Code, Cline,
   Windsurf, Copilot, Gemini), at user and project scope.
 - **Instruction files** that steer agents: `CLAUDE.md`, `AGENTS.md`, `.cursorrules`,
@@ -35,6 +37,8 @@ their content.
 | MCP server reached over the network | Medium | T1567 |
 | MCP server fetched at launch (`npx`, `uvx`, `bunx`), so it runs unpinned code | Medium | T1195.002 |
 | Local LLM runtime reachable off-loopback | High | T1133 |
+| AI platform reachable off-loopback | High | T1133 |
+| Reconnaissance or key theft run by an AI platform (built-in rule) | High | T1190 |
 | Agent config or instruction file other users could rewrite | High | T1574 |
 | Non-AI process reaching an LLM API (the LAMEHUG / PROMPTSTEAL shape) | Medium to high, by process shape | T1071.001 |
 | Hidden instructions (zero-width, bidi or Unicode TAG characters) in an instruction file or skill | High | T1027 |
@@ -216,11 +220,14 @@ AI findings use the same reversible, posture-gated response ladder as everything
 Autonomous, LLM-driven pentest frameworks drive real attack tooling at machine speed. Scouter treats
 one on a monitored host as a finding in itself.
 
-- **Framework catalog (56 frameworks):** HexStrike AI, CAI, Strix, PentAGI, PentestGPT, ARTEX,
+- **Framework catalog (58 frameworks):** HexStrike AI, CAI, Strix, PentAGI, PentestGPT, ARTEX,
   NeuroSploit, Decepticon, LazyOwn, MCP Kali Server and many more. A framework is found by its
   program, a command-line signature, a file it leaves or, for HexStrike, its `:8888` bridge. Running
   or listening is high; installed only is medium (T1588.002). Names that collide with other software
   need a path or signature.
+- **ARTEX on the receiving end:** ARTEX normally attacks from somewhere else, so two built-in rules look for what it
+  leaves on a target: Its markers in a command line, and its proof files. Both are high. An operator can change these
+  strings, so finding none doesn't rule ARTEX out.
 - **Lineage escalation:** A flagged action whose ancestry leads to an offensive framework gets a
   stronger reason and a higher floor than the coding-agent case, and recon, scanning and exploitation
   techniques count here.

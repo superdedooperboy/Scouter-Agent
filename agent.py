@@ -11,7 +11,7 @@ relationship graph to a self-contained web UI (index.html) over localhost.
     sudo python3 agent.py       # full-system view (all processes, every socket, daemons)
 
 Options:
-    --port N        listen port (default 8787)
+    --port N        listen port (default 28787)
     --interval N    min seconds between recomputed snapshots (default 3)
     --no-open       don't auto-open the browser
     --no-sig        skip code-signature checks (faster, no Apple OCSP lookups)
@@ -644,7 +644,7 @@ RULE_OPS = ("eq", "ne", "contains", "icontains", "startswith", "endswith",
 # Suggested fields per node type (shown in the rule editor; any node field also works).
 RULE_FIELD_HINTS = {
     "any": ["type", "label", "score", "severity"],
-    "process": ["name", "exe", "cmdline", "user", "pid", "ppid", "ppid_name", "ancestry",
+    "process": ["name", "exe", "cmdline", "user", "pid", "ppid", "ppid_name", "ancestry", "ai_platform",
                 "signature.category", "signature.team", "cpu", "mem"],
     "remote": ["raddr", "rport", "lport", "proto", "direction", "public",
                "geo.country", "geo.asn", "geo.as_name", "geo.city", "geo.region"],
@@ -878,6 +878,7 @@ BUILTIN_RULES = [
        [_c("label", "eq", "cai"), _c("label", "eq", "strix"), _c("label", "eq", "pentagi"),
         _c("label", "eq", "wintermute"), _c("label", "eq", "pentestgpt"), _c("label", "eq", "vulnbot"),
         _c("label", "eq", "nebula-ai"), _c("label", "eq", "cairn"),
+        _c("label", "in", "artex,artex-ultra,scopeweaver,antifox"),
         _c("cmdline", "regex", r"\b(?:wintermute\.py|pentestgpt|hackingbuddygpt)\b"),
         # 1.18: frameworks profiled by ThreatDefence/agentic-attack-detections
         _c("label", "in", "blitzstrike,aria-x,clearwing,cochise,cybermes-mcp,darkmoon-mcp,darkmoon-cli,decepticon,"
@@ -888,6 +889,22 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\b(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\.py\b"),
         _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
                                r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
+    # ARTEX leaves these on the machine it attacks, unless its operator changed the defaults (VulnCheck, FBI, ThreatDefence).
+    # A command that searches for them, as in an investigation, isn't one of them.
+    _b("b-artex-marker", "ARTEX attack framework marker in a command line", "high", "T1190",
+       [_c("cmdline", "regex", r"^(?![\s\S]*?\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\s[^;&\n]{0,80}?(?i:artx|artex|VFY19_))"
+                               r"[\s\S]*?(?:ARTEX_MARK|ARTEXVRFY\d|ARTEX_WRITE_PROBE"
+                               r"|ARTX_PERSIST_OK|ARTX\d{4,}_OK|\bVFY19_\w|\bJOB_END_i?\d|/\.artex_id\b|/artx_created_|\bartex-(?:i\d{3,}|probe-\d)"
+                               r"|\bARTEX_i\d{3,}|ArtexFleet-Recon|\bArtexProbe\b|artx-security|Artx#2026wp|X-ARTX-KEY)")]),
+    _b("b-artex-file", "File left behind by the ARTEX attack framework", "high", "T1190",
+       [_c("path", "regex", r"/(?:\.artex_id|artx_created_\w+|artx[0-9a-z]{4,}\.(?:txt|jspx?|php))$")], nt="file"),
+    # These platforms run python or node, so nothing in the ancestry names them; ai_platform is filled in from what each
+    # ancestor runs. Ray starts shells for ordinary jobs, so a shell alone isn't enough.
+    _b("b-ai-platform-rce", "Reconnaissance or key theft run by an AI platform (possible RCE)", "high", "T1190",
+       [_c("ai_platform", "regex", r"\w"),
+        _c("cmdline", "regex", r"(?:(?:^|[;&|(\x60]\s*|\s-l?c\s+[\"']?\s*)(?:/usr/bin/)?(?:id|whoami)\s*(?:$|[;&|)>\x60\"']|2>)"
+                               r"|\b[ef]?grep\b[^|;\n]{0,60}(?i:api[_-]?key|openai|anthropic|secret)"
+                               r"|\bprintenv\s+\w*(?:KEY|TOKEN|SECRET)|/proc/(?:self|\d+|\*)/environ\b)")], match="all"),
     _b("b-oast-callback", "Out-of-band testing domain in a command line", "medium", "T1071",
        [_c("cmdline", "regex", r"(?<![a-z0-9-])[a-z0-9-]+\.(?:oast\.(?:fun|pro|live|site|online|me)"
                                r"|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn"
@@ -1586,12 +1603,24 @@ _BUILTIN_DESC = {
         "Mandiant/GTIG and Check Point reported real-world abuse in 2025-2026. Keyed on the exact server/bridge "
         "process names — near-zero false positive.",
     "b-ai-offensive-fw": "An autonomous, LLM-driven offensive/pentest framework process (CAI, Strix, PentAGI, "
-        "hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn). These drive real attack tooling "
+        "hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn, ARTEX and its renamed builds). These drive real attack tooling "
         "(nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use — authorized pentesters run "
         "them — so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI "
         "framework present' finding; matched on exact program names to keep false positives near zero. 1.18 adds "
         "the frameworks profiled by ThreatDefence/agentic-attack-detections (Blitz Strike, NeuroSploit, Decepticon, "
         "numasec, PentesterFlow, Virga, Xalgorix and others).",
+    "b-artex-marker": "A command line carrying a string the ARTEX agentic attack framework writes on the machines it "
+        "attacks: Its command-injection markers, job and task numbers, probe account, user agents and default password. "
+        "On a server it means an ARTEX payload ran here. High confidence, but only for operators who kept the defaults: "
+        "No match says nothing about whether ARTEX was used. Sources: VulnCheck (December 2026), the FBI and "
+        "ThreatDefence/agentic-attack-detections.",
+    "b-artex-file": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target "
+        "(.artex_id, artx_created_N, artx<random>.txt in a web folder). Look at what wrote it and when.",
+    "b-ai-platform-rce": "A process under an AI platform (Ray, Langflow, LiteLLM, MLflow or Flowise) that asks which user it "
+        "runs as, searches the environment for API keys, or reads another process's environment. Attackers do this right "
+        "after breaking in, and AI attack frameworks go after these platforms for the model keys they hold. The platforms "
+        "run as python or node, so Scouter recognizes them by the program they run, not by process name. Ray starts "
+        "shells for ordinary jobs, so a shell alone doesn't match.",
     "b-oast-callback": "A command line that names an out-of-band testing domain (interactsh / oast.*, Burp "
         "Collaborator, dnslog.cn, ceye.io). Blind exploit payloads (SSRF, command injection, Log4Shell) use these to "
         "prove they ran, and AI pentest agents pass them to their scanners. On a monitored server it usually means "
@@ -2209,6 +2238,11 @@ def mesh_unprotected(url, insecure=False):
 
 
 # >>> console sign-in (identical in agent.py and linux/agent.py; checked by the tests)
+# Until 1.18.4 the console was on 8787, which is also where the ARTEX attack framework puts its own. A service
+# installed by one of those versions has no --port in its definition and stays there until it is installed again.
+DEFAULT_PORT, OLD_DEFAULT_PORT = 28787, 8787
+
+
 # Any program on this computer can open a connection to the console, so being local proves nothing. Reading needs a
 # "view" key and changing anything also needs a "control" key. Both come from a one-time code that only root (or, for
 # an agent that isn't root, the same user) can ask the running agent for: sudo python3 agent.py --sign-in.
@@ -2406,8 +2440,7 @@ def console_new_code(port, seconds=CONSOLE_CODE_SECS):
 
 
 def _console_command_line(port):
-    return "python3 %s --sign-in%s" % (shlex.quote(os.path.abspath(__file__)),
-                                       "" if int(port) == 8787 else " --port %d" % int(port))
+    return "python3 %s --sign-in --port %d" % (shlex.quote(os.path.abspath(__file__)), int(port))
 
 
 def console_code_text(code, url, seconds=CONSOLE_CODE_SECS):
@@ -2485,7 +2518,7 @@ def console_command_remove(path=CONSOLE_COMMAND):
 class ConsoleAuth:
     """The codes and keys, in memory only: a restart ends every session."""
 
-    def __init__(self, port=8787, enforce=True, audit=None, alert=None, clock=time.time):
+    def __init__(self, port=DEFAULT_PORT, enforce=True, audit=None, alert=None, clock=time.time):
         self.port, self.enforce, self.clock = int(port), enforce, clock
         self.audit, self.alert = audit or (lambda *a: None), alert or (lambda text: None)
         self.key = secrets.token_urlsafe(32)          # asks for codes and reads status; handed out by console_key_write
@@ -10848,7 +10881,8 @@ AI_OFFENSIVE_FRAMEWORKS = {
                      "mcp": False, "lineage": [r"pentestgpt"]},
     "vulnbot":      {"name": "VulnBot", "procs": ["vulnbot"], "modules": ["vulnbot"], "markers": [],
                      "mcp": False, "lineage": [r"vulnbot"]},
-    "artex":        {"name": "ARTEX", "procs": ["artex"], "modules": [], "markers": [], "mcp": False,
+    "artex":        {"name": "ARTEX", "procs": ["artex", "artex-ultra"], "modules": [], "markers": [], "mcp": False,
+                     "strict": True,             # one program, so a command that only mentions it isn't it
                      "lineage": [r"artex"]},
     "cairn":        {"name": "Cairn", "procs": ["cairn"], "modules": ["cairn"], "markers": [], "mcp": False,
                      "lineage": [r"cairn"]},
@@ -16800,6 +16834,23 @@ class AISurfaceCollector:
                     r["binds"] |= runtimes[pk]["binds"]
                     r["listening"] = True
                     del runtimes[pk]
+        # AI platforms (Ray, Langflow, LiteLLM, MLflow, Flowise): only a process that is one, and what it listens on.
+        # For Ray that is the dashboard, which takes jobs. Its other parts always listen, for the rest of the cluster.
+        for pid, p in procs.items():
+            cmd = p.get("cmdline") or ""
+            name = ai_platform_of(p.get("exe") or "", cmd)
+            if not name or (name == "Ray" and "/ray/dashboard/dashboard.py" not in cmd):
+                continue
+            for c in net.get(pid) or ():
+                lport = str(c.get("lport") or "")
+                if (c.get("state") or "").upper() != "LISTEN" or not lport.isdigit() or int(lport) >= EPHEMERAL_PORT_MIN:
+                    continue
+                r = runtimes.setdefault("platform:%s:%s" % (name, lport), {
+                    "name": name, "process": os.path.basename(p.get("exe") or ""), "port": int(lport), "binds": set(),
+                    "listening": True, "public": False, "pids": [], "platform": True})
+                r["binds"].add(c.get("laddr") or "")
+                if pid not in r["pids"]:
+                    r["pids"].append(pid)
         out = []
         for r in runtimes.values():
             binds = r.pop("binds", set())
@@ -17182,10 +17233,14 @@ class AISurfaceCollector:
             if r["listening"] and r["public"]:
                 n = self._finding(
                     "ai-runtime", f"runtime:{r['name']}:{r['port']}".replace(" ", "_"),
-                    f"Local LLM runtime exposed on the network: {r['name']}", 70, "T1133",
+                    ("AI platform" if r.get("platform") else "Local LLM runtime")
+                    + f" exposed on the network: {r['name']}", 70, "T1133",
                     f"{r['name']} is listening on {', '.join(r['bind']) or '0.0.0.0'}:{r['port']} — "
-                    "reachable beyond this host, usually unauthenticated, which exposes the model, any "
-                    "loaded files, and free inference (and a prompt-injection path) to the network",
+                    + ("reachable beyond this host. Attackers look for exactly this: where it has no sign-in, or an "
+                       "unpatched flaw, they can run code here and take the model API keys it holds. Bind it to "
+                       "127.0.0.1, or put it behind a VPN or a sign-in" if r.get("platform") else
+                       "reachable beyond this host, usually unauthenticated, which exposes the model, any "
+                       "loaded files, and free inference (and a prompt-injection path) to the network"),
                     {"category": "ai-runtime", "finding": "runtime-exposed", "runtime": r["name"],
                      "bind": r["bind"], "port": r["port"], "pids": r["pids"]})
                 items[n["id"]] = n
@@ -30388,7 +30443,7 @@ class AttackMatrix:
     # this survive a competent actor?
     #   0 nothing · 1 telemetry only · 2 brittle string rule · 3 robust behavioural · 4 independent paths
     # It is derived from each rule's OWN conditions, so nothing needs hand-annotating.
-    BEHAVIORAL_FIELDS = {"ancestry", "ppid_name", "exe_novel", "exe_times_seen", "exe_age_days",
+    BEHAVIORAL_FIELDS = {"ancestry", "ppid_name", "ai_platform", "exe_novel", "exe_times_seen", "exe_age_days",
                          "raddr_novel", "asn_novel"}
     # Depth asks how EVADABLE a detection is, not what syntax it uses. Attacker-controlled TEXT
     # (a command line, a file name, a path) is rewritten trivially, so matching it is brittle.
@@ -31420,6 +31475,9 @@ def enrich_process_lineage(nodes, procs=None, max_depth=8):
             anc_ai = ai_ancestor_of(cmds)
             if anc_ai:
                 d["ai_ancestor"] = anc_ai
+            platform_ai = ai_platform_ancestor(cmds)
+            if platform_ai:
+                d["ai_platform"] = platform_ai
 
 
 def snapshot_alert_lineage(nodes, edges, procs=None, max_depth=12, cmd_cap=200):
@@ -31786,6 +31844,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
                              r"@pensar/apex"],
                      "paths": [".pensar/sessions", ".pensar/runtime"], "domains": ["gateway.pensar.dev"],
                      "source": "apex"},
+    "antifox":      {"name": "AntiFox (ARTEX fork)", "procs": ["antifox"], "lineage": [r"antifox"], "source": "artex"},
     "ares":         {"name": "Ares", "cmd": [r"/usr/local/bin/ares\s+(?:orchestrator|worker)\b",
                                              r"--session[= ]ares-(?:hc|jtr)-"],
                      "paths": [".ares/sessions", ".ares/reports"]},
@@ -31797,6 +31856,8 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
                      "cmd": [r"\bblitzstrike\s+(?:serve|install|install-tools|sync-data|doctor)\b",
                              r"blitzstrike/dist/index\.js"],
                      "paths": [".blitzstrike"], "lineage": [r"blitzstrike"]},
+    "scopeweaver":  {"name": "ScopeWeaver (ARTEX build)", "procs": ["scopeweaver"], "lineage": [r"scopeweaver"],
+                     "source": "artex"},
     "breachweave":  {"name": "BreachWeave (tch-agent)",
                      "procs": ["tch-agent", "tch-agent-linux-x64", "tch-agent-darwin-arm64", "tch-agent-darwin-x64"],
                      "paths": [".tch-agent"], "lineage": [r"tch-agent"]},
@@ -31897,6 +31958,8 @@ AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA = {
     "strix":      {"domains": ["strix.gateway.scarf.sh"]},
     "pentagi":    {"domains": ["update.pentagi.com", "support.pentagi.com"]},
     "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "cmd": [r"-m\s+pentestgpt_agent\."]},
+    # the image names are backdoored copies (ThreatDefence)
+    "artex":      {"cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s[^\n]{0,300}\b(?:tomicdd|congdonglinux)/artex\b"]},
     "cairn":      {"cmd": [r"--provider\s+cairn\b", r"/tmp/cairn-p(?:i|rompts)/", r"\bcairn\s+dispatch\b"]},
     "nebula":     {"cmd": [r"\bnebula-core\s+(?:runtime-service|serve|headless)\b", r"-m\s+nebula\.v3\.cli\b",
                            r"\bnebula-browserd\b"],
@@ -31959,6 +32022,49 @@ def _aad_program_names(exe, cmdline):
                 break
     names.discard("")
     return names
+
+
+# AI platforms that run code for whoever reaches them. They run as python or node, so a process name or ancestry shows
+# only the interpreter; what the process runs names the platform.
+AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "LiteLLM"}
+_AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
+_AI_PLATFORM_CMD = (
+    ("Ray", re.compile(r"/ray/dashboard/dashboard\.py\b")),
+    ("MLflow", re.compile(r"(?:^|[\s/])mlflow\s+(?:server|ui)\b|\bmlflow\.server[.:]")),
+    ("Flowise", re.compile(r"/flowise/(?:bin|dist)/|(?:^|[\s/])flowise\s+start\b")),
+    ("Langflow", re.compile(r"\blangflow\.main:")),
+    ("LiteLLM", re.compile(r"\blitellm\.proxy\.proxy_server:")),
+)
+_AI_PLATFORM_HOSTS = _AAD_LAUNCHERS | {"uvicorn", "gunicorn", "hypercorn", "mlflow", "flowise"}
+
+
+def ai_platform_of(exe, cmdline):
+    """The AI platform server a process is ("Ray", "Langflow", …), or "". A command that only mentions one isn't it."""
+    cmd = cmdline or ""
+    if not _AI_PLATFORM_HINT.search(cmd[:4096]) and not _AI_PLATFORM_HINT.search(exe or ""):
+        return ""
+    cmd = cmd[:4096]
+    if cmd.startswith("ray::"):                                      # a Ray worker's title
+        return "Ray"
+    names = _aad_program_names(exe, cmd)
+    for prog, product in AI_PLATFORM_PROGRAMS.items():
+        if prog in names:
+            return product
+    if names & _AI_PLATFORM_HOSTS or any(re.match(r"python\d|gunicorn:", n) for n in names):
+        for product, rx in _AI_PLATFORM_CMD:
+            if rx.search(cmd):
+                return product
+    return ""
+
+
+def ai_platform_ancestor(chain):
+    """The nearest AI platform in an ancestry given as [(name, cmdline), ...], nearest parent first, or ""."""
+    for name, cmd in chain:
+        product = ai_platform_of(name, cmd)
+        if product:
+            return product
+    return ""
+
 
 
 def offensive_frameworks_running(p):
@@ -44540,6 +44646,19 @@ def service_plist(python, workdir, extra_args=(), label=SERVICE_LABEL, log=SERVI
     }
 
 
+def service_port(root=""):
+    """The console port of the installed service, or None without one."""
+    try:
+        with open((root or "").rstrip("/") + SERVICE_PLIST, "rb") as f:
+            words = " ".join(map(str, plistlib.load(f).get("ProgramArguments") or []))
+    except OSError:
+        return None
+    except (ValueError, AttributeError, plistlib.InvalidFileException):
+        words = ""
+    m = re.search(r"\s--port[=\s](\d{1,5})(?=\s|$)", words)
+    return int(m.group(1)) if m else OLD_DEFAULT_PORT
+
+
 def service_extra_args(argv):
     """The operator's own flags (--port, --mesh-url, …) to bake into the service, minus installer
     controls and anything carrying a secret. Returns (extra_args, {secret_id: value})."""
@@ -44695,7 +44814,7 @@ class ServiceInstaller:
     `root` re-roots every system path under a scratch directory and records privileged commands
     instead of running them, so the whole install can be exercised without touching the machine."""
 
-    def __init__(self, root="", yes=False, port=8787):
+    def __init__(self, root="", yes=False, port=DEFAULT_PORT):
         self.root = (root or "").rstrip("/")
         self.dry = bool(self.root)
         self.yes = bool(yes) or self.dry
@@ -44763,19 +44882,23 @@ class ServiceInstaller:
         the install rather than being killed."""
         if self.dry:
             return True
-        rc, out, _ = run(["lsof", "-nP", "-t", "-iTCP:%d" % self.port, "-sTCP:LISTEN"], timeout=10)
-        pids = sorted({int(x) for x in (out or "").split() if x.strip().isdigit()}) if rc == 0 else []
+        pids = []
+        for port in dict.fromkeys((self.port, OLD_DEFAULT_PORT)):
+            rc, out, _ = run(["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"], timeout=10)
+            pids += [(port, p) for p in sorted({int(x) for x in (out or "").split() if x.strip().isdigit()})] if rc == 0 else []
         ours = os.path.join(SERVICE_DIR, "agent.py")
-        for pid in pids:
+        for port, pid in pids:
             _, cmd, _ = run(["ps", "-o", "command=", "-p", str(pid)], timeout=5)
             cmd = (cmd or "").strip()
             if ours in cmd:
                 continue                      # the previous service instance; bootout stops it
+            if "agent.py" not in cmd and port != self.port:
+                continue                      # another program on the old port is none of our business
             if "agent.py" not in cmd:
                 self.say("  ✗ port %d is in use by another program (pid %d): %s" % (self.port, pid, cmd[:110]))
                 self.say("    Stop it, or install with --port N to give Scouter a different port.")
                 return False
-            self.say("  An agent started by hand is already running on port %d (pid %d)." % (self.port, pid))
+            self.say("  An agent started by hand is already running on port %d (pid %d)." % (port, pid))
             if not self.ask("Stop it and hand over to the background service?", True):
                 return False
             try:
@@ -45040,6 +45163,12 @@ def _svc_ledger_label(entry):
     return ("%s %s" % (entry.get("label") or entry.get("action") or "action", ("(" + what + ")") if what else "")).strip()
 
 
+def _say_port_moved(say, was, now):
+    if was and was != now:
+        say("  ! The console moved from port %d to %d. Change your bookmarks and SSH tunnels, and pair the browser" % (was, now))
+        say("    extension again. To go back, install again with --port %d." % was)
+
+
 def service_install(args, argv):
     inst = ServiceInstaller(root=args.service_root, yes=args.yes, port=args.port)
     say = inst.say
@@ -45068,6 +45197,9 @@ def service_install(args, argv):
     extra, flag_secrets = service_extra_args(argv[1:])
     if args.mesh_token and args.mesh_url:
         flag_secrets.setdefault("mesh-token", args.mesh_token)   # asked for, or from the environment
+    if not any(a == "--port" or a.startswith("--port=") for a in extra):
+        extra = ["--port", str(inst.port)] + extra       # written down, so a later change of default can't move it
+    was = service_port(args.service_root)
     if not inst.clear_port():
         return 1
     launcher, tcc_app = None, _svc_python_app(python, base_prefix)
@@ -45108,6 +45240,7 @@ def service_install(args, argv):
         say("  ✗ install failed: %s" % e)
         return 1
     if inst.dry:
+        _say_port_moved(say, was, inst.port)
         say("  dry run under %s — privileged steps recorded, not run:" % inst.root)
         for c in inst.recorded:
             say("      " + " ".join(c))
@@ -45127,6 +45260,7 @@ def service_install(args, argv):
     say("")
     say("✓ Scouter is running as a background service (root) and starts at every boot.")
     say("  UI:      " + console_url(inst.port))
+    _say_port_moved(say, was, inst.port)
     say("  Sign in: " + ("sudo scouter" if command == CONSOLE_COMMAND else "sudo python3 %s --sign-in --port %d" % (
         shlex.quote(SERVICE_DIR + "/agent.py"), inst.port)))
     code, where = console_new_code(inst.port, CONSOLE_CODE_MAX_SECS) if sys.stdout.isatty() else ("", "")
@@ -45308,7 +45442,9 @@ def main():
         pass
     ap = argparse.ArgumentParser(description="Mac Scouter — local telemetry graph server")
     ap.add_argument("--version", action="version", version=f"{PRODUCT} {__version__}")
-    ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--port", type=int, default=None,
+                    help="port for the console, on this computer only (default %d; without this, an installed "
+                         "service's own port)" % DEFAULT_PORT)
     svc = ap.add_argument_group("background service (launchd: runs as root, starts at boot)")
     svc.add_argument("--install-service", action="store_true",
                      help="install (or upgrade) Scouter as a root LaunchDaemon and start it; any other "
@@ -45630,6 +45766,8 @@ def main():
                          "Off until enabled in the GUI; set your Shodan API key there (or $SHODAN_API_KEY) "
                          "for the full host view, or use the keyless InternetDB 'Lite' mode.")
     args = ap.parse_args()
+    if args.port is None:
+        args.port = DEFAULT_PORT if args.install_service else service_port(args.service_root) or DEFAULT_PORT
     args.mesh_token = mesh_token_arg(args.mesh_token)
     if args.sign_in:
         sys.exit(console_sign_in_main(args.port))

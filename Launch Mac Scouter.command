@@ -27,6 +27,7 @@ fi
 SERVICE_PLIST="/Library/LaunchDaemons/com.scouter.agent.plist"
 SERVICE_AGENT="/Library/Application Support/Scouter/agent/agent.py"
 if [ $# -eq 0 ] && [ -f "$SERVICE_PLIST" ]; then
+  # no --port in there: installed by 1.18.4 or older, which used 8787
   PORT=$(python3 -c 'import plistlib,sys
 a=plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]
 print(a[a.index("--port")+1] if "--port" in a else 8787)' "$SERVICE_PLIST" 2>/dev/null || echo 8787)

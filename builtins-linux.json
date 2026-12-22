@@ -1,6 +1,6 @@
 {
  "platform": "Linux",
- "count": 113,
+ "count": 116,
  "rules": [
   {
    "id": "b-revshell",
@@ -853,6 +853,11 @@
      "value": "cairn"
     },
     {
+     "field": "label",
+     "op": "in",
+     "value": "artex,artex-ultra,scopeweaver,antifox"
+    },
+    {
      "field": "cmdline",
      "op": "regex",
      "value": "\\b(?:wintermute\\.py|pentestgpt|hackingbuddygpt)\\b"
@@ -873,9 +878,74 @@
      "value": "\\b(?:blitzstrike\\s+serve|aria-x\\s+serve|bughunter\\s+mcp\\s+serve|pensar(?:\\.js)?\\s+(?:targeted-)?pentest)\\b"
     }
    ],
-   "description": "An autonomous, LLM-driven offensive/pentest framework process (CAI, Strix, PentAGI, hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn). These drive real attack tooling (nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use \u2014 authorized pentesters run them \u2014 so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI framework present' finding; matched on exact program names to keep false positives near zero. 1.18 adds the frameworks profiled by ThreatDefence/agentic-attack-detections (Blitz Strike, NeuroSploit, Decepticon, numasec, PentesterFlow, Virga, Xalgorix and others).",
+   "description": "An autonomous, LLM-driven offensive/pentest framework process (CAI, Strix, PentAGI, hackingBuddyGPT/wintermute, PentestGPT, VulnBot, Nebula-AI, Cairn, ARTEX and its renamed builds). These drive real attack tooling (nmap/sqlmap/nuclei/metasploit) under AI control at machine speed. Dual-use \u2014 authorized pentesters run them \u2014 so this is medium and the richer, allowlist-aware signal is the AI-Surface 'offensive AI framework present' finding; matched on exact program names to keep false positives near zero. 1.18 adds the frameworks profiled by ThreatDefence/agentic-attack-detections (Blitz Strike, NeuroSploit, Decepticon, numasec, PentesterFlow, Virga, Xalgorix and others).",
    "confidence": 2,
    "confidence_label": "probable"
+  },
+  {
+   "id": "b-artex-marker",
+   "name": "ARTEX attack framework marker in a command line",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1190",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "^(?![\\s\\S]*?\\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\\s[^;&\\n]{0,80}?(?i:artx|artex|VFY19_))[\\s\\S]*?(?:ARTEX_MARK|ARTEXVRFY\\d|ARTEX_WRITE_PROBE|ARTX_PERSIST_OK|ARTX\\d{4,}_OK|\\bVFY19_\\w|\\bJOB_END_i?\\d|/\\.artex_id\\b|/artx_created_|\\bartex-(?:i\\d{3,}|probe-\\d)|\\bARTEX_i\\d{3,}|ArtexFleet-Recon|\\bArtexProbe\\b|artx-security|Artx#2026wp|X-ARTX-KEY)"
+    }
+   ],
+   "description": "A command line carrying a string the ARTEX agentic attack framework writes on the machines it attacks: Its command-injection markers, job and task numbers, probe account, user agents and default password. On a server it means an ARTEX payload ran here. High confidence, but only for operators who kept the defaults: No match says nothing about whether ARTEX was used. Sources: VulnCheck (December 2026), the FBI and ThreatDefence/agentic-attack-detections.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-artex-file",
+   "name": "File left behind by the ARTEX attack framework",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "file",
+   "severity": "high",
+   "mitre": "T1190",
+   "match": "any",
+   "conditions": [
+    {
+     "field": "path",
+     "op": "regex",
+     "value": "/(?:\\.artex_id|artx_created_\\w+|artx[0-9a-z]{4,}\\.(?:txt|jspx?|php))$"
+    }
+   ],
+   "description": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target (.artex_id, artx_created_N, artx<random>.txt in a web folder). Look at what wrote it and when.",
+   "confidence": 3,
+   "confidence_label": "strong"
+  },
+  {
+   "id": "b-ai-platform-rce",
+   "name": "Reconnaissance or key theft run by an AI platform (possible RCE)",
+   "enabled": true,
+   "builtin": true,
+   "node_type": "process",
+   "severity": "high",
+   "mitre": "T1190",
+   "match": "all",
+   "conditions": [
+    {
+     "field": "ai_platform",
+     "op": "regex",
+     "value": "\\w"
+    },
+    {
+     "field": "cmdline",
+     "op": "regex",
+     "value": "(?:(?:^|[;&|(\\x60]\\s*|\\s-l?c\\s+[\\\"']?\\s*)(?:/usr/bin/)?(?:id|whoami)\\s*(?:$|[;&|)>\\x60\\\"']|2>)|\\b[ef]?grep\\b[^|;\\n]{0,60}(?i:api[_-]?key|openai|anthropic|secret)|\\bprintenv\\s+\\w*(?:KEY|TOKEN|SECRET)|/proc/(?:self|\\d+|\\*)/environ\\b)"
+    }
+   ],
+   "description": "A process under an AI platform (Ray, Langflow, LiteLLM, MLflow or Flowise) that asks which user it runs as, searches the environment for API keys, or reads another process's environment. Attackers do this right after breaking in, and AI attack frameworks go after these platforms for the model keys they hold. The platforms run as python or node, so Scouter recognizes them by the program they run, not by process name. Ray starts shells for ordinary jobs, so a shell alone doesn't match.",
+   "confidence": 3,
+   "confidence_label": "strong"
   },
   {
    "id": "b-oast-callback",

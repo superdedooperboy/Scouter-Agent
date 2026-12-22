@@ -52,7 +52,7 @@ The extension's source, loading instructions and privacy notes are in [`extensio
 Paired, the extension's warnings gain a threat-intel verdict from the agent's feeds, and a
 one-click, reversible block that protects the whole machine rather than just the browser.
 
-1. Open `http://localhost:8787/#pair` (use your agent's port) and [sign in](installation.md#signing-in-to-the-console)
+1. Open `http://localhost:28787/#pair` (use your agent's port) and [sign in](installation.md#signing-in-to-the-console)
    if it asks, to see the agent URL and pairing token. The older `/api/ext/pair-info` address leads there too.
 2. Paste both into the extension's **Options**, click **Save**, then **Test connection**.
 

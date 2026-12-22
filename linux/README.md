@@ -9,7 +9,7 @@ sudo python3 agent.py                      # full-system view; drop sudo for you
 sudo python3 agent.py --install-service    # always-on systemd service (recommended)
 ```
 
-Then open <http://localhost:8787/> and [sign in](../docs/installation.md#signing-in-to-the-console) with the code
+Then open <http://localhost:28787/> and [sign in](../docs/installation.md#signing-in-to-the-console) with the code
 from `sudo scouter`, or from the terminal you started the agent in. Run `python3 agent.py --help` for every option.
 
 The documentation covers both agents and notes where Linux differs:

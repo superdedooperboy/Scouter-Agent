@@ -69,7 +69,7 @@ if [ "$(uname)" = "Darwin" ] && [ -f "$DIR/agent.py" ]; then
     echo "Recommended: install Scouter as a background service."
     echo "  • runs as root, so every sensor has full visibility"
     echo "  • starts automatically at boot, and restarts itself if it ever stops"
-    echo "  • nothing to keep open — just type 'scouter' or visit http://localhost:8787/"
+    echo "  • nothing to keep open — just type 'scouter' or visit http://localhost:28787/"
     printf "Install the background service now? (asks for your password) [Y/n] "
   fi
   read -r ans

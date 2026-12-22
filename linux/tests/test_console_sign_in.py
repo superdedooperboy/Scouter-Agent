@@ -41,7 +41,7 @@ def javascript():
 # Just enough of a browser for the page's own sign-in script and map loader. `answers` has what the agent says.
 BROWSER = r"""
 var say = typeof print === 'function' ? print : console.log, window = {addEventListener: function(){}}, asked = [], store = {scouterView: VIEW};
-var location = {origin: 'http://localhost:8787', href: 'http://localhost:8787/'};
+var location = {origin: 'http://localhost:28787', href: 'http://localhost:28787/'};
 var localStorage = {getItem: function(k){ return store[k] || null; }, setItem: function(k, v){ store[k] = v; },
                     removeItem: function(k){ delete store[k]; }};
 var document = {readyState: 'loading', addEventListener: function(){}};
@@ -284,16 +284,16 @@ class Routes(test_local_safety.Console):
         def where(path, host):
             st, got, _ = self.head(path, host=host)
             return st, got.get("Location")
-        self.assertEqual(where("/?alert=a", "127.0.0.1:8787"), (302, "http://localhost:8787/?alert=a"))
-        self.assertEqual(where("//evil.example/..", "127.0.0.1:8787")[0], 401)
-        self.assertEqual(where("/", "[::1]:8787"), (302, "http://localhost:8787/"))
+        self.assertEqual(where("/?alert=a", "127.0.0.1:28787"), (302, "http://localhost:28787/?alert=a"))
+        self.assertEqual(where("//evil.example/..", "127.0.0.1:28787")[0], 401)
+        self.assertEqual(where("/", "[::1]:28787"), (302, "http://localhost:28787/"))
         self.assertEqual(where("/", "127.0.0.1"), (302, "http://localhost:80/"))
-        self.assertEqual(where("/", "localhost:8787"), (200, None))
-        self.assertEqual(where("/cyberchef/a.js", "localhost:8787"), (302, "http://127.0.0.1:8787/cyberchef/a.js"))
-        self.assertEqual(where("/api/ext/pair-info", "127.0.0.1:8787"), (302, "http://localhost:8787/#pair"))
+        self.assertEqual(where("/", "localhost:28787"), (200, None))
+        self.assertEqual(where("/cyberchef/a.js", "localhost:28787"), (302, "http://127.0.0.1:28787/cyberchef/a.js"))
+        self.assertEqual(where("/api/ext/pair-info", "127.0.0.1:28787"), (302, "http://localhost:28787/#pair"))
         self.auth.v6_ok = False                                          # somebody else answers on ::1
-        self.assertEqual(where("/", "127.0.0.1:8787"), (200, None))
-        self.assertEqual(where("/api/ext/pair-info", "127.0.0.1:8787"), (302, "http://127.0.0.1:8787/#pair"))
+        self.assertEqual(where("/", "127.0.0.1:28787"), (200, None))
+        self.assertEqual(where("/api/ext/pair-info", "127.0.0.1:28787"), (302, "http://127.0.0.1:28787/#pair"))
 
     def test_no_site_can_embed_the_console(self):
         for path in ("/", "/api/snapshot", "/api/health"):
@@ -501,31 +501,31 @@ class Files(test_local_safety.Temp):
 
     def test_the_key_that_asks_for_codes(self):
         folder = os.path.join(self.tmp, "a", "run")
-        path = agent.console_key_write(8787, "k1", folder)
-        agent.console_key_write(8787, "k2", folder)
+        path = agent.console_key_write(28787, "k1", folder)
+        agent.console_key_write(28787, "k2", folder)
         self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(os.listdir(folder), ["console-8787.json"])
+        self.assertEqual(os.listdir(folder), ["console-28787.json"])
         me = os.geteuid()
-        self.assertEqual(agent.console_key_read(8787, folder, me), "k2")
-        self.assertEqual(agent.console_key_read(8787, folder, me + 1), "")
+        self.assertEqual(agent.console_key_read(28787, folder, me), "k2")
+        self.assertEqual(agent.console_key_read(28787, folder, me + 1), "")
         self.assertEqual(agent.console_key_read(8788, folder, me), "")
         os.chmod(path, 0o644)
-        self.assertEqual(agent.console_key_read(8787, folder, me), "")
+        self.assertEqual(agent.console_key_read(28787, folder, me), "")
         os.chmod(path, 0o600)
         os.rename(path, path + ".real")
         os.symlink(path + ".real", path)
-        self.assertEqual(agent.console_key_read(8787, folder, me), "")
+        self.assertEqual(agent.console_key_read(28787, folder, me), "")
         os.unlink(path)
         for junk in ("", "[]", "{", '{"key": null}', '"x"', "\xff"):
             with open(path, "w", encoding="latin-1") as f:
                 f.write(junk)
             os.chmod(path, 0o600)
-            self.assertEqual(agent.console_key_read(8787, folder, me), "", junk)
+            self.assertEqual(agent.console_key_read(28787, folder, me), "", junk)
         elsewhere = os.path.join(self.tmp, "link")
         os.symlink(folder, elsewhere)
         with self.assertRaises(OSError):
-            agent.console_key_write(8787, "k", elsewhere)
+            agent.console_key_write(28787, "k", elsewhere)
 
     def test_uninstalling_removes_the_keys_of_stopped_agents_only(self):
         folder = os.path.join(self.tmp, "run")
@@ -533,7 +533,7 @@ class Files(test_local_safety.Temp):
         gone.wait()
         agent.console_key_write(8788, "k", folder)
         with mock.patch.object(agent.os, "getpid", lambda: gone.pid):
-            agent.console_key_write(8787, "k", folder)
+            agent.console_key_write(28787, "k", folder)
         agent.console_key_clear(folder)
         self.assertEqual(os.listdir(folder), ["console-8788.json"])
         os.unlink(os.path.join(folder, "console-8788.json"))
@@ -604,7 +604,7 @@ class Files(test_local_safety.Temp):
                     mock.patch.object(agent.ServiceInstaller, "say", lambda s, *a: said.append(" ".join(a))), \
                     mock.patch.object(agent.os.path, "exists", lambda p: True), \
                     mock.patch.object(agent, "run", lambda *a, **k: (0, "", "")):
-                rc = agent.service_status(types.SimpleNamespace(service_root="", port=8787))
+                rc = agent.service_status(types.SimpleNamespace(service_root="", port=28787))
             return rc, "\n".join(said)
         self.assertEqual((status(True)[0], "browser" in status(True)[1]), (0, False))
         self.assertEqual((status(False)[0], "a browser gets no answer" in status(False)[1]), (0, True))
@@ -624,12 +624,12 @@ class Files(test_local_safety.Temp):
             return (None, "timed out") if path == "/api/sensors" else (200, {"ok": True})
         clock = FakeClock()
         with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
-            probe = agent._svc_probe(8787, timeout=10, clock=clock, nap=clock.nap)
+            probe = agent._svc_probe(28787, timeout=10, clock=clock, nap=clock.nap)
             self.assertEqual(probe, {"busy": True, "partial": True})
             self.assertEqual(agent._svc_gaps(probe), [])
         with mock.patch.object(agent, "console_local", lambda *a, **k: (None, "refused")), \
                 mock.patch.object(agent, "console_keys", lambda p: []):
-            self.assertIsNone(agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap))   # nothing runs there
+            self.assertIsNone(agent._svc_probe(28787, timeout=0, clock=clock, nap=clock.nap))   # nothing runs there
 
     def test_a_partial_answer_is_asked_again_and_never_an_all_clear(self):
         """Up before its admin key was ready, the service only says how privileged it is. As root that is asked
@@ -642,13 +642,13 @@ class Files(test_local_safety.Temp):
         with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
             answers[:] = [(200, {"signed_in": False, "meta": {"privilege": "full"}}),
                           (200, {"meta": {"privilege": "full", "n": 1}})]
-            self.assertEqual(agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap),
+            self.assertEqual(agent._svc_probe(28787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap),
                              {"privilege": "full", "n": 1, "partial": False})
             start = clock.t
-            probe = agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
+            probe = agent._svc_probe(28787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
             self.assertEqual((probe["partial"], probe["busy"]), (True, True))
             self.assertLessEqual(clock.t - start, 45)
-            probe = agent._svc_probe(8787, timeout=45, retry_partial=False, clock=clock, nap=clock.nap)
+            probe = agent._svc_probe(28787, timeout=45, retry_partial=False, clock=clock, nap=clock.nap)
             self.assertEqual((probe["partial"], "busy" in probe), (True, False))
 
     def test_the_install_says_what_it_knows(self):
@@ -681,7 +681,7 @@ class Files(test_local_safety.Temp):
                 return (200, {"signed_in": False, "meta": {"privilege": "full"}}) if calls["sensors"] == 1 else later
             clock = FakeClock()
             with mock.patch.object(agent, "console_local", local), mock.patch.object(agent, "console_keys", lambda p: ["k"]):
-                r = agent._svc_probe(8787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
+                r = agent._svc_probe(28787, timeout=45, retry_partial=True, clock=clock, nap=clock.nap)
             self.assertLessEqual(clock.t - 5000.0, 45)
             return r, calls
         partial = (200, {"signed_in": False, "meta": {"privilege": "full"}})
@@ -784,10 +784,10 @@ class Files(test_local_safety.Temp):
                     mock.patch.object(agent, "_console_sock", lambda private, *a: FakeSock() if private else object()), \
                     mock.patch.object(agent, "console_keys", lambda p: ["k"]):
                 start = clock.t
-                self.assertIsNone(agent._svc_probe(8787, timeout=45, clock=clock, nap=clock.nap))
+                self.assertIsNone(agent._svc_probe(28787, timeout=45, clock=clock, nap=clock.nap))
                 self.assertLessEqual(clock.t - start, 45.5, (slow_socket, slow_tcp))
                 start = clock.t
-                agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap)
+                agent._svc_probe(28787, timeout=0, clock=clock, nap=clock.nap)
                 self.assertLessEqual(clock.t - start, 6.5)
         with mock.patch.object(agent, "console_keys", lambda p: ["k"]):
             calls = []
@@ -796,7 +796,7 @@ class Files(test_local_safety.Temp):
                 calls.append(path)
                 return 200, {"meta": {"n": 2}}
             with mock.patch.object(agent, "console_local", local):
-                self.assertEqual(agent._svc_probe(8787, timeout=0, clock=clock, nap=clock.nap),
+                self.assertEqual(agent._svc_probe(28787, timeout=0, clock=clock, nap=clock.nap),
                                  {"n": 2, "partial": False})
                 self.assertEqual(calls, ["/api/sensors"])                       # a zero wait still asks at once
 
@@ -805,7 +805,7 @@ class Files(test_local_safety.Temp):
         with mock.patch.object(agent, "service_status", lambda args, wait=3: waited.append(wait) or 0), \
                 mock.patch.object(agent.ServiceInstaller, "sh", lambda *a, **k: (0, "", "")), \
                 mock.patch.object(agent.os, "geteuid", lambda: 0), mock.patch.object(agent.os.path, "exists", lambda p: True):
-            self.assertEqual(agent.service_restart(types.SimpleNamespace(service_root="", port=8787)), 0)
+            self.assertEqual(agent.service_restart(types.SimpleNamespace(service_root="", port=28787)), 0)
         self.assertEqual(waited, [45])                                     # it takes longer than 3 seconds to start
 
     def test_localhost_is_not_used_if_another_program_holds_it(self):

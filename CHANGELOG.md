@@ -4,6 +4,36 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [Unreleased]
+
+### The console moved to port 28787 (both agents)
+
+Scouter's console was on port 8787. The ARTEX attack framework puts its own console there by default, so the port no
+longer said which of the two was running. The new default is 28787.
+
+- **New installs, and agents you start by hand,** use 28787.
+- **An installed service stays on its port** when it is updated from a managing server. It moves when you run the
+  installer again, and the installer says so: Change your bookmarks and SSH tunnels, and pair the browser extension
+  again. To stay where you are, add `--port 8787`.
+- **Commands find the service themselves.** `--sign-in`, `--service-status` and the others use the installed service's
+  port, so `--port` is only needed for an agent you started on another one.
+
+### Detections for ARTEX and the AI platforms it attacks (both agents)
+
+From VulnCheck's "Hunting for ARTEX" (December 2026).
+
+- **ARTEX markers:** A command line or file with a string ARTEX leaves on a target raises a high alert. A command that
+  searches for one doesn't. An operator can change these strings, so no match proves nothing.
+- **AI platform break-ins:** A command under Ray, Langflow, LiteLLM, MLflow or Flowise that asks which user it is, looks
+  for API keys in the environment, or reads another process's environment raises a high alert. These platforms run as
+  Python or Node, so Scouter now knows them by the program they run. Custom rules can use it: The new process field is
+  `ai_platform`.
+- **Exposed AI platforms:** AI Surface lists these five and raises a high finding when one is reachable from the network.
+  It goes by the program that owns the port, because the ports themselves are common.
+- **Renamed ARTEX builds:** ScopeWeaver, AntiFox and `artex-ultra` are recognized as well.
+- **Fixed:** A command that only mentioned the word "artex" was reported as the framework running. Only the program itself
+  and its known container images count now.
+
 ## [1.18.4] — 2026-12-21
 
 Fewer alerts about everyday activity. On a developer's Mac, five days of real alerts went from 4,053 to about 70 when

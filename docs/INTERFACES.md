@@ -52,7 +52,7 @@ See [release signing](release-signing.md) for the full update flow.
 
 ## 2. Web console (input and output)
 
-The agent serves a single-page console on `http://localhost:<port>` (default `8787`). This is the
+The agent serves a single-page console on `http://localhost:<port>` (default `28787`). This is the
 primary interactive interface: the live telemetry graph, alerts, incident cases, the Hunt tab, the
 ATT&CK coverage matrix, AI Surface, response controls, and configuration are all driven from it.
 

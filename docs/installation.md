@@ -11,7 +11,7 @@ cd scouter
 python3 agent.py
 ```
 
-Your browser opens to `http://localhost:8787/`, and the terminal shows a one-time code to type there
+Your browser opens to `http://localhost:28787/`, and the terminal shows a one-time code to type there
 (see [Signing in](#signing-in-to-the-console)). Nothing to install — it uses only Python 3 (already on
 macOS) and your browser.
 
@@ -52,9 +52,14 @@ ever stops. There is no terminal to keep open.
 sudo python3 agent.py --install-service    # or directly; add --port to bake it in
 ```
 
-Then open `http://localhost:8787/`, or type `scouter`, which opens the running service. The console asks
+Then open `http://localhost:28787/`, or type `scouter`, which opens the running service. The console asks
 for a one-time code: `sudo scouter` shows one, and so does the installer when it finishes.
 → [Signing in](#signing-in-to-the-console)
+
+**Coming from 1.18.4 or older?** The console was on port 8787 then. Installing again moves it to 28787, and the installer
+tells you. Change your bookmarks and SSH tunnels, and pair the browser extension again. To keep the old port, add
+`--port 8787`. A service that is updated from a managing server keeps its port. Scouter moved because the ARTEX attack
+framework uses 8787 for its own console.
 
 What the installer does, and why:
 
@@ -160,7 +165,7 @@ The console shows what every program and person on the computer does, and once a
 same computer isn't proof that you may do that, because any program there can open the same address. So the console
 asks for a one-time code that only an administrator can get:
 
-1. Open `http://localhost:8787/`.
+1. Open `http://localhost:28787/`.
 2. Run the command the page shows in a terminal. With the service installed that is usually:
 
    ```bash
@@ -179,10 +184,11 @@ ends the session, and so does restarting or updating the agent.
 
 - **The long form** works everywhere, also after an update that was pushed to the machine. The page shows it with
   the right path: `sudo python3 "/Library/Application Support/Scouter/agent/agent.py" --sign-in` on macOS, and
-  `sudo python3 /opt/scouter/agent/agent.py --sign-in` on Linux. Add `--port` if the console isn't on 8787.
+  `sudo python3 /opt/scouter/agent/agent.py --sign-in` on Linux. It finds the installed
+  service's port itself. Add `--port` for an agent you started on another one.
 - **An agent you start in a terminal** prints a code there, good for 10 minutes. If you started it without `sudo`,
   `python3 agent.py --sign-in` needs no `sudo` either.
-- **On a server** you reach through an SSH tunnel (`ssh -L 8787:localhost:8787 server`), run the command on the server.
+- **On a server** you reach through an SSH tunnel (`ssh -L 28787:localhost:28787 server`), run the command on the server.
 - **On a managed machine** you sign in to look. Changes stay with the managing server, unless a break-glass window is
   open. `--break-glass` prints a code as well.
 - **Use `localhost`, not `127.0.0.1`.** The old address sends you to the new one. If another program on the computer
@@ -290,8 +296,8 @@ web console, and the SIEM/SOAR and chat integration outputs — see
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--port N` | `8787` | Port to serve on (localhost only). |
-| `--sign-in` | — | Show a one-time [sign-in code](#signing-in-to-the-console) for the agent running on `--port`, then exit. |
+| `--port N` | `28787` | Port to serve on (localhost only). Without it, commands use the installed service's own port. |
+| `--sign-in` | — | Show a one-time [sign-in code](#signing-in-to-the-console) for the agent running on that port, then exit. |
 | `--no-sign-in` | off | Let every program on this computer use the console without a code. Ignored when running as root. |
 | `--watch-interval N` | `30` | Check the machine at least every N seconds when no console page is open, so automatic response and alerting keep working (`0` = only while a page or a managing server asks). |
 | `--interval N` | `3` | Minimum seconds between recomputed snapshots. |

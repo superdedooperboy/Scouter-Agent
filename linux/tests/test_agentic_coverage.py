@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -330,6 +331,106 @@ class IndicatorFeed(unittest.TestCase):
         feeds = agent.IOCFeeds.__new__(agent.IOCFeeds)
         feeds._http_get = lambda url, headers=None, timeout=None: self.CSV
         self.assertEqual(feeds._fetch_indicators(dict(f))["ip"], ["1.2.3.4"])
+
+
+class Artex(unittest.TestCase):
+    """ARTEX (VulnCheck, December 2026): what it leaves behind, its renamed builds, and the AI platforms it goes after."""
+
+    def fires(self, node, rid):
+        agent.apply_node_rules(node, [r for r in agent.BUILTIN_RULES if r["id"] == rid])
+        return node["severity"] == "high"
+
+    def test_markers(self):
+        for c in ("sh -c echo ARTEX_MARK_134", "sh -c echo ARTEXVRFY19_B_1765; id; hostname", "cat /app/.artex_id",
+                  "bash -c for N in 1 2; do id > /tmp/artx_created_$N; done", "curl -A artex-i28722 http://10.0.0.1/",
+                  "sh -c env | grep -i API_KEY; echo ARTEX_MARK_9", "sh -c id\necho ARTX_PERSIST_OK"):
+            self.assertTrue(self.fires(proc(1, "sh", c), "b-artex-marker"), c)
+
+    def test_searching_for_a_marker_or_naming_the_tool_is_not_one(self):
+        for c in ("grep -rE 'ARTEX_MARK|ARTEXVRFY1' /var/log", "zsh -c eval 'grep -r ARTEX_MARK_1 /var/log | head'",
+                  "sh -c cd /srv && rg '/tmp/artx_created_' .", "find / -name .artex_id", "echo vertex_marker",
+                  "git commit -m ARTEX_MARK", "python3 cortex-i1234.py", "open https://example.com/hunting-for-artex"):
+            self.assertFalse(self.fires(proc(1, "sh", c), "b-artex-marker"), c)
+
+    def test_a_long_command_is_quick(self):
+        rules = [r for r in agent.BUILTIN_RULES if r["id"] in ("b-artex-marker", "b-ai-platform-rce")]
+        for c in ("grep " * 13000, "grep a" * 11000, "ARTEX" * 13000, "; " * 32000, "\n" * 64000, "sh -c " * 11000):
+            t = time.monotonic()
+            agent.apply_node_rules(proc(1, "sh", c, ai_platform="Ray"), rules)
+            self.assertLess(time.monotonic() - t, 2, c[:12])
+
+    def test_files_and_renamed_builds(self):
+        for path, want in (("/srv/app/.artex_id", True), ("/tmp/artx_created_3", True), ("/var/geoserver/www/artx81hd2k.txt", True),
+                           ("/home/a/artex.txt", False), ("/home/a/.artex_ideas", False)):
+            n = {"id": "f", "type": "file", "label": path, "severity": "info", "score": 0, "reasons": [], "detail": {"path": path}}
+            self.assertEqual(self.fires(n, "b-artex-file"), want, path)
+        for exe, slug in (("/opt/artex/artex", "artex"), ("/opt/x/artex-ultra", "artex"), ("/opt/scopeweaver", "scopeweaver"),
+                          ("/opt/antifox", "antifox")):
+            self.assertIn(slug, agent.offensive_frameworks_running({"exe": exe, "cmdline": exe + " serve"}), exe)
+            n = proc(1, os.path.basename(exe), exe + " serve", exe=exe)
+            agent.apply_node_rules(n, [r for r in agent.BUILTIN_RULES if r["id"] == "b-ai-offensive-fw"])
+            self.assertEqual(n["severity"], "medium", exe)
+
+    def test_a_command_that_only_mentions_artex_is_not_artex(self):
+        for exe, cmd in (("/bin/zsh", "zsh -c echo notes about ARTEX and artex"), ("/usr/bin/grep", "grep artex notes.md"),
+                         ("/bin/zsh", "zsh -c echo tomicdd/artex is a bad image"),
+                         ("/bin/zsh", "zsh -c # docker run tomicdd/artex would start it")):
+            self.assertNotIn("artex", agent.offensive_frameworks_running({"exe": exe, "cmdline": cmd}), cmd)
+        self.assertIn("artex", agent.offensive_frameworks_running(
+            {"exe": "/usr/bin/docker", "cmdline": "docker run -d --name a -p 8787:8787 tomicdd/artex:latest"}))
+
+    PLATFORMS = (("Ray", "/usr/bin/python3", "ray::JobSupervisor"),
+                 ("Ray", "/venv/lib/python3.11/site-packages/ray/core/src/ray/raylet/raylet", "/venv/lib/ray/raylet --node=1"),
+                 ("Ray", "/usr/bin/python3", "/usr/bin/python3 /venv/lib/ray/dashboard/dashboard.py --host=0.0.0.0 --port=8265"),
+                 ("Langflow", "/usr/bin/python3.12", "/app/.venv/bin/python /app/.venv/bin/langflow run --host 0.0.0.0"),
+                 ("LiteLLM", "/usr/bin/python3", "python3 /usr/local/bin/litellm --port 4000"),
+                 ("MLflow", "/usr/bin/python3", "python3 -m uvicorn --host 0.0.0.0 mlflow.server.fastapi_app:app"),
+                 ("MLflow", "/usr/bin/python3", "python3 /usr/local/bin/mlflow server --host 0.0.0.0"),
+                 ("Flowise", "/usr/local/bin/node", "node /usr/local/bin/flowise start"))
+    NOT = (("/bin/sh", "sh -c tail -f langflow.log"), ("/usr/bin/vim", "vim mlflow server.md"), ("/usr/bin/array", "array ray"),
+           ("/usr/bin/python3", "python3 train.py --tracking http://mlflow.example.com"), ("/usr/bin/grep", "grep ray:: a"),
+           ("/usr/bin/pip", "python3 /usr/bin/pip install litellm"))
+
+    def test_platforms_are_known_by_what_they_run(self):
+        for want, exe, cmd in self.PLATFORMS:
+            self.assertEqual(agent.ai_platform_of(exe, cmd), want, cmd)
+        for exe, cmd in self.NOT:
+            self.assertEqual(agent.ai_platform_of(exe, cmd), "", cmd)
+
+    def under(self, exe, cmd, child):
+        """The rule's answer for `child` run by a shell that the program started."""
+        procs = {10: {"exe": exe, "cmdline": cmd, "ppid": 1}, 11: {"exe": "/bin/sh", "cmdline": "sh -c x", "ppid": 10}}
+        n = proc(12, "sh", child, ppid=11)
+        agent.enrich_process_lineage([n], procs)
+        return self.fires(n, "b-ai-platform-rce")
+
+    def test_recon_and_key_theft_under_a_platform(self):
+        bad = ("/bin/sh -c id; hostname", "whoami", "sh -c nvidia-smi -L; env | grep -i API_KEY", "bash -c 'id'",
+               "printenv OPENAI_API_KEY", "cat /proc/1/environ", "sh -c x=$(id)")
+        ordinary = ("sh -c nvidia-smi -L", "/bin/sh -c python train.py --id 5", "sh -c id -u", "hostname", "env python3 job.py",
+                    "sh -c grep id /etc/passwd", "bash -c export RUN_ID=3; python3 eval.py", "sh -c echo id", "uv run job.py")
+        for _, exe, cmd in self.PLATFORMS:
+            for c in bad:
+                self.assertTrue(self.under(exe, cmd, c), (cmd, c))
+            for c in ordinary:
+                self.assertFalse(self.under(exe, cmd, c), (cmd, c))
+        for c in bad:                                            # the same commands anywhere else are somebody at work
+            self.assertFalse(self.under("/usr/bin/python3", "python3 app.py", c), c)
+
+    def test_an_exposed_platform_is_reported_by_its_owner_not_its_port(self):
+        def listen(addr, port):
+            return {"state": "LISTEN", "laddr": addr, "lport": str(port), "raddr": "", "rport": "", "proto": "TCP"}
+
+        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
+        for want, exe, cmd in self.PLATFORMS:
+            rows = c._gather_runtimes({5: {"exe": exe, "cmdline": cmd}}, {5: [listen("0.0.0.0", 8265), listen("127.0.0.1", 8266),
+                                                                             listen("0.0.0.0", 61000)]})
+            if want == "Ray" and "dashboard.py" not in cmd:      # the cluster's own ports are always open
+                self.assertEqual(rows, [], cmd)
+                continue
+            self.assertEqual([(r["name"], r["port"], r["public"]) for r in rows], [(want, 8265, True), (want, 8266, False)], cmd)
+        self.assertEqual(c._gather_runtimes({5: {"exe": "/usr/bin/python3", "cmdline": "python3 app.py"}},
+                                            {5: [listen("0.0.0.0", 7860)]}), [])
 
 
 class BuiltinRules(unittest.TestCase):

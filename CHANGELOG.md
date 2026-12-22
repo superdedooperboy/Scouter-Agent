@@ -40,6 +40,9 @@ From VulnCheck's "Hunting for ARTEX" (December 2026).
 
 ### Fixed
 
+- **The console froze on a computer that can't reach the internet (both agents):** The MCP supply-chain check waited for one
+  lookup after another, and every page waited with it. Pages no longer wait for it. After a failed connection it tries
+  again an hour later instead of at every scan.
 - **A rule that a crafted command could slow down (macOS):** The compile-from-a-temp-folder rule took minutes on a command
   line made of tens of thousands of blank lines, and the scan waited for it. It matches the same commands as before.
 

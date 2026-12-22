@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from unittest import mock
@@ -500,6 +501,55 @@ class Checker(Base):
         npx_install(self.home, "corp-mcp", "1.1.0", resolved_host="npm.corp.internal")
         sc.process([(self.rec("c"), sdef)], self.home)
         self.assertEqual(self.fetched, [])
+
+    def test_without_internet_it_gives_up_at_once_and_waits_an_hour(self):
+        asked, now, answer = [], [NOW], [OSError("timed out")]
+
+        def fetch(url, timeout=15):
+            asked.append(url)
+            if isinstance(answer[0], Exception):
+                raise answer[0]
+            return b"{}"
+        sc = agent.MCPSupplyChain(state_file=os.path.join(self.tmp.name, "down.json"), clock=lambda: now[0], fetch=fetch)
+        for step, want in ((0, 1), (60, 1), (3500, 1), (100, 2)):
+            now[0] += step
+            sc.refresh_targets(now[0])
+            self.assertEqual(len(asked), want, step)
+        now[0], answer[0] = now[0] + 3700, b"{}"
+        sc.refresh_targets(now[0])
+        self.assertEqual(len(asked), 2 + len(agent.SC_TRUSTED_NAMESPACES))
+        self.assertEqual(sc.state["targets"]["ts"], now[0])
+
+    def test_one_failing_name_does_not_stop_the_others(self):
+        asked = []
+
+        def fetch(url, timeout=15):
+            asked.append(url)
+            raise agent.urllib.error.HTTPError(url, 500, "no", {}, None)
+        sc = agent.MCPSupplyChain(state_file=os.path.join(self.tmp.name, "e.json"), clock=lambda: NOW, fetch=fetch)
+        sc.refresh_targets(NOW)
+        self.assertEqual(len(asked), len(agent.SC_TRUSTED_NAMESPACES))
+
+    def test_a_snapshot_does_not_wait_for_a_lookup(self):
+        """Every snapshot asks for the bindings; a pass can hold the lock for as long as a connection takes to fail."""
+        reached, go = threading.Event(), threading.Event()
+
+        def fetch(url, timeout=15):
+            reached.set()
+            go.wait(20)
+            raise OSError("timed out")
+        sc = agent.MCPSupplyChain(state_file=os.path.join(self.tmp.name, "w.json"), clock=lambda: NOW, fetch=fetch)
+        sc._bindings = {7: {"key": "k"}}
+        work = threading.Thread(target=sc.process, args=([], self.home), daemon=True)
+        work.start()
+        self.assertTrue(reached.wait(10))
+        got = []
+        ask = threading.Thread(target=lambda: got.append(sc.bindings()), daemon=True)
+        ask.start()
+        ask.join(3)
+        go.set()
+        work.join(10)
+        self.assertEqual(got, [{7: {"key": "k"}}])
 
     def test_registry_adds_only_trusted_publishers(self):
         answer = {"servers": [

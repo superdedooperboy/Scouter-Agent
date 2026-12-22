@@ -12167,6 +12167,7 @@ SC_STATE_FILE = os.path.join(HERE, "mcp-supply-chain.json")
 SC_COOLDOWN_HOURS = 72                 # a version younger than this weighs a change up (see the design doc)
 SC_CHANGE_WINDOW = 7 * 86400           # a change finding stands for a week
 SC_LOOKUP_TTL = 86400                  # registry and certificate answers are reused for a day
+SC_TARGETS_RETRY = 3600                # after the MCP Registry couldn't be reached, seconds until the next try
 SC_LOOKUPS_PER_CYCLE = 12              # outbound lookups per collection pass (the registry refresh aside)
 SC_ORIGIN_CHECKS_PER_PASS = 400  # packages whose origin is worked out per pass (settings and lock files, read from disk)
 SC_HASH_CAP = 256 * 1024 * 1024        # a file bigger than this is identified by size and mtime only
@@ -13397,6 +13398,7 @@ class MCPSupplyChain:
         self.clock = clock or time.time
         self.lock = threading.Lock()
         self.items = {}
+        self._targets_down = None          # when the registry couldn't be reached; memory only
         self._bindings = {}                # Phase 3: pid -> the MCP server it belongs to
         self.responder = None              # Phase 4: set by main; carries out pins and policy quarantines
         self._would = set()                # Phase 4: policy actions already logged as would-do
@@ -13507,11 +13509,18 @@ class MCPSupplyChain:
         """Add trusted publishers' packages from the MCP Registry to the typosquat targets, once a day."""
         if now - float(self.state["targets"].get("ts") or 0) < SC_LOOKUP_TTL:
             return
+        if self._targets_down is not None and 0 <= now - self._targets_down < SC_TARGETS_RETRY:
+            return
         got, ok = {}, False
         for ns in SC_TRUSTED_NAMESPACES:
             url = SC_MCP_REGISTRY + "?" + urllib.parse.urlencode({"search": ns, "version": "latest", "limit": 100})
             try:
                 data = json.loads(self.fetch(url).decode("utf-8", "replace"))
+            except urllib.error.HTTPError:
+                continue
+            except OSError:                        # no way out: the other names would each wait as long
+                self._targets_down = now
+                break
             except Exception:  # noqa: BLE001
                 continue
             ok = True
@@ -14801,9 +14810,10 @@ class MCPSupplyChain:
 
     # -- Phase 3: runtime --
     def bindings(self):
-        """{pid: {key, root, server, client, cmd}} from the last runtime pass, for marking process nodes."""
-        with self.lock:
-            return dict(self._bindings)
+        """{pid: {key, root, server, client, cmd}} from the last runtime pass, for marking process nodes.
+        Without the lock, which a pass holds while it waits for the internet: Every snapshot asks for this, and the
+        dict is only ever replaced whole."""
+        return dict(self._bindings)
 
     def observe(self, entries, procs, net=None, dns_ipmap=None, policy=None, history=None, open_files=None):
         """Phase 3. Bind running processes to the inventoried servers, check what each bound server reaches,

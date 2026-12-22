@@ -56,8 +56,8 @@ Then open `http://localhost:28787/`, or type `scouter`, which opens the running 
 for a one-time code: `sudo scouter` shows one, and so does the installer when it finishes.
 → [Signing in](#signing-in-to-the-console)
 
-**Coming from 1.18.4 or older?** The console was on port 8787 then. Installing again moves it to 28787, and the installer
-tells you. Change your bookmarks and SSH tunnels, and pair the browser extension again. To keep the old port, add
+**Coming from 1.18.4 or older?** The console was on port 8787 by default. Installing again moves it to 28787, and the
+installer tells you. A port you chose yourself stays. Change your bookmarks and SSH tunnels, and pair the browser extension again. To keep the old port, add
 `--port 8787`. A service that is updated from a managing server keeps its port. Scouter moved because the ARTEX attack
 framework uses 8787 for its own console.
 
@@ -296,7 +296,8 @@ web console, and the SIEM/SOAR and chat integration outputs — see
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--port N` | `28787` | Port to serve on (localhost only). Without it, commands use the installed service's own port. |
+| `--port N` | `28787` | Port to serve on (localhost only). Without it, commands use the installed service's own port, and installing again keeps a port you chose. |
+| `--service-port` | — | Print the installed service's port, then exit. |
 | `--sign-in` | — | Show a one-time [sign-in code](#signing-in-to-the-console) for the agent running on that port, then exit. |
 | `--no-sign-in` | off | Let every program on this computer use the console without a code. Ignored when running as root. |
 | `--watch-interval N` | `30` | Check the machine at least every N seconds when no console page is open, so automatic response and alerting keep working (`0` = only while a page or a managing server asks). |

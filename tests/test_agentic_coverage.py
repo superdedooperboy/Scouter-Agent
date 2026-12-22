@@ -408,10 +408,26 @@ class Artex(unittest.TestCase):
                  ("LiteLLM", "/usr/bin/python3", "python3 /usr/local/bin/litellm --port 4000"),
                  ("MLflow", "/usr/bin/python3", "python3 -m uvicorn --host 0.0.0.0 mlflow.server.fastapi_app:app"),
                  ("MLflow", "/usr/bin/python3", "python3 /usr/local/bin/mlflow server --host 0.0.0.0"),
-                 ("Flowise", "/usr/local/bin/node", "node /usr/local/bin/flowise start"))
+                 ("Flowise", "/usr/local/bin/node", "node /usr/local/bin/flowise start"),
+                 ("Flowise", "/usr/local/bin/node", "node --max-old-space-size=4096 /usr/lib/node_modules/flowise/bin/run start"),
+                 ("Flowise", "/usr/local/bin/node", "node -r dotenv/config /srv/flowise/dist/index.js"),
+                 ("MLflow", "/usr/bin/python3", "python3 -X dev -Im mlflow server --port 5000"),
+                 ("MLflow", "/usr/bin/python3", "/venv/bin/python /venv/bin/gunicorn -b 0.0.0.0:5000 -w 4 mlflow.server:app"),
+                 ("MLflow", "/usr/bin/python3", "gunicorn: worker [mlflow.server:app]"),
+                 ("LiteLLM", "/usr/bin/python3", "uv run python3 -m uvicorn litellm.proxy.proxy_server:app"),
+                 ("LiteLLM", "/usr/bin/python3", "python3 -m litellm --config /etc/x.yaml"))
     NOT = (("/bin/sh", "sh -c tail -f langflow.log"), ("/usr/bin/vim", "vim mlflow server.md"), ("/usr/bin/array", "array ray"),
            ("/usr/bin/python3", "python3 train.py --tracking http://mlflow.example.com"), ("/usr/bin/grep", "grep ray:: a"),
-           ("/usr/bin/pip", "python3 /usr/bin/pip install litellm"))
+           ("/usr/bin/pip", "python3 /usr/bin/pip install litellm"),
+           # a folder, a text or code that names a platform
+           ("/usr/bin/python3", "python3 -m http.server 8000 --directory /srv/flowise/dist/docs"),
+           ("/usr/bin/python3", "python3 -m http.server --directory /srv/flowise/dist/index.js"),
+           ("/usr/bin/python3", "python3 /srv/serve.py /opt/ray/dashboard/dashboard.py"),
+           ("/usr/bin/python3", "python3 -m uvicorn shop:app --app-dir /srv/mlflow.server:old"),
+           ("/usr/bin/python3", "python3 notes.py --title mlflow server"), ("/usr/bin/python3", "python3 -c x mlflow server"),
+           ("/usr/local/bin/node", "node /srv/web/server.js --root /srv/flowise/bin/run start"),
+           ("/usr/local/bin/node", "node -e x /usr/local/bin/flowise start"), ("/usr/local/bin/node", "node /srv/flowise/dist/docs/web.js"),
+           ("/bin/sh", "langflow.sh start"), ("/usr/bin/python3", "python3 langflow.py"))
 
     def test_platforms_are_known_by_what_they_run(self):
         for want, exe, cmd in self.PLATFORMS:
@@ -453,6 +469,10 @@ class Artex(unittest.TestCase):
             self.assertEqual([(r["name"], r["port"], r["public"]) for r in rows], [(want, 8265, True), (want, 8266, False)], cmd)
         self.assertEqual(c._gather_runtimes({5: {"exe": "/usr/bin/python3", "cmdline": "python3 app.py"}},
                                             {5: [listen("0.0.0.0", 7860)]}), [])
+        for exe, cmd in self.NOT:                                # a file server for a platform's folder, for one
+            rows = c._gather_runtimes({5: {"exe": exe, "cmdline": cmd}}, {5: [listen("0.0.0.0", 8000)]})
+            self.assertEqual([r for r in rows if r.get("platform")], [], cmd)
+            self.assertFalse(self.under(exe, cmd, "whoami"), cmd)
 
 
 class BuiltinRules(unittest.TestCase):

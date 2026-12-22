@@ -2295,22 +2295,47 @@ def console_key_write(port, key, folder=None):
     return path
 
 
-def console_key_read(port, folder, uid):
-    """The key in `folder` if it is a private file of `uid`'s, else ""."""
+def _console_key_file(port, folder, uid):
+    """What the key file for `port` in `folder` says, if it is a private file of `uid`'s, else {}."""
     try:
         fd = os.open(os.path.join(folder, "console-%d.json" % int(port)),
                      os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        return ""
+        return {}
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077 or st.st_size > 4096:
-            return ""
-        return str((json.loads(os.read(fd, 4096).decode("utf-8")) or {}).get("key") or "")
-    except (OSError, ValueError, AttributeError):
-        return ""
+            return {}
+        d = json.loads(os.read(fd, 4096).decode("utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
     finally:
         os.close(fd)
+
+
+def console_key_read(port, folder, uid):
+    """The key of the agent that runs on `port`, from its user's private file, else "". The key of one that no longer
+    runs is not used: another program may have its port by now."""
+    d = _console_key_file(port, folder, uid)
+    try:
+        os.kill(int(d.get("pid") or 0) or os.getpid(), 0)
+    except ProcessLookupError:
+        return ""
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    return str(d.get("key") or "")
+
+
+def console_started_by_hand(port, pid, uid):
+    """Whether process `pid` of user `uid` is the agent on `port`: that user's private folder names it, and an agent
+    answers on the private socket there. A command line proves nothing: many programs have an agent.py."""
+    try:
+        folder = console_key_dir(None if uid == os.geteuid() == 0 else pwd.getpwuid(uid).pw_dir)
+    except KeyError:
+        return False
+    return _console_key_file(port, folder, uid).get("pid") == pid and console_local(
+        port, "/api/health", timeout=5, folder=folder, ways=(True,))[0] == 200
 
 
 def console_key_clear(folder):
@@ -13508,25 +13533,30 @@ class MCPSupplyChain:
         return names
 
     def refresh_targets(self, now):
-        """Add trusted publishers' packages from the MCP Registry to the typosquat targets, once a day."""
-        if now - float(self.state["targets"].get("ts") or 0) < SC_LOOKUP_TTL:
+        """Add trusted publishers' packages from the MCP Registry to the typosquat targets, once a day. Each publisher
+        keeps its last good answer until there is a new one, and a pass that missed any is tried again in an hour."""
+        old = self.state["targets"]
+        if now - float(old.get("ts") or 0) < SC_LOOKUP_TTL:
             return
         if self._targets_down is not None and 0 <= now - self._targets_down < SC_TARGETS_RETRY:
             return
-        got, ok = {}, False
+        by = _sc_map(old.get("by")) or {"": _sc_map(old.get("names"))}      # "": learned before answers were kept apart
+        by = {k: v for k, v in by.items() if k == "" or k in SC_TRUSTED_NAMESPACES}
+        fresh = 0
         for ns in SC_TRUSTED_NAMESPACES:
             url = SC_MCP_REGISTRY + "?" + urllib.parse.urlencode({"search": ns, "version": "latest", "limit": 100})
             try:
-                data = json.loads(self.fetch(url).decode("utf-8", "replace"))
+                rows = json.loads(self.fetch(url).decode("utf-8", "replace"))["servers"]
+                if rows is not None and not isinstance(rows, list):
+                    continue
             except urllib.error.HTTPError:
                 continue
             except OSError:                        # no way out: the other names would each wait as long
-                self._targets_down = now
                 break
             except Exception:  # noqa: BLE001
                 continue
-            ok = True
-            for x in _sc_rows(_sc_map(data).get("servers")):
+            got = {}
+            for x in _sc_rows(rows):
                 srv = _sc_map(_sc_map(x).get("server"))
                 if not str(srv.get("name") or "").startswith(ns + "/"):
                     continue                       # search matches substrings; keep the exact namespace
@@ -13535,8 +13565,19 @@ class MCPSupplyChain:
                     ident = str(p.get("identifier") or "")
                     if eco and ident:
                         got.setdefault(eco, set()).add(sc_image_ref(ident)[0] if eco == "oci" else ident)
-        if ok:
-            self.state["targets"] = {"ts": now, "names": {k: sorted(v) for k, v in got.items()}}
+            by[ns] = {k: sorted(v) for k, v in got.items()}
+            fresh += 1
+        if all(ns in by for ns in SC_TRUSTED_NAMESPACES):
+            by.pop("", None)
+        complete = fresh == len(SC_TRUSTED_NAMESPACES)
+        self._targets_down = None if complete else now
+        if fresh:
+            names = {}
+            for v in by.values():
+                for eco, idents in _sc_map(v).items():
+                    names.setdefault(eco, set()).update(str(i) for i in _sc_rows(idents))
+            self.state["targets"] = {"ts": now if complete else old.get("ts") or 0, "by": by,
+                                     "names": {k: sorted(v) for k, v in names.items()}}
 
     def pkg_meta(self, eco, name, version, budget):
         """Registry facts about one public package version, cached for good (a published version never
@@ -16869,7 +16910,7 @@ class AISurfaceCollector:
         for pid, p in procs.items():
             cmd = p.get("cmdline") or ""
             name = ai_platform_of(p.get("exe") or "", cmd)
-            if not name or (name == "Ray" and "/ray/dashboard/dashboard.py" not in cmd):
+            if not name or (name == "Ray" and not _ray_dashboard(cmd)):
                 continue
             for c in net.get(pid) or ():
                 lport = str(c.get("lport") or "")
@@ -32055,36 +32096,71 @@ def _aad_program_names(exe, cmdline):
     return names
 
 
+def _aad_entry(cmdline):
+    """What a command line starts, as (program, its arguments, whether it is a Python module): For an interpreter or
+    launcher the script, module or command it was given, and "" for code given on the command line. The other arguments
+    never name it: they can be any folder or text."""
+    toks = (cmdline or "").split()
+    for _ in range(4):                                               # uv run python3 -m uvicorn …
+        if not toks:
+            break
+        first, rest, i = os.path.basename(toks[0]).lower(), toks[1:], 0
+        python = bool(re.fullmatch(r"python[\d.]*", first))
+        if first not in _AAD_LAUNCHERS and not python:
+            return toks[0], rest, False
+        while i < len(rest):
+            t = rest[i]
+            m = re.match(r"-[bBdEiIOqsSuvx]*([cm])(.*)", t) if python else None
+            if m and m.group(1) == "m":
+                rest = ([m.group(2)] if m.group(2) else []) + rest[i + 1:]
+                return (rest[0], rest[1:], True) if rest else ("", [], False)
+            if m or (not python and t in ("-c", "-e", "-p", "-pe", "--eval", "--print")):
+                return "", [], False
+            if t in (("-X", "-W") if python else ("-r", "--require", "--import", "--loader")):
+                i += 2
+            elif t.startswith("-") or (t in ("run", "x", "exec", "tool") and first in ("uv", "uvx", "bun", "npx", "pipx")):
+                i += 1
+            else:
+                break
+        toks = rest[i:]
+    return (toks[0], toks[1:], False) if toks else ("", [], False)
+
+
 # AI platforms that run code for whoever reaches them. They run as python or node, so a process name or ancestry shows
 # only the interpreter; what the process runs names the platform.
 AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "LiteLLM"}
 _AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
-_AI_PLATFORM_CMD = (
-    ("Ray", re.compile(r"/ray/dashboard/dashboard\.py\b")),
-    ("MLflow", re.compile(r"(?:^|[\s/])mlflow\s+(?:server|ui)\b|\bmlflow\.server[.:]")),
-    ("Flowise", re.compile(r"/flowise/(?:bin|dist)/|(?:^|[\s/])flowise\s+start\b")),
-    ("Langflow", re.compile(r"\blangflow\.main:")),
-    ("LiteLLM", re.compile(r"\blitellm\.proxy\.proxy_server:")),
-)
-_AI_PLATFORM_HOSTS = _AAD_LAUNCHERS | {"uvicorn", "gunicorn", "hypercorn", "mlflow", "flowise"}
+_AI_PLATFORM_APP = re.compile(r"\[?(mlflow\.server|langflow\.main|litellm\.proxy\.proxy_server)[\w.]*:\w.*")
+_AI_PLATFORM_APPS = {"mlflow.server": "MLflow", "langflow.main": "Langflow", "litellm.proxy.proxy_server": "LiteLLM"}
+
+
+def _ray_dashboard(cmdline):
+    return _aad_entry((cmdline or "")[:4096])[0].endswith("/ray/dashboard/dashboard.py")
 
 
 def ai_platform_of(exe, cmdline):
-    """The AI platform server a process is ("Ray", "Langflow", …), or "". A command that only mentions one isn't it."""
-    cmd = cmdline or ""
-    if not _AI_PLATFORM_HINT.search(cmd[:4096]) and not _AI_PLATFORM_HINT.search(exe or ""):
+    """The AI platform server a process is ("Ray", "Langflow", …), or "". Only what the process runs counts, so a command
+    that mentions one, or serves a folder named after one, isn't it."""
+    cmd = (cmdline or "")[:4096]
+    if not _AI_PLATFORM_HINT.search(cmd) and not _AI_PLATFORM_HINT.search(exe or ""):
         return ""
-    cmd = cmd[:4096]
     if cmd.startswith("ray::"):                                      # a Ray worker's title
         return "Ray"
-    names = _aad_program_names(exe, cmd)
-    for prog, product in AI_PLATFORM_PROGRAMS.items():
-        if prog in names:
-            return product
-    if names & _AI_PLATFORM_HOSTS or any(re.match(r"python\d|gunicorn:", n) for n in names):
-        for product, rx in _AI_PLATFORM_CMD:
-            if rx.search(cmd):
-                return product
+    entry, args, module = _aad_entry(cmd)
+    name = os.path.basename(entry).lower()
+    for prog in (os.path.basename(exe or "").lower(), name, name.split(".")[0] if module else ""):
+        if prog in AI_PLATFORM_PROGRAMS:
+            return AI_PLATFORM_PROGRAMS[prog]
+    if _ray_dashboard(cmd):
+        return "Ray"
+    if name == "mlflow" and args[:1] in (["server"], ["ui"]):
+        return "MLflow"
+    if (name == "flowise" or re.search(r"/flowise/bin/run(?:\.js)?$", entry)) and args[:1] == ["start"] \
+            or re.search(r"/flowise/dist/index\.js$", entry):
+        return "Flowise"
+    if name in ("uvicorn", "gunicorn", "hypercorn", "gunicorn:"):    # the last is how gunicorn titles its processes
+        for m in filter(None, map(_AI_PLATFORM_APP.fullmatch, args)):
+            return _AI_PLATFORM_APPS[m.group(1)]
     return ""
 
 
@@ -44457,7 +44533,7 @@ def staged_update_health_watch(d, expected_sha, health_ok, reexec_cb=None,
 
 
 # Flags that steer the installer itself and must never be baked into the service's command line.
-SERVICE_CONTROL_FLAGS = {"--install-service", "--uninstall-service", "--service-status",
+SERVICE_CONTROL_FLAGS = {"--install-service", "--uninstall-service", "--service-status", "--service-port",
                          "--restart-service", "--purge", "--force", "--yes", "--no-migrate",
                          "--allow-unsafe-python", "--keep-python", "--daemon", "--no-open"}
 SERVICE_CONTROL_VALUE_FLAGS = {"--service-root"}
@@ -44677,17 +44753,34 @@ def service_plist(python, workdir, extra_args=(), label=SERVICE_LABEL, log=SERVI
     }
 
 
+def _port_in(words):
+    """(port, how) for an agent started with these arguments: the last --port counts, in either spelling, as it does for
+    the agent. `how` is "set", "default" (none given, which only 1.18.4 and older left out) or "unreadable"."""
+    given = None
+    for i, w in enumerate(words):
+        if w == "--port":
+            given = "".join(words[i + 1:i + 2])
+        elif w.startswith("--port="):
+            given = w[len("--port="):]
+    if given is None:
+        return OLD_DEFAULT_PORT, "default"
+    if re.fullmatch(r"[0-9]{1,5}", given) and 0 < int(given) < 65536:
+        return int(given), "set"
+    return None, "unreadable"
+
+
 def service_port(root=""):
-    """The console port of the installed service, or None without one."""
+    """(port, how) of the installed service, as _port_in gives them, or (None, "absent") without one."""
     try:
         with open((root or "").rstrip("/") + SERVICE_PLIST, "rb") as f:
-            words = " ".join(map(str, plistlib.load(f).get("ProgramArguments") or []))
-    except OSError:
-        return None
+            words = plistlib.load(f)["ProgramArguments"]
+    except (FileNotFoundError, NotADirectoryError):
+        return None, "absent"
     except Exception:  # noqa: BLE001 - a damaged plist raises whatever its parser does; every command asks here
-        words = ""
-    m = re.search(r"\s--port[=\s](\d{1,5})(?=\s|$)", words)
-    return int(m.group(1)) if m else OLD_DEFAULT_PORT
+        return None, "unreadable"
+    if not isinstance(words, list) or not words or not all(isinstance(w, str) for w in words):
+        return None, "unreadable"
+    return _port_in(words)
 
 
 def service_extra_args(argv):
@@ -44908,38 +45001,84 @@ class ServiceInstaller:
                 cur = parent
         return problems, cautions
 
+    def _facts(self, pid):
+        """(user id, start time, command line) of a running process, or None. The first two stay the same for as long as
+        the process lives, and a later process with its number has another start time."""
+        got = []
+        for field in ("uid=", "lstart=", "command="):
+            rc, out, _ = run(["ps", "-ww", "-o", field, "-p", str(int(pid))], timeout=5)
+            got.append((out or "").strip() if rc == 0 else "")
+        return (int(got[0]), got[1], got[2]) if got[0].isdigit() and got[1] else None
+
+    @staticmethod
+    def _parent(pid):
+        out = run(["ps", "-o", "ppid=", "-p", str(int(pid))], timeout=5)[1]
+        return int(out) if (out or "").strip().isdigit() else None
+
+    @staticmethod
+    def _service_pids():
+        """The service's own process, as launchd knows it. With the launcher, the agent is its child."""
+        rc, out, _ = run(["launchctl", "print", "system/" + SERVICE_LABEL], timeout=10)
+        return {int(p) for p in re.findall(r"^\s*pid = ([1-9]\d*)", out or "", re.M)[:1]} if rc == 0 else set()
+
+    @staticmethod
+    def _listener_pids(port):
+        rc, out, _ = run(["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"], timeout=10)
+        return sorted({int(x) for x in (out or "").split() if x.strip().isdigit()}) if rc == 0 else []
+
+    def stop_by_hand(self, pid, facts):
+        """Stop the agent that was `facts` when it was recognized; False if it still runs. Asked again before each
+        signal: by then the number can belong to another program."""
+        def same():
+            now = self._facts(pid)
+            return bool(now) and now[:2] == facts[:2] and "agent.py" in now[2]
+        try:
+            for sig, tries in ((signal.SIGTERM, 50), (signal.SIGKILL, 10)):
+                if not same():
+                    return True
+                os.kill(pid, sig)
+                for _ in range(tries):
+                    time.sleep(0.2)
+                    if not same():
+                        return True
+        except ProcessLookupError:
+            return True
+        return False
+
     def clear_port(self):
-        """Make the UI port available: a hand-started agent is offered a handover; anything else stops
-        the install rather than being killed."""
+        """Make the console's port available. An agent somebody started by hand is offered a handover, on the old default
+        port too, or it would keep running beside the service. Any other program is left alone: on the port that is
+        needed it stops the install, elsewhere it is none of our business."""
         if self.dry:
             return True
-        pids = []
+        ours, by_hand = self._service_pids(), []
         for port in dict.fromkeys((self.port, OLD_DEFAULT_PORT)):
-            rc, out, _ = run(["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"], timeout=10)
-            pids += [(port, p) for p in sorted({int(x) for x in (out or "").split() if x.strip().isdigit()})] if rc == 0 else []
-        ours = os.path.join(SERVICE_DIR, "agent.py")
-        for port, pid in pids:
-            _, cmd, _ = run(["ps", "-o", "command=", "-p", str(pid)], timeout=5)
-            cmd = (cmd or "").strip()
-            if ours in cmd:
-                continue                      # the previous service instance; bootout stops it
-            if "agent.py" not in cmd and port != self.port:
-                continue                      # another program on the old port is none of our business
-            if "agent.py" not in cmd:
-                self.say("  ✗ port %d is in use by another program (pid %d): %s" % (self.port, pid, cmd[:110]))
-                self.say("    Stop it, or install with --port N to give Scouter a different port.")
-                return False
+            for pid in self._listener_pids(port):
+                if pid in ours or self._parent(pid) in ours:
+                    continue                      # the service itself, which the install restarts
+                facts = self._facts(pid)
+                if facts is None and pid not in self._listener_pids(port):
+                    continue                      # it ended just now
+                facts = facts or (-1, "", "(unknown)")
+                if "agent.py" in facts[2] and console_started_by_hand(port, pid, facts[0]):
+                    by_hand.append((port, pid, facts))
+                    continue
+                if port == self.port:
+                    self.say("  ✗ port %d is in use by another program (pid %d): %s" % (port, pid, facts[2][:110]))
+                    self.say("    Stop it, or install with --port N to give Scouter a different port.")
+                    if "agent.py" in facts[2]:
+                        self.say("    It isn't recognized as a Scouter that runs now. If it is an older one, stop it yourself first.")
+                    return False
+                if "agent.py" in facts[2]:
+                    self.say("  ! If pid %d on port %d is a Scouter you started by hand, stop it yourself: %s"
+                             % (pid, port, facts[2][:110]))
+        for port, pid, facts in by_hand:
             self.say("  An agent started by hand is already running on port %d (pid %d)." % (port, pid))
             if not self.ask("Stop it and hand over to the background service?", True):
                 return False
-            try:
-                os.kill(pid, signal.SIGTERM)
-                for _ in range(50):
-                    time.sleep(0.2)
-                    os.kill(pid, 0)
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if not self.stop_by_hand(pid, facts):
+                self.say("  ✗ pid %d is still running. Stop it yourself, then install again." % pid)
+                return False
             self.say("  ✓ stopped pid %d" % pid)
         return True
 
@@ -45194,10 +45333,31 @@ def _svc_ledger_label(entry):
     return ("%s %s" % (entry.get("label") or entry.get("action") or "action", ("(" + what + ")") if what else "")).strip()
 
 
-def _say_port_moved(say, was, now):
-    if was and was != now:
+def with_port(extra, port):
+    """The service's own arguments with its port written down once, so that everything reads the same one, and a later
+    change of default can't move it."""
+    out, skip = [], False
+    for a in extra:
+        if not skip and a != "--port" and not a.startswith("--port="):
+            out.append(a)
+        skip = not skip and a == "--port"
+    return out + ["--port", str(int(port))]
+
+
+def _say_port(say, was, how, now):
+    """What an install did to the console's port, if there is anything to say."""
+    if how == "unreadable":
+        say("  ! The old service file couldn't be read, so its port is unknown. The console is on port %d now." % now)
+        say("    For another one, install again with --port N.")
+    elif was and was != now:
         say("  ! The console moved from port %d to %d. Change your bookmarks and SSH tunnels, and pair the browser" % (was, now))
         say("    extension again. To go back, install again with --port %d." % was)
+    elif was and now != DEFAULT_PORT:
+        say("  • port:     %d, as before. To change it, install again with --port N." % now)
+
+
+SERVICE_PORT_UNREADABLE = ("Scouter's service file is damaged or can't be read, so its port is unknown. Name the port with "
+                           "--port N, or install again to repair it.")
 
 
 def service_install(args, argv):
@@ -45228,9 +45388,8 @@ def service_install(args, argv):
     extra, flag_secrets = service_extra_args(argv[1:])
     if args.mesh_token and args.mesh_url:
         flag_secrets.setdefault("mesh-token", args.mesh_token)   # asked for, or from the environment
-    if not any(a == "--port" or a.startswith("--port=") for a in extra):
-        extra = ["--port", str(inst.port)] + extra       # written down, so a later change of default can't move it
-    was = service_port(args.service_root)
+    extra = with_port(extra, inst.port)
+    was, how = service_port(args.service_root)
     if not inst.clear_port():
         return 1
     launcher, tcc_app = None, _svc_python_app(python, base_prefix)
@@ -45271,7 +45430,7 @@ def service_install(args, argv):
         say("  ✗ install failed: %s" % e)
         return 1
     if inst.dry:
-        _say_port_moved(say, was, inst.port)
+        _say_port(say, was, how, inst.port)
         say("  dry run under %s — privileged steps recorded, not run:" % inst.root)
         for c in inst.recorded:
             say("      " + " ".join(c))
@@ -45291,7 +45450,7 @@ def service_install(args, argv):
     say("")
     say("✓ Scouter is running as a background service (root) and starts at every boot.")
     say("  UI:      " + console_url(inst.port))
-    _say_port_moved(say, was, inst.port)
+    _say_port(say, was, how, inst.port)
     say("  Sign in: " + ("sudo scouter" if command == CONSOLE_COMMAND else "sudo python3 %s --sign-in --port %d" % (
         shlex.quote(SERVICE_DIR + "/agent.py"), inst.port)))
     code, where = console_new_code(inst.port, CONSOLE_CODE_MAX_SECS) if sys.stdout.isatty() else ("", "")
@@ -45482,6 +45641,8 @@ def main():
                           "flags given (e.g. --port, --mesh-url) are baked into the service")
     svc.add_argument("--uninstall-service", action="store_true",
                      help="stop and remove the service (data is kept unless --purge)")
+    svc.add_argument("--service-port", action="store_true",
+                     help="print the console port of the installed service, then exit")
     svc.add_argument("--service-status", action="store_true",
                      help="show whether the service is running and whether every sensor has access")
     svc.add_argument("--restart-service", action="store_true",
@@ -45797,8 +45958,14 @@ def main():
                          "Off until enabled in the GUI; set your Shodan API key there (or $SHODAN_API_KEY) "
                          "for the full host view, or use the keyless InternetDB 'Lite' mode.")
     args = ap.parse_args()
-    if args.port is None:
-        args.port = DEFAULT_PORT if args.install_service else service_port(args.service_root) or DEFAULT_PORT
+    port, how = service_port(args.service_root) if args.port is None or args.service_port else (args.port, "set")
+    if how == "unreadable" and (args.sign_in or args.service_port or args.service_status or args.restart_service):
+        sys.exit(SERVICE_PORT_UNREADABLE)            # a guess could be another program's port
+    if args.service_port:
+        print(port or "")
+        sys.exit(0 if port else 3)
+    if args.port is None:                            # an install keeps a port somebody chose, but not the old default
+        args.port = DEFAULT_PORT if not port or (args.install_service and how == "default") else port
     args.mesh_token = mesh_token_arg(args.mesh_token)
     if args.sign_in:
         sys.exit(console_sign_in_main(args.port))
@@ -45819,7 +45986,7 @@ def main():
         print("  Recorded  : %s (and reported to the mesh when it is reachable)" % BREAKGLASS_AUDIT)
         print("  End early : sudo %s %s --break-glass 0"
               % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__))))   # from any folder, also with spaces
-        code, where = console_new_code(args.port)
+        code, where = ("", SERVICE_PORT_UNREADABLE) if how == "unreadable" else console_new_code(args.port)
         print(console_code_text(code, where) if code else "  No sign-in code: %s" % where)
         sys.exit(0)
     if args.install_service or args.uninstall_service or args.service_status or args.restart_service:

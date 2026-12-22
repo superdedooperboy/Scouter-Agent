@@ -27,10 +27,11 @@ fi
 SERVICE_PLIST="/Library/LaunchDaemons/com.scouter.agent.plist"
 SERVICE_AGENT="/Library/Application Support/Scouter/agent/agent.py"
 if [ $# -eq 0 ] && [ -f "$SERVICE_PLIST" ]; then
-  # no --port in there: installed by 1.18.4 or older, which used 8787
-  PORT=$(python3 -c 'import plistlib,sys
-a=plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]
-print(a[a.index("--port")+1] if "--port" in a else 8787)' "$SERVICE_PLIST" 2>/dev/null || echo 8787)
+  # The agent reads the port from the service file, the same way every other command does.
+  if ! PORT=$(python3 agent.py --service-port); then
+    echo "  To repair it:  sudo python3 agent.py --install-service"
+    exit 1
+  fi
   if curl -fsS -m 3 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
     # With sudo: show a one-time code for signing in to the console.
     [ "$(id -u)" -eq 0 ] && exec python3 "$SERVICE_AGENT" --sign-in --port "$PORT"

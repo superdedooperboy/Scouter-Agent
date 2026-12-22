@@ -509,16 +509,59 @@ class Checker(Base):
             asked.append(url)
             if isinstance(answer[0], Exception):
                 raise answer[0]
-            return b"{}"
+            return b'{"servers": []}'
         sc = agent.MCPSupplyChain(state_file=os.path.join(self.tmp.name, "down.json"), clock=lambda: now[0], fetch=fetch)
         for step, want in ((0, 1), (60, 1), (3500, 1), (100, 2)):
             now[0] += step
             sc.refresh_targets(now[0])
             self.assertEqual(len(asked), want, step)
-        now[0], answer[0] = now[0] + 3700, b"{}"
+        now[0], answer[0] = now[0] + 3700, None
         sc.refresh_targets(now[0])
         self.assertEqual(len(asked), 2 + len(agent.SC_TRUSTED_NAMESPACES))
         self.assertEqual(sc.state["targets"]["ts"], now[0])
+
+    def test_what_was_learned_survives_a_pass_that_was_cut_short(self):
+        """Success, then no connection: nothing learned is lost, and the next try is an hour later, not a day."""
+        spaces, now, asked, answers = agent.SC_TRUSTED_NAMESPACES, [NOW], [], {}
+        down, bad = OSError("timed out"), agent.urllib.error.HTTPError("u", 500, "no", {}, None)
+
+        def servers(ns, *names):
+            return json.dumps({"servers": [{"server": {"name": ns + "/x", "packages": [
+                {"registryType": "npm", "identifier": n} for n in names]}}]}).encode()
+
+        def fetch(url, timeout=15):
+            ns = agent.urllib.parse.parse_qs(url.split("?")[1])["search"][0]
+            asked.append(ns)
+            a = answers.get(ns, b'{"servers": []}')
+            if isinstance(a, Exception):
+                raise a
+            return a
+        sc = agent.MCPSupplyChain(state_file=os.path.join(self.tmp.name, "p.json"), clock=lambda: now[0], fetch=fetch)
+        sc.state["targets"] = {"ts": NOW - 2 * agent.SC_LOOKUP_TTL, "names": {"npm": ["known-mcp"]}}     # as 1.18.4 left it
+
+        def step(seconds, asks, names, ts):
+            now[0] += seconds
+            asked.clear()
+            sc.refresh_targets(now[0])
+            self.assertEqual(len(asked), asks)
+            self.assertEqual(sc.state["targets"]["names"].get("npm") or [], names)
+            self.assertEqual(sc.state["targets"]["ts"], ts)
+        old = NOW - 2 * agent.SC_LOOKUP_TTL
+        answers[spaces[1]] = down
+        step(0, 2, ["known-mcp"], old)                                 # the first answered with an empty list
+        step(3500, 0, ["known-mcp"], old)
+        answers.update({spaces[0]: servers(spaces[0], "a1"), spaces[1]: servers(spaces[1], "b1"), spaces[2]: bad})
+        step(101, len(spaces), ["a1", "b1", "known-mcp"], old)         # one answered with an error
+        answers[spaces[2]] = b'{"error": "busy"}'
+        step(3601, len(spaces), ["a1", "b1", "known-mcp"], old)        # or with something that isn't a list
+        answers.update({spaces[0]: servers(spaces[0], "a2"), spaces[2]: b'{"servers": null}'})
+        step(3601, len(spaces), ["a2", "b1"], NOW + 10803)             # complete: what is gone is gone
+        step(3601, 0, ["a2", "b1"], NOW + 10803)                       # then once a day
+        answers.update({spaces[0]: servers(spaces[0], "a3"), spaces[1]: down})
+        step(agent.SC_LOOKUP_TTL, 2, ["a3", "b1"], NOW + 10803)        # kept for each publisher
+        with mock.patch.object(sc, "fetch", side_effect=AssertionError("asked again")):
+            sc.refresh_targets(now[0] + 60)
+        self.assertIn("b1", sc.targets()["npm"])
 
     def test_one_failing_name_does_not_stop_the_others(self):
         asked = []

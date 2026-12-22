@@ -14,11 +14,16 @@ Scouter's console was on port 8787. The ARTEX attack framework puts its own cons
 longer said which of the two was running. The new default is 28787.
 
 - **New installs, and agents you start by hand,** use 28787.
-- **An installed service stays on its port** when it is updated from a managing server. It moves when you run the
-  installer again, and the installer says so: Change your bookmarks and SSH tunnels, and pair the browser extension
-  again. To stay where you are, add `--port 8787`.
+- **An installed service stays on its port** when it is updated from a managing server. If it is on 8787 because that was
+  the default, running the installer again moves it, and the installer says so: Change your bookmarks and SSH tunnels, and
+  pair the browser extension again. To stay where you are, add `--port 8787`.
+- **A port you chose is kept** when you install again without `--port`. Before, the console went back to the default.
 - **Commands find the service themselves.** `--sign-in`, `--service-status` and the others use the installed service's
-  port, so `--port` is only needed for an agent you started on another one.
+  port, so `--port` is only needed for an agent you started on another one. `--service-port` prints it. If the service
+  file is damaged, they say so instead of trying a port.
+- **The installer only stops an agent it has recognized.** It used to offer to stop any program on its port with `agent.py`
+  in its command line. Now the agent has to answer on its private socket. An agent older than 1.18.2 that you started by
+  hand doesn't, so the installer asks you to stop it yourself.
 
 ### Detections for ARTEX and the AI platforms it attacks (both agents)
 
@@ -42,7 +47,7 @@ From VulnCheck's "Hunting for ARTEX" (December 2026).
 
 - **The console froze on a computer that can't reach the internet (both agents):** The MCP supply-chain check waited for one
   lookup after another, and every page waited with it. Pages no longer wait for it. After a failed connection it tries
-  again an hour later instead of at every scan.
+  again an hour later instead of at every scan, and keeps what it had learned about each publisher.
 - **A rule that a crafted command could slow down (macOS):** The compile-from-a-temp-folder rule took minutes on a command
   line made of tens of thousands of blank lines, and the scan waited for it. It matches the same commands as before.
 

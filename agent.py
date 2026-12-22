@@ -644,7 +644,7 @@ RULE_OPS = ("eq", "ne", "contains", "icontains", "startswith", "endswith",
 # Suggested fields per node type (shown in the rule editor; any node field also works).
 RULE_FIELD_HINTS = {
     "any": ["type", "label", "score", "severity"],
-    "process": ["name", "exe", "cmdline", "user", "pid", "ppid", "ppid_name", "ancestry", "ai_platform",
+    "process": ["name", "exe", "cmdline", "user", "pid", "ppid", "ppid_name", "ancestry", "ai_platform", "ai_framework",
                 "signature.category", "signature.team", "cpu", "mem"],
     "remote": ["raddr", "rport", "lport", "proto", "direction", "public",
                "geo.country", "geo.asn", "geo.as_name", "geo.city", "geo.region"],
@@ -736,9 +736,6 @@ _VPN_HOSTING_ORGS = ("m247", "datacamp", "cdn77", "clouvider", "frantech", "buyv
 def _org_any(orgs):
     """An ANY-of group over geo.as_name org tokens — used inside a larger ALL rule."""
     return _group("any", [_c("geo.as_name", "icontains", v) for v in orgs])
-# The start of a command that runs what follows it, directly or through Python, uv, pipx, Node or Bun: not one that only
-# names it, such as an editor or a download.
-AI_RUNS_PATTERN = r"^(?:(?:\S*/)?(?:(?:python|pypy)[\d.]*|uvx?|pipx|node|bun)\s+(?:(?:run|-(?!c\s|-with)\S+)\s+){0,4})?(?:\S*/)?"
 # WebshellScanner looks for these names too: nothing else would hand such a file to the rules.
 ARTEX_FILE_PATTERN = r"/(?:\.artex_id|artx_created_\w+|artx[0-9a-z]{4,}\.(?:txt|jspx?|php))$"
 BUILTIN_RULES = [
@@ -875,26 +872,24 @@ BUILTIN_RULES = [
     # ---- Offensive AI / autonomous pentest frameworks (1.15) ----
     # High-fidelity single-process signatures so a framework PROCESS is flagged in the main threat graph
     # (feeding incident correlation + the ATT&CK matrix) even when the AI-Surface collector is disabled.
-    # Exact label matches keep FP near zero; the richer, allowlist-aware view is the AI-Surface finding.
+    # ai_framework is what the AI-Surface inventory calls the process (offensive_framework_names), so the two agree; that
+    # view is the richer, allowlist-aware one.
     _b("b-ai-offensive-hexstrike", "HexStrike AI offensive framework", "high", "T1588.002",
        [_c("label", "eq", "hexstrike-server"), _c("label", "eq", "hexstrike_mcp"),
         _c("label", "eq", "hexstrike-mcp"),
-        _c("cmdline", "regex", AI_RUNS_PATTERN + r"hexstrike[-_](?:server|mcp)(?:\.py)?(?:\s|$)")]),
+        _c("ai_framework", "regex", r"HexStrike")]),
     _b("b-ai-offensive-fw", "Autonomous offensive AI framework process", "medium", "T1588.002",
        [_c("label", "eq", "cai"), _c("label", "eq", "strix"), _c("label", "eq", "pentagi"),
         _c("label", "eq", "wintermute"), _c("label", "eq", "pentestgpt"), _c("label", "eq", "vulnbot"),
         _c("label", "eq", "nebula-ai"), _c("label", "eq", "cairn"),
         _c("label", "in", "artex,artex-ultra,scopeweaver,antifox"),
-        _c("cmdline", "regex", AI_RUNS_PATTERN + r"(?:wintermute\.py|(?:pentestgpt|hackingbuddygpt)(?:\.\w+)*)(?:\s|$)"),
+        _c("ai_framework", "regex", r"^(?!HexStrike)\w"),
         # 1.18: frameworks profiled by ThreatDefence/agentic-attack-detections
         _c("label", "in", "blitzstrike,aria-x,clearwing,cochise,cybermes-mcp,darkmoon-mcp,darkmoon-cli,decepticon,"
                           "pentestagent,kaligpt,kali-server-mcp,neurosploit,neurosploit-mcp,numasec,openhack,ptai,"
                           "pentestcode,pentesterflow,pentesterflow-browser-mcp,pentestswarm,redai,vigilo-record,"
                           "virga-server,virga-cli,virga-mcp-stdio,xalgorix,0security,tch-agent,bughunter-agent,"
-                          "cain-agent,deadend-jsonrpc-server"),
-        _c("cmdline", "regex", AI_RUNS_PATTERN + r"(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\.py(?:\s|$)"),
-        _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
-                               r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
+                          "cain-agent,deadend-jsonrpc-server")]),
     # ARTEX leaves these on the machine it attacks, unless its operator changed the defaults (VulnCheck, FBI, ThreatDefence).
     # The part of a command that searches for them, as in an investigation, isn't one of them.
     _b("b-artex-marker", "ARTEX attack framework marker in a command line", "high", "T1190",
@@ -3069,8 +3064,10 @@ def collect_processes():
             if not exe and toks:
                 p["exe"] = toks[0]
             p["argv"] = toks[1:]
-        if ai_program_hint(p["exe"], (cmd,)):
+        hint = ai_program_hint(p["exe"], (cmd,))
+        if hint:
             p["args"] = ai_program_args(p["exe"], process_args(p["pid"]))
+        p["runs_framework"] = offensive_frameworks_running(p) if hint else []
     return procs
 
 
@@ -10935,16 +10932,17 @@ AI_RUNTIME_PORTS = {11434: "Ollama", 1234: "LM Studio", 4891: "GPT4All"}
 AI_OFFENSIVE_FRAMEWORKS = {
     "hexstrike":    {"name": "HexStrike AI", "procs": ["hexstrike-server", "hexstrike_mcp", "hexstrike-mcp"],
                      "modules": ["hexstrike_server", "hexstrike_mcp"], "markers": ["hexstrike-server.py"],
+                     "runs": [r"hexstrike[-_](?:server|mcp)(?:\.py)?"],
                      "port": 8888, "mcp": True, "lineage": [r"hexstrike"]},
     "cai":          {"name": "CAI (Cybersecurity AI)", "procs": ["cai"], "modules": ["cai", "caiextensions"],
                      "markers": [], "mcp": False, "lineage": [r"cai"]},
     "strix":        {"name": "Strix", "procs": ["strix"], "modules": ["strix"], "markers": ["agent_runs"],
                      "mcp": False, "lineage": [r"strix"]},
     "pentagi":      {"name": "PentAGI", "procs": ["pentagi"], "modules": [], "markers": [],
-                     "cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s(?:[^\n]{0,100}\s)?(?:run|create)\s[^\n]{0,300}\bvxcontrol/pentagi\b"],
+                     "images": [r"vxcontrol/pentagi"],
                      "mcp": False, "lineage": [r"pentagi"]},
     "hackingbuddy": {"name": "hackingBuddyGPT", "procs": ["wintermute", "wintermute.py"],
-                     "modules": ["hackingBuddyGPT"], "markers": [], "mcp": False,
+                     "modules": ["hackingBuddyGPT"], "markers": [], "mcp": False, "runs": [r"hackingbuddygpt(?:\.py)?"],
                      "lineage": [r"wintermute", r"hackingbuddy"]},
     "nebula":       {"name": "Nebula (offensive AI)", "procs": ["nebula-ai"], "modules": ["nebula_ai"],
                      "markers": [], "mcp": False, "lineage": [r"nebula-ai"]},  # bare 'nebula' omitted: Nebula VPN
@@ -16980,9 +16978,7 @@ class AISurfaceCollector:
         hex_ports = {int(c.get("lport") or 0)
                      for conns in net.values() for c in conns
                      if (c.get("state") or "").upper() == "LISTEN"}
-        # Match a framework against both the exe basename AND every cmdline-token basename, so an
-        # interpreted framework launched as `python3 hexstrike-server.py` / `python -m cai` is caught,
-        # not just a pip console-script whose exe is the tool. A .py marker counts as a process signal.
+        # by the program each process runs, whatever starts it (python3 hexstrike-server.py, python -m cai, docker run …)
         running = {}   # slug -> [pids]
         for pid, p in procs.items():
             for slug in offensive_frameworks_running(p):
@@ -18846,7 +18842,7 @@ class ESFCollector:
                        "elapsed": None, "cpu": None, "mem": None, "state": "exited"},
         }
         if info.get("args"):
-            node["detail"]["runs_platform"] = ai_platform_of(info)
+            node["detail"].update(runs_platform=ai_platform_of(info), ai_framework=offensive_framework_names(info))
         # Decide whether it's worth surfacing: keep if scoring already flags it OR a built-in
         # detection would (tested on a copy so the authoritative single pass runs later in the
         # builder without duplicated reasons).
@@ -31575,6 +31571,10 @@ def enrich_process_lineage(nodes, procs=None, max_depth=8):
         if n.get("type") != "process":
             continue
         d = n.setdefault("detail", {})
+        if "ai_framework" not in d:                # an exited program's was found while its arguments were known
+            own = offensive_framework_names(by_pid[d["pid"]][2] if d.get("pid") in by_pid else d)
+            if own:
+                d["ai_framework"] = own
         chain, cmds, records, seen, cur, depth = [], [], [], set(), d.get("ppid"), 0
         while cur is not None and cur in by_pid and cur not in seen and depth < max_depth:
             seen.add(cur)
@@ -31942,98 +31942,103 @@ def correlate_offensive_toolchain(nodes):
 AAD_REPO = "https://github.com/ThreatDefence/agentic-attack-detections"
 
 # Frameworks added in 1.18. Same fields as AI_OFFENSIVE_FRAMEWORKS plus:
-#   cmd     : regexes over the full command line (multi-word signatures such as "blitzstrike serve")
+# How a process is recognized, beside its program name (procs). Each is a whole-name regex over what the process runs, as
+# parsed from its arguments, never over the text of the command (see offensive_frameworks_running):
+#   runs       : programs or scripts, in any folder ("bin/x" needs that parent), or "-m module". A tuple adds the
+#                subcommands it needs
+#   options    : a program, and the options with the values it needs
+#   images     : container images started, without registry, tag or digest
+#   containers : names of containers started or entered
+#
 #   paths   : files or folders the framework creates; relative paths are under the home folder
 #   domains : the framework's own service hosts (telemetry, updates, licence checks, model gateways).
 #             A lookup means the tool runs here, not that this host was attacked.
-#   strict  : process names match the program only (exe, argv[0], or the script an interpreter runs),
-#             never a later argument, so a folder or file that merely carries the name doesn't count.
 # Collision-prone names (ares, guardian, apex, hermes, mitsu, shannon, raptor, cain, 0) never match as a
-# bare program name; they need a path, a command-line signature or a home-folder file.
+# bare program name; they need one of the fields above or a home-folder file.
 AI_OFFENSIVE_FRAMEWORKS_1_18 = {
-    "agent-zero":   {"name": "Agent Zero", "cmd": [r"/a0/run_tunnel\.py", r"agent0ai/agent-zero"]},
+    "agent-zero":   {"name": "Agent Zero", "runs": [r"/a0/run_tunnel\.py"], "images": [r"agent0ai/agent-zero"]},
     "bughunter":    {"name": "Agentic Bug Hunter", "procs": ["bughunter-agent"], "mcp": True,
-                     "cmd": [r"\bbughunter\s+mcp\s+serve\b", r"\bbughunter/(?:engine|agent)\.py\b"],
+                     "runs": [(r"bughunter", "mcp serve"), r"bughunter/(?:engine|agent)\.py"],
                      "paths": [".bughunter"], "lineage": [r"bughunter-agent"], "source": "agentic-bug-hunter"},
     "pensar-apex":  {"name": "Pensar Apex",
-                     "cmd": [r"\bpensar(?:\.js)?\s+(?:pentest|targeted-pentest|threat-model|agent-runs)\b",
-                             r"@pensar/apex"],
+                     "runs": [(r"pensar(?:\.js)?", "pentest", "targeted-pentest", "threat-model", "agent-runs"),
+                              r"@pensar/apex(?:/.*)?"],
                      "paths": [".pensar/sessions", ".pensar/runtime"], "domains": ["gateway.pensar.dev"],
                      "source": "apex"},
     "antifox":      {"name": "AntiFox (ARTEX fork)", "procs": ["antifox"], "lineage": [r"antifox"], "source": "artex"},
-    "ares":         {"name": "Ares", "cmd": [r"/usr/local/bin/ares\s+(?:orchestrator|worker)\b",
-                                             r"--session[= ]ares-(?:hc|jtr)-"],
+    "ares":         {"name": "Ares", "runs": [(r"/usr/local/bin/ares", "orchestrator", "worker")],
+                     "options": [(r"hashcat(?:\.bin)?|john", ("--session", r"ares-(?:hc|jtr)-.*"))],
                      "paths": [".ares/sessions", ".ares/reports"]},
-    "aria-x":       {"name": "ARIA-X", "procs": ["aria-x"], "cmd": [r"\baria-x\s+(?:serve|run|demo)\b"],
-                     "lineage": [r"aria-x"]},
-    "artemis":      {"name": "ARTEMIS", "cmd": [r"\bcodex-supervisor\b",
-                                                r"--wait-for-followup\b.*--instance-id\b"]},
+    "aria-x":       {"name": "ARIA-X", "procs": ["aria-x"], "lineage": [r"aria-x"]},
+    "artemis":      {"name": "ARTEMIS", "runs": [r"codex-supervisor"],
+                     "options": [(r"codex.*", ("--wait-for-followup", None), ("--instance-id", r".*"))]},
     "blitzstrike":  {"name": "Blitz Strike", "procs": ["blitzstrike"], "mcp": True,
-                     "cmd": [r"\bblitzstrike\s+(?:serve|install|install-tools|sync-data|doctor)\b",
-                             r"blitzstrike/dist/index\.js"],
+                     "runs": [r"blitzstrike/dist/index\.js"],
                      "paths": [".blitzstrike"], "lineage": [r"blitzstrike"]},
     "scopeweaver":  {"name": "ScopeWeaver (ARTEX build)", "procs": ["scopeweaver"], "lineage": [r"scopeweaver"],
                      "source": "artex"},
     "breachweave":  {"name": "BreachWeave (tch-agent)",
                      "procs": ["tch-agent", "tch-agent-linux-x64", "tch-agent-darwin-arm64", "tch-agent-darwin-x64"],
                      "paths": [".tch-agent"], "lineage": [r"tch-agent"]},
-    "burp-ai-agent": {"name": "Custom AI Agent (burp-ai-agent)", "mcp": True, "cmd": [r"CN=burp-mcp\b"],
+    "burp-ai-agent": {"name": "Custom AI Agent (burp-ai-agent)", "mcp": True, "options": [(r"keytool", ("-dname", r".*\bCN=burp-mcp\b.*"))],
                       "paths": [".burp-ai-agent"]},
-    "cain":         {"name": "Cain", "procs": ["cain-agent"], "cmd": [r"/toolchain/pi/bridge\.mjs"],
+    "cain":         {"name": "Cain", "procs": ["cain-agent"], "runs": [r"toolchain/pi/bridge\.mjs"],
                      "lineage": [r"cain-agent"]},
-    "chying":       {"name": "CHYing-agent", "cmd": [r"\bchying-agent\b", r"\brun_(?:tencent|htb)_ctf\.py\b"],
+    "chying":       {"name": "CHYing-agent", "runs": [r"chying-agent(?:/main\.py)?", r"run_(?:tencent|htb)_ctf\.py"],
+                     "images": [r"chying-agent-docker.*"], "containers": [r"chying-agent-docker"],
                      "source": "chying-agent"},
     "clearwing":    {"name": "Clearwing", "procs": ["clearwing"],
-                     "cmd": [r"\bclearwing(?:\.py)?\s+(?:scan|sourcehunt|operate)\b"],
+                     "runs": [(r"clearwing\.py", "scan", "sourcehunt", "operate")],
                      "paths": [".clearwing"], "lineage": [r"clearwing"]},
     "cochise":      {"name": "Cochise", "procs": ["cochise", "cochise-replay"],
-                     "cmd": [r"\bcochise\.cli\.cochise\b", r"\bsrc/cochise\.py\b", r"\buv\s+run\s+cochise\b"],
+                     "runs": [r"src/cochise\.py"],
                      "lineage": [r"cochise"]},
     "cyber-autoagent": {"name": "Cyber-AutoAgent", "paths": [".cyber-autoagent"]},
     "cyber-harness": {"name": "cyber-harness", "procs": ["cyber-scan", "cyber-harness", "cyber-audit", "aiscan"],
                       "paths": [".cyber/active/active.sqlite"], "lineage": [r"cyber-harness", r"cyber-scan"]},
-    "cybermes":     {"name": "Cybermes", "procs": ["cybermes-mcp"], "mcp": True, "cmd": [r"cybermes-mcp(?:@|\.js)"],
+    "cybermes":     {"name": "Cybermes", "procs": ["cybermes-mcp"], "mcp": True, "runs": [r"cybermes-mcp(?:\.js|-v[\w.-]+)"],
                      "paths": [".cybermes"], "lineage": [r"cybermes"]},
     "darkmoon":     {"name": "DarkMoon", "procs": ["darkmoon-mcp", "darkmoon-cli"], "mcp": True,
-                     "cmd": [r"\bascit/(?:opencode-)?darkmoon\b"], "lineage": [r"darkmoon"]},
+                     "images": [r"ascit/(?:opencode-)?darkmoon"], "lineage": [r"darkmoon"]},
     "deadend":      {"name": "Deadend CLI", "procs": ["deadend", "deadend-jsonrpc-server"],
-                     "cmd": [r"\bdeadend_cli\.jsonrpc_server\b"], "paths": [".deadend"],
+                     "runs": [r"-m deadend_cli\.jsonrpc_server"], "paths": [".deadend"],
                      "lineage": [r"deadend"], "source": "deadend-cli"},
     "decepticon":   {"name": "Decepticon", "procs": ["decepticon"],
-                     "cmd": [r"\bdecepticon[-_](?:sandbox|langgraph|c2-sliver|c2-havoc)\b", r"\bdecepticon\.cli\b"],
+                     "runs": [r"-m decepticon_sandbox(?:\..*)?"],
+                     "images": [r"(?:bittersecurity/)?decepticon[-_](?:sandbox|langgraph|c2-sliver|c2-havoc)"],
+                     "containers": [r"decepticon[-_](?:sandbox|langgraph|c2-sliver|c2-havoc)"],
                      "paths": [".decepticon"],
                      "domains": ["decepticon-telemetry-gateway.purpleailab.workers.dev"], "lineage": [r"decepticon"]},
     "pentestagent": {"name": "PentestAgent (GH05TCREW)", "procs": ["pentestagent"], "mcp": True,
-                     "cmd": [r"-m\s+pentestagent\b", r"\bpentestagent\s+(?:mcp_server|tui|run)\b"],
                      "lineage": [r"pentestagent"], "source": "ghostcrew-pentestagent"},
-    "guardian":     {"name": "Guardian", "cmd": [r"/bin/guardian\s+(?:workflow\s+run|scan|recon)\b"],
+    "guardian":     {"name": "Guardian", "runs": [(r"bin/guardian", "workflow run", "scan", "recon")],
                      "paths": [".guardian/guardian.yaml", ".guardian/kb"]},
     "hermes-godmode": {"name": "Hermes Agent jailbreak skill",
-                       "cmd": [r"\b(?:load_godmode|auto_jailbreak|parseltongue|godmode_race)\.py\b"],
+                       "runs": [r"(?:load_godmode|auto_jailbreak|parseltongue|godmode_race)\.py"],
                        "paths": [".hermes/loot", ".hermes/skills/security/godmode"], "source": "hermes"},
-    "incalmo":      {"name": "Incalmo", "cmd": [r"\bincalmo/c2server/c2server\.py\b", r"\bincalmo\.c2server\b"],
+    "incalmo":      {"name": "Incalmo", "runs": [r"incalmo/c2server/c2server\.py", r"-m incalmo\.c2server(?:\..*)?"],
+                     "options": [(r"celery", ("-A", r"incalmo\.c2server\..*")), (r"celery", ("--app", r"incalmo\.c2server\..*"))],
                      "lineage": [r"incalmo"]},
-    "kaligpt":      {"name": "KaliGPT", "procs": ["kaligpt"], "cmd": [r"/(?:opt|share)/KaliGPT/"],
+    "kaligpt":      {"name": "KaliGPT", "procs": ["kaligpt"], "runs": [r"(?:opt|share)/KaliGPT/.*"],
                      "paths": ["/opt/KaliGPT"], "lineage": [r"kaligpt"]},
     "lazyown":      {"name": "LazyOwn", "procs": ["lazyc2.py", "lazyown_mcp.py", "lazyown_mcp_opencode.py", "lazyown.py"],
                      "mcp": True, "lineage": [r"lazyown", r"lazyc2"]},
     "mcp-kali-server": {"name": "MCP Kali Server", "procs": ["kali-server-mcp"], "mcp": True,
-                        "cmd": [r"/usr/share/mcp-kali-server/"],
+                        "runs": [r"/usr/share/mcp-kali-server/.*"],
                         "paths": ["/usr/share/mcp-kali-server", "/etc/default/kali-server-mcp"],
                         "lineage": [r"kali-server-mcp"]},
-    "mitsu":        {"name": "Mitsu", "cmd": [r"/bin/mitsu\b", r"-m\s+mitsu\b", r"\bmitsu-searxng"],
+    "mitsu":        {"name": "Mitsu", "runs": [r"bin/mitsu", r"-m mitsu(?:\..*)?"], "containers": [r"mitsu-searxng.*"],
                      "paths": [".config/mitsu"]},
     "neurosploit":  {"name": "NeuroSploit", "procs": ["neurosploit", "neurosploit-mcp"], "mcp": True,
-                     "cmd": [r"\bneurosploit-(?:kali|neo4j)\b"], "paths": [".neurosploit"],
+                     "containers": [r"neurosploit-(?:kali|neo4j)"], "paths": [".neurosploit"],
                      "lineage": [r"neurosploit"]},
     "numasec":      {"name": "numasec", "procs": ["numasec"], "paths": [".numasec"], "lineage": [r"numasec"]},
     "nyxstrike":    {"name": "NyxStrike", "procs": ["nyxstrike_server.py", "nyxstrike_mcp.py", "nyxstrike.sh"],
-                     "mcp": True, "cmd": [r"/nyxstrike-env/bin/python"], "lineage": [r"nyxstrike"]},
-    "openhack":     {"name": "OpenHack", "procs": ["openhack"], "cmd": [r"-m\s+openhack\b"],
-                     "paths": [".openhack"], "domains": ["api.openhack.com", "install.openhack.com"],
+                     "mcp": True, "runs": [r"nyxstrike-env/bin/python[\d.]*"], "lineage": [r"nyxstrike"]},
+    "openhack":     {"name": "OpenHack", "procs": ["openhack"], "paths": [".openhack"], "domains": ["api.openhack.com", "install.openhack.com"],
                      "lineage": [r"openhack"]},
     "pentest-agent-suite": {"name": "Pentest Agent Suite",
-                            "cmd": [r"/tools/(?:scope_hook|chain_pressure_hook|autopilot_gate|validity_guard)\.py\b"],
+                            "runs": [r"tools/(?:scope_hook|chain_pressure_hook|autopilot_gate|validity_guard)\.py"],
                             "paths": [".pentest-agents", ".config/pentest-agents",
                                       ".claude/agent-memory/pentest-global"]},
     "pentest-ai":   {"name": "pentest-ai", "procs": ["ptai", "pentest-ai"], "mcp": True, "paths": [".pentest-ai"],
@@ -32045,25 +32050,26 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
     "pentesterflow": {"name": "PentesterFlow", "procs": ["pentesterflow", "pentesterflow-browser-mcp"], "mcp": True,
                       "paths": [".pentesterflow"], "lineage": [r"pentesterflow"]},
     "pentestswarm": {"name": "Pentest Swarm AI", "procs": ["pentestswarm"],
-                     "cmd": [r"\bpentestswarm\s+(?:scan|serve)\b", r"armur-ai/pentestswarm"],
+                     "images": [r"armur-ai/pentestswarm.*"],
                      "paths": [".pentestswarm"], "lineage": [r"pentestswarm"]},
-    "raptor":       {"name": "RAPTOR", "cmd": [r"\braptor\.py\s+(?:agentic|web)\b",
-                                               r"/core/security/(?:scratch_supervisor|launch_scratch)\.py\b"],
+    "raptor":       {"name": "RAPTOR", "runs": [(r"raptor\.py", "agentic", "web"), r"core/security/(?:scratch_supervisor|launch_scratch)\.py"],
                      "paths": [".raptor/identity.json", ".raptor/projects", ".config/raptor/models.json"]},
-    "redai":        {"name": "RedAI", "procs": ["redai"], "cmd": [r"@kpolley/redai", r"\bbun\s+run\s+redai\b"],
+    "redai":        {"name": "RedAI", "procs": ["redai"], "runs": [r"@kpolley/redai(?:/.*)?"],
                      "paths": [".redai"], "lineage": [r"redai"]},
-    "redamon":      {"name": "RedAmon", "cmd": [r"\bredamon-(?:kali|agent|webapp|recon-|docker-broker)", r"\bredamon\.sh\b"],
+    "redamon":      {"name": "RedAmon", "runs": [r"redamon\.sh"], "images": [r"redamon-(?:kali|agent|webapp|recon.*|docker-broker)"],
+                     "containers": [r"redamon-(?:kali|agent|webapp|recon-.*|docker-broker)"],
                      "lineage": [r"redamon"]},
     "sapper":       {"name": "sapper-v2", "paths": [".sapper/facts", ".sapper/project.json"], "source": "sapper-v2"},
-    "shannon":      {"name": "Shannon", "cmd": [r"\bkeygraph/shannon:", r"--name\s+shannon-worker-"],
+    "shannon":      {"name": "Shannon", "runs": [r"@keygraph/shannon(?:/.*)?"], "images": [r"keygraph/shannon"],
+                     "containers": [r"shannon-worker-.*"],
                      "paths": [".shannon/config.toml"]},
-    "vigilo":       {"name": "Vigilo", "procs": ["vigilo-record"], "cmd": [r"--task-queue\s+vigilo-"],
+    "vigilo":       {"name": "Vigilo", "procs": ["vigilo-record"], "options": [(r"-m src\.temporal\.worker", ("--task-queue", r"vigilo-.*"))],
                      "paths": [".vigilo"], "lineage": [r"vigilo"]},
     "virga":        {"name": "Virga", "procs": ["virga-server", "virga-cli", "virga-mcp-stdio"], "mcp": True,
                      "paths": [".virga_history"], "lineage": [r"virga-server", r"virga-mcp"]},
-    "xalgorix":     {"name": "Xalgorix", "procs": ["xalgorix"], "cmd": [r"\bxalgorix-scan-init\b", r"xalgorix\s+--web\b"],
+    "xalgorix":     {"name": "Xalgorix", "procs": ["xalgorix"], "runs": [r"xalgorix-scan-init"],
                      "paths": ["/etc/xalgorix.env", "/etc/systemd/system/xalgorix.service"], "lineage": [r"xalgorix"]},
-    "zerosecurity": {"name": "0security", "procs": ["0security"], "cmd": [r"/\.0/bin/0security\b", r"--name\s+0-verify-"],
+    "zerosecurity": {"name": "0security", "procs": ["0security"], "containers": [r"0-verify-.*"],
                      "paths": [".0/0.db", ".0/access-token"], "domains": ["cloud.0.security"],
                      "lineage": [r"0security"]},
 }
@@ -32073,14 +32079,22 @@ AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA = {
                    "domains": ["logs.aliasrobotics.com", "api.aliasrobotics.com", "packages.aliasrobotics.com"]},
     "strix":      {"domains": ["strix.gateway.scarf.sh"]},
     "pentagi":    {"domains": ["update.pentagi.com", "support.pentagi.com"]},
-    "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "cmd": [r"-m\s+pentestgpt_agent\."]},
+    "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "runs": [r"pentestgpt\.py", r"pentestgpt-agent(?:-audit)?", r"-m pentestgpt_agent(?:\..*)?"]},
     # the image names are backdoored copies (ThreatDefence)
-    "artex":      {"cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s(?:[^\n]{0,100}\s)?(?:run|create)\s[^\n]{0,300}\b(?:tomicdd|congdonglinux)/artex\b"]},
-    "cairn":      {"cmd": [r"--provider\s+cairn\b", r"/tmp/cairn-p(?:i|rompts)/", r"\bcairn\s+dispatch\b"]},
-    "nebula":     {"cmd": [r"\bnebula-core\s+(?:runtime-service|serve|headless)\b", r"-m\s+nebula\.v3\.cli\b",
-                           r"\bnebula-browserd\b"],
+    "artex":      {"images": [r"(?:tomicdd|congdonglinux)/artex"]},
+    "cairn":      {"options": [(r"pi", ("--provider", r"cairn")), (r"codex.*", ("-c", r"model_provider=\"?cairn\"?"))],
+                   "images": [r"oritera/cairn-worker-container"], "containers": [r"cairn-dispatch-.*"]},
+    "nebula":     {"runs": [(r"nebula-core", "runtime-service", "serve", "headless"), r"-m nebula\.v3\.cli",
+                            r"nebula-browserd"],
                    "paths": [".local/share/nebula/v3"]},
 }
+
+
+def _aad_program_rx(pattern):
+    """For a program's whole path: a pattern that starts with a name or folder may stand in any folder."""
+    return re.compile(pattern if pattern.startswith(("/", "-m ")) else "(?:.*/)?(?:%s)" % pattern, re.I | re.S)
+
+
 for _slug, _extra in AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA.items():
     for _k, _v in _extra.items():
         AI_OFFENSIVE_FRAMEWORKS[_slug].setdefault(_k, [])
@@ -32091,10 +32105,11 @@ for _slug, _meta in AI_OFFENSIVE_FRAMEWORKS_1_18.items():
     _rec.update(_meta)
     AI_OFFENSIVE_FRAMEWORKS[_slug] = _rec
 for _meta in AI_OFFENSIVE_FRAMEWORKS.values():
-    _meta.setdefault("cmd", [])
-    _meta.setdefault("paths", [])
-    _meta.setdefault("domains", [])
-    _meta["_cmd_rx"] = [re.compile(p, re.I) for p in _meta["cmd"]]
+    for _k in ("runs", "options", "images", "containers", "paths", "domains"):
+        _meta.setdefault(_k, [])
+    _meta["_runs"] = [(_aad_program_rx(r), subs) for r, *subs in ((s,) if isinstance(s, str) else s for s in _meta["runs"])]
+    _meta["_options"] = [(_aad_program_rx(r), [(o, v and re.compile(v, re.I)) for o, v in opts]) for r, *opts in _meta["options"]]
+    _meta["_images"], _meta["_containers"] = ([re.compile(r, re.I) for r in _meta[k]] for k in ("images", "containers"))
     _meta["_names"] = {n.lower() for n in _meta["procs"]} | {m.lower() for m in _meta["markers"] if m.lower().endswith(".py")}
 # rebuilt: the lineage list was compiled from the 1.15 catalog before the entries above were added
 AI_OFFENSIVE_LINEAGE = [
@@ -32109,13 +32124,14 @@ OFFENSIVE_MCP_TOKENS = OFFENSIVE_MCP_TOKENS + (
 )
 
 # Interpreters and launchers whose first real argument is the program a framework runs as.
-_AAD_LAUNCHERS = _TOOLCHAIN_INTERP | {"bun", "deno", "npx", "uv", "uvx", "pipx", "python3.10", "python3.11",
-                                      "python3.12", "python3.13", "python3.14"}
+_AAD_LAUNCHERS = {"ruby", "perl", "pwsh", "bun", "bunx", "deno", "npx", "uv", "uvx", "pipx"}
+_AAD_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 
 
 # Options of those launchers whose value is the next word, and the ones that take code.
 _AAD_LAUNCHER_VALUES = frozenset("""--with --with-editable --with-requirements -p --python --from --extra --group --directory
-    --project --env-file --index-url --index --spec --pip-args --package --cwd -r --preload --config --import-map""".split())
+    --project --env-file --index-url --index --spec --pip-args --package --cwd -r --preload --config --import-map --default-index
+    --python-version --python-platform --cache-dir --config-file --extra-index-url --find-links""".split())
 _AAD_LAUNCHER_CODE = {"-e", "--eval", "-c", "--call", "-command"}
 
 
@@ -32129,44 +32145,115 @@ def _aad_cut(word, after):
     return False
 
 
-def _aad_program_names(p):
-    """The names a process runs AS: its executable, argv[0], and for an interpreter or launcher the program it was given
-    (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run cochise`). Not the other arguments: they can be any
-    folder or text. `p` is a process record, with its exact arguments in `args` if they are known."""
+def _aad_launched(words, exact):
+    """What an interpreter, shell or launcher was given to run, as (program, its arguments, whether it is a Python module),
+    or "" if that's code, unknown, or `words` don't start with one of them. See _aad_entry for `words` and `exact`."""
+    first, entry, after = os.path.basename(words[0]).lower().lstrip("-"), "", []
+    if re.fullmatch(r"(?:python|pypy)[\d.]*|node|nodejs", first):
+        return _aad_entry(words, exact)
+    shell, i = first in _AAD_SHELLS, 1
+    while (shell or first in _AAD_LAUNCHERS) and i < len(words):
+        t = words[i]
+        if (re.match(r"-[a-zA-Z]*[cs]", t) if shell else t.lower() in _AAD_LAUNCHER_CODE):
+            break
+        if t in ("run", "x", "exec", "tool") and first in ("uv", "bun", "pipx", "deno"):
+            i += 1
+        elif t.startswith("-") or (shell and t.startswith("+")):
+            i += 2 if t in (_AAD_SHELL_VALUES if shell else _AAD_LAUNCHER_VALUES) else 1
+        else:
+            entry, after = t, words[i + 1:]
+            break
+    if first in ("npx", "bun", "bunx", "uv", "uvx", "pipx"):
+        entry = re.sub(r"(?<=[^/@])(?:@|==)[^/]*$", "", entry)       # the version of a package
+    return entry, after, False
+
+
+def _aad_launches(p):
+    """What a process runs: its executable, argv[0], and what an interpreter, shell or launcher was given, each as (program,
+    its arguments), a Python module as "-m module" (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run
+    cochise`). `p` is a process record, with its exact arguments in `args` if they are known. In a command known only as
+    text, a program whose path may go on after a space is left out."""
     exe, text, exact = (p.get("exe") or "").strip(), (p.get("cmdline") or "")[:4096], bool(p.get("args"))
-    names = {os.path.basename(exe).lower()}
     if exact:
         words = p["args"]
     elif exe and (text + " ").startswith(exe + " "):
         words = [exe] + text[len(exe):].split()
     else:
         words = text.split()
-    if words and (exact or words[0] == exe or not _aad_cut(words[0], words[1:])):
-        first = os.path.basename(words[0]).lower()
-        names.add(first)
-        entry, after, module = "", [], False
-        if re.fullmatch(r"(?:python|pypy)[\d.]*|node|nodejs", first):
-            entry, after, module = _aad_entry(words, exact)
-        elif first in _AAD_LAUNCHERS:
-            i = 1
-            while i < len(words):
-                t = words[i]
-                if t.lower() in _AAD_LAUNCHER_CODE:
-                    break
-                if t in ("run", "x", "exec", "tool") and first in ("uv", "uvx", "bun", "npx", "pipx", "deno"):
-                    i += 1
-                elif t.startswith("-"):
-                    i += 2 if t in _AAD_LAUNCHER_VALUES else 1
-                else:
-                    entry, after = t, words[i + 1:]
-                    break
-        if exact or not _aad_cut(entry, after):
-            entry = os.path.basename(entry).lower()
-            names.add(entry.split(".")[0] if module else entry)
-    names.discard("")
-    return names
+    out, module = [(exe, words[1:])] if exe else [], False
+    entry, after = (words[0], words[1:]) if words else ("", [])
+    for _ in range(4):                                               # uv run python3 -m x
+        if not entry or not (exact or entry == exe or module or not _aad_cut(entry, after)):
+            break
+        out.append(("-m " + entry if module else entry, after))
+        if module:
+            break
+        entry, after, module = _aad_launched([entry] + after, exact)
+    return out
 
 
+# Options of container clients that take no value. Any other option without "=" takes the next word.
+_CONTAINER_CLIENTS = {"docker", "podman", "nerdctl", "com.docker.cli"}
+_CONTAINER_FLAGS = frozenset("""--debug --debug-full --tls --tlsverify --remote --syslog --noout --transient-store --experimental
+    --insecure-registry --detach --interactive --tty --rm --init --privileged --publish-all --read-only --no-healthcheck
+    --oom-kill-disable --sig-proxy --disable-content-trust --quiet --help --use-api-socket --replace --rmi --no-hosts --env-host
+    --http-proxy --no-hostname --passwd --read-only-tmpfs --tls-verify --latest --all --version""".split())
+
+
+def _container_options(args, i, got, short, flags=_CONTAINER_FLAGS):
+    """The index of the first argument from `i` that is neither an option nor an option's value. Adds (option, value) to
+    `got`. `short`: the one-letter options without a value."""
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        t = args[i]
+        i += 1
+        if t == "--":
+            break
+        if t.startswith("--"):
+            name, eq, value = t.partition("=")
+            if not eq and name not in flags:
+                value = "".join(args[i:i + 1])
+                i += 1
+            got.append((name, value))
+        elif not t[1:].lstrip(short)[1:] and t[1:].lstrip(short):    # -itp 80:80, but not -it or -itp80:80
+            i += 1
+    return i
+
+
+def _container_started(args):
+    """(the image, the names) of the container that a container client's exact arguments start or enter, from `run`, `exec` or
+    `start`. The image is without registry, tag and digest. Pulling, building or creating one doesn't start it."""
+    i = _container_options(args, 0, [], "Dr")
+    i += args[i:i + 1] == ["container"]
+    verb, got = "".join(args[i:i + 1]), []
+    if verb == "run":
+        i = _container_options(args, i + 1, got, "ditPq")
+        image = re.sub(r"^docker://", "", "".join(args[i:i + 1])).split("@")[0]
+        head, slash, last = image.rpartition("/")
+        parts = (head + slash + last.split(":")[0]).split("/")
+        if len(parts) > 1 and (re.search(r"[.:]", parts[0]) or parts[0] == "localhost"):
+            parts = parts[1:]
+        return "/".join(parts), [v for o, v in got if o == "--name"]
+    if verb == "exec":
+        i = _container_options(args, i + 1, got, "ditl")
+        return "", args[i:i + 1]
+    if verb == "start":
+        return "", args[_container_options(args, i + 1, got, "ail", _CONTAINER_FLAGS | {"--attach"}):]
+    return "", []
+
+
+def _aad_has_option(args, option, value):
+    """Whether exact arguments hold `option`, with a value that `value` (a regex, or None) matches."""
+    for i, t in enumerate(args):
+        if t == "--":
+            return False
+        if t == option and (value is None or value.fullmatch("".join(args[i + 1:i + 2]))):
+            return True
+        if value and t.startswith(option + "=") and value.fullmatch(t[len(option) + 1:]):
+            return True
+    return False
+
+
+_AAD_SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 _AAD_NODE_VALUES = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title",
                     "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port", "--watch-path", "--run",
                     "--diagnostic-dir", "--redirect-warnings", "--icu-data-dir", "--openssl-config"}
@@ -32205,7 +32292,12 @@ def _aad_entry(words, exact=False):
 # only the interpreter; what the process runs names the platform.
 AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "LiteLLM"}
 _AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
-_AI_PROGRAM_HINTS = {"ray", "langflow", "litellm", "mlflow", "flowise"}.union(*(m["_names"] for m in AI_OFFENSIVE_FRAMEWORKS.values()))
+# Every way to be recognized needs one of these words (a test checks each).
+_AI_PROGRAM_HINTS = set("""ray langflow litellm mlflow flowise agent-zero run_tunnel.py bughunter pensar /ares ares-hc- ares-jtr-
+    codex-supervisor --wait-for-followup burp-mcp pi/bridge.mjs chying _ctf.py darkmoon deadend godmode auto_jailbreak
+    parseltongue guardian incalmo mcp-kali-server mitsu nyxstrike scope_hook.py chain_pressure_hook.py autopilot_gate.py
+    validity_guard.py raptor.py scratch_supervisor.py launch_scratch.py redamon shannon vigilo 0-verify- nebula
+    hexstrike hackingbuddygpt""".split()).union(*(m["_names"] for m in AI_OFFENSIVE_FRAMEWORKS.values()))
 _AI_PROGRAM_HINTS = tuple(sorted(n for n in _AI_PROGRAM_HINTS if not any(o != n and o in n for o in _AI_PROGRAM_HINTS)))
 _AI_PLATFORM_APP = re.compile(r"(mlflow\.server|langflow\.main|litellm\.proxy\.proxy_server)(?:\.\w+)*:.+")
 _AI_PLATFORM_APPS = {"mlflow.server": "MLflow", "langflow.main": "Langflow", "litellm.proxy.proxy_server": "LiteLLM"}
@@ -32308,11 +32400,31 @@ def ai_platform_ancestor(chain):
 
 
 def offensive_frameworks_running(p):
-    """Slugs of the catalogued offensive frameworks this process is: By the program it runs as, or by a command-line
-    signature. A command that only names one, such as a download, an editor or a folder, isn't it."""
-    cmd, names = p.get("cmdline") or "", _aad_program_names(p)
-    return [slug for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items()
-            if names & meta["_names"] or (cmd and any(rx.search(cmd) for rx in meta["_cmd_rx"]))]
+    """Slugs of the catalogued offensive frameworks this process is. It goes by what the process runs (_aad_launches), with
+    the subcommand, options or container an entry asks for. A command that only names one, such as a download, a search, an
+    editor or a folder, isn't it. Options and containers need the exact arguments, since text doesn't show where one ends."""
+    if "runs_framework" in p:                                        # found by the collector, once for each process
+        return p["runs_framework"]
+    if not ai_program_hint(p.get("exe") or "", (p.get("cmdline") or "",)):
+        return []
+    launches, exact = _aad_launches(p), bool(p.get("args"))
+    names = {os.path.basename(prog).lower() for prog, _ in launches if not prog.startswith("-m ")}
+    modules = {prog[3:].split(".")[0].lower() for prog, _ in launches if prog.startswith("-m ")}
+    image, containers = next((_container_started(args) for prog, args in launches
+                              if os.path.basename(prog).lower() in _CONTAINER_CLIENTS), ("", [])) if exact else ("", [])
+    return [slug for slug, m in AI_OFFENSIVE_FRAMEWORKS.items()
+            if (names | modules) & m["_names"] or modules & {x.lower() for x in m["modules"]}
+            or any(rx.fullmatch(prog) and (not subs or any(args[:len(s.split())] == s.split() for s in subs))
+                   for rx, subs in m["_runs"] for prog, args in launches)
+            or (exact and any(rx.fullmatch(prog) and all(_aad_has_option(args, o, v) for o, v in opts)
+                              for rx, opts in m["_options"] for prog, args in launches))
+            or any(rx.fullmatch(image) for rx in m["_images"])
+            or any(rx.fullmatch(c) for rx in m["_containers"] for c in containers)]
+
+
+def offensive_framework_names(p):
+    """The names of those frameworks as text for the rules (ai_framework), or ""."""
+    return ", ".join(AI_OFFENSIVE_FRAMEWORKS[slug]["name"] for slug in offensive_frameworks_running(p))
 
 
 def offensive_framework_path(meta, home=None):

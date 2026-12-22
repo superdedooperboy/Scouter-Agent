@@ -55,7 +55,7 @@ class FrameworkCatalog(unittest.TestCase):
         fw = agent.AI_OFFENSIVE_FRAMEWORKS
         self.assertGreaterEqual(len(fw), 50)
         for slug, meta in fw.items():
-            for k in ("name", "procs", "markers", "cmd", "paths", "domains", "lineage", "_cmd_rx"):
+            for k in ("name", "procs", "markers", "runs", "options", "images", "containers", "paths", "domains", "lineage"):
                 self.assertIn(k, meta, slug)
         self.assertGreater(len(agent.AI_OFFENSIVE_LINEAGE), 30)
 
@@ -64,69 +64,226 @@ class FrameworkCatalog(unittest.TestCase):
         for slug, meta in agent.AI_OFFENSIVE_FRAMEWORKS.items():
             self.assertFalse(bare & {p.lower() for p in meta["procs"]}, slug)
 
-    def test_strict_entries_match_the_program_not_an_argument(self):
-        run = agent.offensive_frameworks_running
-        self.assertEqual(run({"exe": "/usr/bin/python3", "cmdline": "python3 /opt/n/nyxstrike_server.py -p 1"}),
-                         ["nyxstrike"])
-        self.assertEqual(run({"exe": "/usr/bin/python3", "cmdline": "python3 -m pentestagent tui"}),
-                         ["pentestagent"])
-        self.assertEqual(run({"exe": "/usr/local/bin/redai", "cmdline": "redai run"}), ["redai"])
-        self.assertEqual(run({"exe": "/usr/bin/git", "cmdline": "git clone https://example.com/redai"}), [])
-        self.assertEqual(run({"exe": "/bin/ls", "cmdline": "ls /srv/numasec"}), [])
+    # At least one command for every way an entry can be recognized: (the framework, the command)
+    RUNS = [tuple(x.strip().split(" | ")) for x in """
+        hexstrike | python3 /opt/x/hexstrike-server.py
+        hexstrike | python3 -u hexstrike-server.py --port 8888
+        hexstrike | /opt/pypy3 /o/hexstrike_server.py
+        hexstrike | /usr/bin/python3 /opt/hexstrike-ai/hexstrike_mcp.py --server http://127.0.0.1:8888
+        hexstrike | python3 -m hexstrike_server
+        cai | python3 -m cai
+        cai | python3 -X dev -Im cai.cli
+        cai | /v/bin/python /v/bin/cai
+        cai | uv run --with rich python3 -m cai
+        strix | python3.12 /home/a/.local/bin/strix --target x
+        strix | uvx --from strix-agent strix@latest
+        strix | python3 '/home/a/my tools/strix' -n
+        strix | python3 -W 'ignore:old thing' /v/bin/strix
+        strix | bash -o pipefail /usr/local/bin/strix
+        pentagi | docker run -d vxcontrol/pentagi:latest
+        pentagi | docker run --rm -it -p 80:80 -e 'A=b c' --name x ghcr.io/vxcontrol/pentagi@sha256:0a
+        hackingbuddy | python3 src/hackingBuddyGPT/cli/wintermute.py x
+        hackingbuddy | /v/bin/python3.12 /v/bin/hackingbuddygpt
+        hackingbuddy | python3 -m hackingBuddyGPT.cli.x
+        nebula | nebula-core serve
+        nebula | python3 -m nebula.v3.cli
+        nebula | nebula-browserd
+        pentestgpt | python3 -m pentestgpt.main
+        pentestgpt | python3 pentestgpt.py
+        pentestgpt | pentestgpt-agent --goal x
+        pentestgpt | python3 -m pentestgpt_agent.trial
+        vulnbot | python3 /v/bin/vulnbot
+        artex | '/srv/red team/artex' serve
+        artex | podman --log-level info container run docker.io/tomicdd/artex
+        artex | docker -H tcp://x:1 run -itp 8787:8787 --network=host congdonglinux/artex
+        cairn | uv run cairn
+        cairn | node /v/bin/pi --tools read --provider cairn --mode json -p 'x y'
+        cairn | codex exec --model m -c 'model_provider="cairn"' -- x
+        cairn | docker run -d ghcr.io/oritera/cairn-worker-container
+        cairn | docker run -d --name cairn-dispatch-x img
+        agent-zero | python3 /a0/run_tunnel.py
+        agent-zero | docker run -p 50001:80 agent0ai/agent-zero
+        bughunter | python3 /v/bin/bughunter mcp serve
+        bughunter | python3 /o/bughunter/engine.py
+        pensar-apex | node pensar.js pentest --target x
+        pensar-apex | node /l/node_modules/@pensar/apex/bin/x.js
+        pensar-apex | npx -y @pensar/apex@1.2 x
+        ares | /usr/local/bin/ares worker --id 3
+        ares | hashcat -m 13100 --session ares-hc-0a1b h.txt
+        ares | john --session=ares-jtr-0a1b h.txt
+        aria-x | /v/bin/python /v/bin/aria-x serve
+        artemis | codex-supervisor --x
+        artemis | codex exec --instance-id 3 --wait-for-followup -C /x 'do it'
+        blitzstrike | node /usr/lib/node_modules/blitzstrike/dist/index.js serve
+        blitzstrike | npx -y blitzstrike
+        burp-ai-agent | keytool -genkeypair -dname 'CN=burp-mcp, O=x' -alias a
+        cain | node /x/toolchain/pi/bridge.mjs
+        chying | python3 /opt/CHYing-agent/main.py --dashboard
+        chying | python3 run_htb_ctf.py
+        chying | docker run chying-agent-docker-tools:latest
+        chying | docker exec -i chying-agent-docker bash
+        clearwing | python3 clearwing.py scan x
+        cochise | uv run --with rich cochise
+        cochise | python3 -m cochise.cli.cochise
+        cochise | python3 src/cochise.py
+        cybermes | npx -y cybermes-mcp@latest
+        cybermes | node /x/cybermes-mcp.js
+        cybermes | /home/a/.cybermes/bin/cybermes-mcp-v1.2.0
+        darkmoon | docker run -d ascit/darkmoon:1
+        darkmoon | docker run ascit/opencode-darkmoon
+        deadend | python3 -m deadend_cli.jsonrpc_server
+        decepticon | python3 -m decepticon.cli x
+        decepticon | python3 -I -m decepticon_sandbox.web fetch x
+        decepticon | docker run ghcr.io/bittersecurity/decepticon-sandbox:1
+        decepticon | docker exec -it decepticon-c2-sliver sh
+        pentestagent | python3 -m pentestagent tui
+        guardian | python3 /v/bin/guardian workflow run x
+        hermes-godmode | python3 /s/load_godmode.py
+        incalmo | python3 incalmo/c2server/c2server.py
+        incalmo | python3 -m incalmo.c2server.x
+        incalmo | python3 /v/bin/celery -A incalmo.c2server.celery.celery_worker worker
+        incalmo | celery --app=incalmo.c2server.celery.celery_worker worker
+        kaligpt | python3 /opt/KaliGPT/OpenSearchAPI/app.py
+        lazyown | python3 lazyc2.py 0.0.0.0
+        mcp-kali-server | python3 /usr/share/mcp-kali-server/server.py
+        mitsu | python3 /v/bin/mitsu
+        mitsu | python3 -m mitsu
+        mitsu | docker run --detach --name mitsu-searxng-8080 --restart=no searxng/searxng
+        mitsu | docker start mitsu-searxng-8080
+        neurosploit | docker exec neurosploit-kali sh -lc 'nmap x'
+        nyxstrike | python3 -B /o/nyxstrike_server.py
+        nyxstrike | bash /o/nyxstrike.sh
+        nyxstrike | /o/nyxstrike-env/bin/python3 x.py
+        openhack | python3 -m openhack scan
+        pentest-agent-suite | python3 /x/tools/scope_hook.py
+        pentestswarm | docker run ghcr.io/armur-ai/pentestswarm-cli
+        raptor | python3 raptor.py agentic x
+        raptor | python3 /r/core/security/launch_scratch.py
+        redai | bun run redai
+        redai | node /l/node_modules/@kpolley/redai/cli.js
+        redamon | bash ./redamon.sh up
+        redamon | docker run redamon-recon:latest
+        redamon | docker run --name=redamon-recon-4 img
+        redamon | docker exec redamon-kali id
+        shannon | npx @keygraph/shannon start -u x
+        shannon | docker run -d --rm --name shannon-worker-1 x
+        shannon | docker run keygraph/shannon:2 x
+        vigilo | python3 -m src.temporal.worker --serve --task-queue vigilo-pipeline
+        xalgorix | xalgorix-scan-init
+        xalgorix | xalgorix --web
+        zerosecurity | /home/a/.0/bin/0security
+        zerosecurity | docker start 0-verify-1""".strip().splitlines()]
+    NAMED = """python3 '/srv/artex notes/app.py'
+        python3 '/srv/strix data.py'
+        python3 '/srv/hexstrike-server.py notes/app.py'
+        '/srv/cairn stones/bin/show' x
+        ls /home/a/cairn
+        git clone https://github.com/x/strix
+        git clone https://github.com/agent0ai/agent-zero
+        git clone https://github.com/ascit/darkmoon
+        git grep 'blitzstrike serve'
+        echo 'aria-x serve'
+        pip install hackingbuddygpt
+        python3 -m pip install hackingbuddygpt
+        pipx install strix-agent
+        python3 -c x artex
+        python3 -c hexstrike-server.py
+        python3 -W artex app.py
+        python3 app.py --name strix
+        python3 /srv/pentestgpt/web.py
+        python3 -m black hexstrike-server.py
+        uv run --with artex app.py
+        uv run --with hackingbuddygpt x.py
+        npx -p redai other
+        sh -c 'strix scan'
+        bash -lc strix
+        bash --rcfile strix x.sh
+        tar xf hexstrike_mcp.tgz hexstrike_mcp
+        node --title cai web.js
+        node --title hexstrike-server.py web.js
+        docker ps --filter name=pentagi
+        docker pull vxcontrol/pentagi
+        docker create vxcontrol/pentagi
+        docker build -t tomicdd/artex .
+        docker run --rm vxcontrol/pentagi-tools:latest
+        docker run --rm notvxcontrol/pentagi
+        docker run --rm vxcontrol/pentagi/x
+        docker run --rm alpine echo vxcontrol/pentagi
+        docker run -e IMAGE=tomicdd/artex alpine
+        docker run -e tomicdd/artex alpine
+        docker run --label tomicdd/artex alpine
+        docker run -v tomicdd/artex:/x alpine --name redamon-kali
+        docker run -e 'X=1 --name redamon-kali' alpine
+        docker run --name my-redamon-kali alpine
+        docker exec web echo redamon-kali
+        docker rm redamon-kali
+        hashcat --outfile '--session ares-hc-1' h.txt
+        john --session default ares-hc-1
+        codex exec -- --wait-for-followup --instance-id 3
+        node /v/bin/pi --provider openai cairn""".splitlines()
 
-    def test_command_line_signatures(self):
-        run = agent.offensive_frameworks_running
-        self.assertIn("blitzstrike", run({"exe": "/usr/local/bin/node",
-                                          "cmdline": "node /usr/lib/node_modules/blitzstrike/dist/index.js serve"}))
-        self.assertIn("pensar-apex", run({"exe": "/usr/local/bin/node", "cmdline": "node pensar.js pentest --target x"}))
-        self.assertIn("ares", run({"exe": "/usr/local/bin/ares", "cmdline": "/usr/local/bin/ares worker --id 3"}))
-        self.assertEqual(run({"exe": "/usr/bin/vim", "cmdline": "vim notes-about-ares.txt"}), [])
-
-    # (the framework, whether a rule sees it too, the command)
-    RUNS = (("hexstrike", 1, "python3 /opt/x/hexstrike-server.py"), ("hexstrike", 1, "python3 -u hexstrike-server.py --port 8888"),
-            ("cai", 0, "python3 -m cai"), ("cai", 0, "python3 -X dev -Im cai.cli"), ("cai", 0, "/v/bin/python /v/bin/cai"),
-            ("strix", 0, "python3.12 /home/a/.local/bin/strix --target x"), ("strix", 0, "uvx --from strix-agent strix"),
-            ("strix", 0, "python3 '/home/a/my tools/strix' -n"), ("strix", 0, "python3 -W 'ignore:old thing' /v/bin/strix"),
-            ("hackingbuddy", 1, "python3 src/hackingBuddyGPT/cli/wintermute.py x"), ("cairn", 0, "uv run cairn"),
-            ("pentestgpt", 1, "python3 -m pentestgpt.main"), ("nyxstrike", 1, "python3 -B /o/nyxstrike_server.py"),
-            ("pentagi", 0, "docker run -d vxcontrol/pentagi:latest"), ("cochise", 0, "uv run --with rich cochise"),
-            ("artex", 1, "'/srv/red team/artex' serve"),
-            ("hexstrike", 1, "/opt/pypy3 /o/hexstrike-server.py"), ("artex", 0, "podman --log-level=info container run x/tomicdd/artex"), ("redai", 0, "bun run redai"))
-    NAMED = ("python3 '/srv/artex notes/app.py'", "python3 '/srv/strix data.py'", "'/srv/cairn stones/bin/show' x", "ls /home/a/cairn",
-             "vim strix", "git clone https://github.com/x/strix", "vim pentestgpt.md", "grep cai notes", "vim hexstrike-server.py",
-             "pip install hackingbuddygpt", "python3 -c x artex", "python3 -W artex app.py", "python3 app.py --name strix",
-             "uv run --with artex app.py", "npx -p redai other", "sh -c 'strix scan'", "tar xf hexstrike_mcp.tgz hexstrike_mcp",
-             "python3 /srv/pentestgpt/web.py", "less lazyc2.py", "node --title cai web.js", "git diff -- nyxstrike_mcp.py",
-             "docker ps --filter name=pentagi", "perl -e x cairn", "echo docker run vxcontrol/pentagi",
-             "docker pull vxcontrol/pentagi", "docker build -t tomicdd/artex .", "python3 -c hexstrike-server.py",
-             "uv run --with hackingbuddygpt x.py", "python3 -m pip install hackingbuddygpt")
+    def framework(self, args, exact=True):
+        """(what the inventory lists, what the alert rules report) for a process with these arguments, as a collector sees it."""
+        exe = args[0] if args[0].startswith("/") else "/usr/bin/" + args[0]
+        p = {"exe": exe, "cmdline": " ".join(args), "ppid": 0, "args": agent.ai_program_args(exe, args) if exact else None}
+        n = proc(7, os.path.basename(exe), p["cmdline"], exe=exe)
+        agent.enrich_process_lineage([n], {7: p})
+        agent.apply_node_rules(n, [r for r in agent.BUILTIN_RULES if r["id"].startswith("b-ai-offensive")])
+        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
+        with mock.patch.object(agent, "find_tool", lambda n: ""), mock.patch.object(agent, "home_dirs", lambda: []), \
+                mock.patch.object(agent, "offensive_framework_path", lambda *a: ""), mock.patch.object(agent, "_ai_project_roots", lambda: []):
+            listed = [r["slug"] for r in c._gather_offensive({7: p}, {})]
+        self.assertNotIn("args", n["detail"])
+        return listed, n["severity"]
 
     def test_a_framework_is_the_program_that_runs(self):
-        """Not one that a command names: a download, an editor, a folder, an option. With exact arguments and as text."""
-        rules = [r for r in agent.BUILTIN_RULES if r["id"].startswith("b-ai-offensive")]
-        cases = [(slug, rule, c) for slug, rule, c in self.RUNS] + [("", 0, c) for c in self.NAMED]
-        for slug, rule, cmd in cases:
-            args = shlex.split(cmd)
-            exe = args[0] if args[0].startswith("/") else "/usr/bin/" + args[0]
-            p = {"exe": exe, "cmdline": " ".join(args), "args": agent.ai_program_args(exe, args)}
-            self.assertTrue(p["args"] or not slug, cmd)
-            self.assertEqual(agent.offensive_frameworks_running(p), [slug] if slug else [], cmd)
-            # as text, a path or an option that may go on after a space is in doubt, and then it isn't one
-            doubt = " " in "".join(args[1:]) or "-X dev" in cmd
-            del p["args"]
-            self.assertEqual(agent.offensive_frameworks_running(p), [slug] if slug and not doubt else [], cmd)
-            n = proc(1, os.path.basename(exe), p["cmdline"], exe=exe)
-            agent.apply_node_rules(n, rules)
-            self.assertEqual(n["severity"] != "info", bool(rule), cmd)
+        for slug, cmd in self.RUNS:
+            self.assertEqual(self.framework(shlex.split(cmd)), ([slug], "high" if slug == "hexstrike" else "medium"), cmd)
 
-    def test_the_inventory_lists_what_runs_and_not_what_is_named(self):
-        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
-        with mock.patch.object(agent, "find_tool", lambda n: ""), mock.patch.object(agent, "offensive_framework_path", lambda *a: ""), \
-                mock.patch.object(agent, "home_dirs", lambda: []), mock.patch.object(agent, "_ai_project_roots", lambda: []):
-            for name, args in (("Strix", ["python3", "/home/a/my tools/strix"]), ("", ["python3", "/srv/strix data/app.py"]),
-                               ("", ["git", "clone", "https://github.com/x/strix"])):
-                p = {"exe": "/usr/bin/" + args[0], "cmdline": " ".join(args), "args": agent.ai_program_args("", args)}
-                self.assertEqual([r["name"] for r in c._gather_offensive({7: p}, {})], [name] if name else [], args)
+    def test_every_signature_has_a_command_here(self):
+        """Taking away any one signature must cost one of the commands above."""
+        for slug, meta in agent.AI_OFFENSIVE_FRAMEWORKS.items():
+            for field in ("_runs", "_options", "_images", "_containers"):
+                for i in range(len(meta[field])):
+                    with mock.patch.dict(meta, {field: meta[field][:i] + meta[field][i + 1:]}):
+                        self.assertTrue(any(self.framework(shlex.split(c))[0] != [s] for s, c in self.RUNS if s == slug),
+                                        (slug, field, i))
+
+    def test_not_a_program_that_only_names_one(self):
+        """A download, a search, an editor, a folder, an option's value, or what a container is given."""
+        for cmd in self.NAMED:
+            for exact in (True, False):
+                self.assertEqual(self.framework(shlex.split(cmd), exact), ([], "info"), (cmd, exact))
+        for _, cmd in self.RUNS:
+            args = shlex.split(cmd)
+            program = next((a for a in args[1:] if "/" in a and " " not in a), args[0])
+            for around in (["echo"] + args, ["git", "grep", cmd], ["vim", program], ["sh", "-c", cmd], ["man"] + args,
+                           ["python3", "/srv/%s notes/app.py" % os.path.basename(program)], ["python3", "x.py"] + args,
+                           ["git", "clone", "https://github.com/" + program.strip("/")], ["node", "--title", cmd, "web.js"],
+                           ["docker", "run", "--rm", "alpine"] + args, ["docker", "run", "-e", "X=" + cmd, "alpine"],
+                           ["docker", "run", "--label", program, "alpine"], ["docker", "pull", program]):
+                self.assertEqual(self.framework(around), ([], "info"), around)
+
+    def test_text_in_doubt_is_no_framework(self):
+        """Without the exact arguments, the end of a path, an option or its value can't be seen."""
+        for cmd, want in (("python3 -m cai", ["cai"]), ("python3 /opt/x/hexstrike-server.py -p 1", ["hexstrike"]),
+                          ("uv run cochise", ["cochise"]), ("/usr/local/bin/ares worker", ["ares"]),
+                          ("docker run vxcontrol/pentagi", []), ("john --session=ares-jtr-1 h", []),
+                          ("python3 -X dev /o/hexstrike-server.py", []), ("python3 '/home/a/my tools/strix'", [])):
+            self.assertEqual(self.framework(shlex.split(cmd), False)[0], want, cmd)
+
+    def test_an_exited_program_keeps_what_its_arguments_said(self):
+        """Its record is gone with the process, and its text is in doubt."""
+        for args, want in ((["python3", "/home/a/my tools/strix"], "Strix"), (["python3", "/srv/strix notes/app.py"], "")):
+            info = {"exe": "/usr/bin/python3", "cmdline": " ".join(args), "args": agent.ai_program_args("", args), "start": 1.0}
+            live = agent.ESFCollector() if MAC else agent.RealtimeEvents()
+            with mock.patch.object(agent, "score_process", lambda *a: (0, [])):
+                node = live._exec_node(9, info, 0.1)
+            self.assertEqual(node is not None, bool(want), args)                # kept only if a rule fires
+            if want:
+                agent.enrich_process_lineage([node], {})
+                agent.apply_node_rules(node, list(agent.BUILTIN_RULES))
+                self.assertEqual((node["severity"], node["detail"]["ai_framework"]), ("medium", want))
 
     def test_home_folder_files(self):
         home = tempfile.mkdtemp()
@@ -443,8 +600,8 @@ class Artex(unittest.TestCase):
                          ("/bin/zsh", "zsh -c echo tomicdd/artex is a bad image"),
                          ("/bin/zsh", "zsh -c # docker run tomicdd/artex would start it")):
             self.assertNotIn("artex", agent.offensive_frameworks_running({"exe": exe, "cmdline": cmd}), cmd)
-        self.assertIn("artex", agent.offensive_frameworks_running(
-            {"exe": "/usr/bin/docker", "cmdline": "docker run -d --name a -p 8787:8787 tomicdd/artex:latest"}))
+        cmd = "docker run -d --name a -p 8787:8787 tomicdd/artex:latest"
+        self.assertIn("artex", agent.offensive_frameworks_running({"exe": "/usr/bin/docker", "cmdline": cmd, "args": cmd.split()}))
 
     PLATFORMS = (("Ray", "/usr/bin/python3", "ray::JobSupervisor"),
                  ("Ray", "/venv/lib/python3.11/site-packages/ray/core/src/ray/raylet/raylet", "/venv/lib/ray/raylet --node=1"),
@@ -660,7 +817,9 @@ class BuiltinRules(unittest.TestCase):
 
     def test_framework_and_oast_rules(self):
         self.assertTrue(self.hits(proc(1, "blitzstrike", "blitzstrike serve --mcp"), "b-ai-offensive-fw"))
-        self.assertTrue(self.hits(proc(2, "python3", "python3 lazyc2.py 0.0.0.0"), "b-ai-offensive-fw"))
+        script = proc(2, "python3", "python3 lazyc2.py 0.0.0.0")
+        agent.enrich_process_lineage([script], {})
+        self.assertTrue(self.hits(script, "b-ai-offensive-fw"))
         self.assertFalse(self.hits(proc(3, "vim", "vim notes.txt"), "b-ai-offensive-fw"))
         self.assertTrue(self.hits(proc(4, "curl", "curl http://d5k2.oast.fun/x"), "b-oast-callback"))
         self.assertFalse(self.hits(proc(5, "curl", "curl https://oast.fun.example.com/"), "b-oast-callback"))

@@ -224,7 +224,8 @@ one on a monitored host as a finding in itself.
   NeuroSploit, Decepticon, LazyOwn, MCP Kali Server and many more. A framework is found by its
   program (with the subcommand or option that sets it apart, where its name is common), its container image,
   a file it leaves or, for HexStrike, its `:8888` bridge. A command that only names one, such as a download,
-  a search or an editor, doesn't count. Running or listening is high; installed only is medium (T1588.002).
+  a search or an editor, doesn't count, nor does a syntax check or a request for help. Running or listening
+  is high; installed only is medium (T1588.002).
 - **ARTEX on the receiving end:** ARTEX normally attacks from somewhere else, so two built-in rules look for what it
   leaves on a target: Its markers in a command line, and its proof files in temporary and web folders, checked every
   five minutes. Both are high. An operator can change these strings, so finding none doesn't rule ARTEX out.

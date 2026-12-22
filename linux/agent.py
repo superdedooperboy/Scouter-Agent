@@ -32499,7 +32499,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
                      "paths": [".ares/sessions", ".ares/reports"]},
     "aria-x":       {"name": "ARIA-X", "procs": ["aria-x"], "lineage": [r"aria-x"]},
     "artemis":      {"name": "ARTEMIS", "runs": [r"codex-supervisor"],
-                     "options": [(r"codex.*", ("--wait-for-followup", None), ("--instance-id", r".*"))]},
+                     "options": [(r"codex(?:[-.][\w.-]+)?", ("--wait-for-followup", None), ("--instance-id", r".*"))]},
     "blitzstrike":  {"name": "Blitz Strike", "procs": ["blitzstrike"], "mcp": True,
                      "runs": [r"blitzstrike/dist/index\.js"],
                      "paths": [".blitzstrike"], "lineage": [r"blitzstrike"]},
@@ -32513,7 +32513,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
     "cain":         {"name": "Cain", "procs": ["cain-agent"], "runs": [r"toolchain/pi/bridge\.mjs"],
                      "lineage": [r"cain-agent"]},
     "chying":       {"name": "CHYing-agent", "runs": [r"chying-agent(?:/main\.py)?", r"run_(?:tencent|htb)_ctf\.py"],
-                     "images": [r"chying-agent-docker.*"], "containers": [r"chying-agent-docker"],
+                     "images": [r"chying-agent-docker-tools"], "containers": [r"chying-agent-docker"],
                      "source": "chying-agent"},
     "clearwing":    {"name": "Clearwing", "procs": ["clearwing"],
                      "runs": [(r"clearwing\.py", "scan", "sourcehunt", "operate")],
@@ -32555,7 +32555,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
                         "runs": [r"/usr/share/mcp-kali-server/.*"],
                         "paths": ["/usr/share/mcp-kali-server", "/etc/default/kali-server-mcp"],
                         "lineage": [r"kali-server-mcp"]},
-    "mitsu":        {"name": "Mitsu", "runs": [r"bin/mitsu", r"-m mitsu(?:\..*)?"], "containers": [r"mitsu-searxng.*"],
+    "mitsu":        {"name": "Mitsu", "runs": [r"bin/mitsu", r"-m mitsu(?:\..*)?"], "containers": [r"mitsu-searxng-\d+"],
                      "paths": [".config/mitsu"]},
     "neurosploit":  {"name": "NeuroSploit", "procs": ["neurosploit", "neurosploit-mcp"], "mcp": True,
                      "containers": [r"neurosploit-(?:kali|neo4j)"], "paths": [".neurosploit"],
@@ -32578,14 +32578,16 @@ AI_OFFENSIVE_FRAMEWORKS_1_18 = {
     "pentesterflow": {"name": "PentesterFlow", "procs": ["pentesterflow", "pentesterflow-browser-mcp"], "mcp": True,
                       "paths": [".pentesterflow"], "lineage": [r"pentesterflow"]},
     "pentestswarm": {"name": "Pentest Swarm AI", "procs": ["pentestswarm"],
-                     "images": [r"armur-ai/pentestswarm.*"],
+                     "images": [r"armur-ai/pentestswarm", r"pentest-swarm-ai"],
                      "paths": [".pentestswarm"], "lineage": [r"pentestswarm"]},
     "raptor":       {"name": "RAPTOR", "runs": [(r"raptor\.py", "agentic", "web"), r"core/security/(?:scratch_supervisor|launch_scratch)\.py"],
                      "paths": [".raptor/identity.json", ".raptor/projects", ".config/raptor/models.json"]},
     "redai":        {"name": "RedAI", "procs": ["redai"], "runs": [r"@kpolley/redai(?:/.*)?"],
                      "paths": [".redai"], "lineage": [r"redai"]},
-    "redamon":      {"name": "RedAmon", "runs": [r"redamon\.sh"], "images": [r"redamon-(?:kali|agent|webapp|recon.*|docker-broker)"],
-                     "containers": [r"redamon-(?:kali|agent|webapp|recon-.*|docker-broker)"],
+    "redamon":      {"name": "RedAmon", "runs": [r"redamon\.sh"], "images": [
+        r"redamon-(?:kali|agent|webapp|recon(?:-orchestrator)?|docker-broker|vuln-scanner|github-hunter|ai-attack-surface)"],
+                     # its scans are named after the project: redamon-recon-<id>
+                     "containers": [r"redamon-(?:kali|agent|webapp|(?:partial-)?recon-[\w.-]+|docker-broker)"],
                      "lineage": [r"redamon"]},
     "sapper":       {"name": "sapper-v2", "paths": [".sapper/facts", ".sapper/project.json"], "source": "sapper-v2"},
     "shannon":      {"name": "Shannon", "runs": [r"@keygraph/shannon(?:/.*)?"], "images": [r"keygraph/shannon"],
@@ -32610,7 +32612,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA = {
     "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "runs": [r"pentestgpt\.py", r"pentestgpt-agent(?:-audit)?", r"-m pentestgpt_agent(?:\..*)?"]},
     # the image names are backdoored copies (ThreatDefence)
     "artex":      {"images": [r"(?:tomicdd|congdonglinux)/artex"]},
-    "cairn":      {"options": [(r"pi", ("--provider", r"cairn")), (r"codex.*", ("-c", r"model_provider=\"?cairn\"?"))],
+    "cairn":      {"options": [(r"pi", ("--provider", r"cairn")), (r"codex(?:[-.][\w.-]+)?", ("-c", r"model_provider=\"?cairn\"?"))],
                    "images": [r"oritera/cairn-worker-container"], "containers": [r"cairn-dispatch-.*"]},
     "nebula":     {"runs": [(r"nebula-core", "runtime-service", "serve", "headless"), r"-m nebula\.v3\.cli",
                             r"nebula-browserd"],
@@ -32651,16 +32653,44 @@ OFFENSIVE_MCP_TOKENS = OFFENSIVE_MCP_TOKENS + (
     "naabu", "katana", "dalfox", "kerbrute", "bloodyad", "evil-winrm", "searchsploit", "interactsh",
 )
 
-# Interpreters and launchers whose first real argument is the program a framework runs as.
-_AAD_LAUNCHERS = {"ruby", "perl", "pwsh", "bun", "bunx", "deno", "npx", "uv", "uvx", "pipx"}
+# Launchers whose first real argument is the program a framework runs as, each with the options whose value is the next word,
+# and the ones after which it runs no program: Help, a version, a check, or code from the command line.
+_AAD_LAUNCHERS = {
+    "ruby": ("-C -E -I -r --encoding --external-encoding --internal-encoding --disable --enable",
+             "--copyright --syntax --yydebug --dump"),
+    "perl": ("-I", ""),
+    "pwsh": ("""-executionpolicy -ep -ex -workingdirectory -wd -outputformat -of -o -inputformat -if -windowstyle -w -settingsfile
+        -settings -configurationname -config -configurationfile -custompipename""",
+             "-help -? -version -v -command -c -encodedcommand -enc -ec -e -commandwithargs -cwa"),
+    "bun": ("""-r --preload --cwd --config --env-file --port --define -d --loader -l --conditions --filter -F --install --shell
+        --external --tsconfig-override""", "-v --revision -e --eval -p --print -c"),
+    "bunx": ("-p --package", "-v --revision"),
+    "deno": ("-c --config --import-map --cert --location --seed --ext -L --log-level --lock", "-V"),
+    "npx": ("""-p --package -w --workspace --prefix --registry --cache --userconfig --loglevel --node-options --script-shell""",
+            "-v -c --call"),
+    "uv": ("""--with -w --with-editable --with-requirements -p --python --from --extra --no-extra --group --no-group --only-group
+        --directory --project --env-file --index-url -i --index --default-index --extra-index-url --find-links -f --package
+        --python-version --python-platform --cache-dir --config-file --color --allow-insecure-host --resolution --prerelease
+        --exclude-newer --link-mode -P --upgrade-package --refresh-package --reinstall-package --no-build-package
+        --no-binary-package --index-strategy --keyring-provider -C --config-setting --constraints --overrides""",
+           "-V -c --show-settings"),
+    "pipx": ("--spec --python --pip-args --index-url -i", ""),
+}
+_AAD_LAUNCHERS["uvx"] = _AAD_LAUNCHERS["uv"]
+_AAD_LAUNCHERS = {k: (frozenset(v.split()), frozenset((n + " -h --help --version").split())) for k, (v, n) in _AAD_LAUNCHERS.items()}
+# The same for one-letter options written together: perl -wc, ruby -W0c
+_AAD_LETTERS = {"perl": re.compile(r"-[afglnpsStTuUwWX0-7]*[cveEhV?].*|-[mM]O\b.*", re.S),
+                "ruby": re.compile(r"-[adlnpsSUvwW0-7]*[cehy].*", re.S)}
 _AAD_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
-
-
-# Options of those launchers whose value is the next word, and the ones that take code.
-_AAD_LAUNCHER_VALUES = frozenset("""--with --with-editable --with-requirements -p --python --from --extra --group --directory
-    --project --env-file --index-url --index --spec --pip-args --package --cwd -r --preload --config --import-map --default-index
-    --python-version --python-platform --cache-dir --config-file --extra-index-url --find-links""".split())
-_AAD_LAUNCHER_CODE = {"-e", "--eval", "-c", "--call", "-command"}
+_AAD_SHELL_LONG = frozenset("""login norc noprofile posix restricted verbose noediting debugger rcfile init-file help version
+    dump-strings dump-po-strings pretty-print""".split())            # bash takes these after a single dash too
+_AAD_SHELL_VALUES = frozenset("rcfile init-file emulate init-command debug-output debug features profile".split())
+_AAD_SHELL_NOTHING = frozenset("help version dump-strings dump-po-strings pretty-print no-execute command".split())
+_AAD_PYTHON_NOTHING = frozenset("--help --help-all --help-env --help-xoptions --version --info".split())
+_AAD_NODE_NOTHING = frozenset("""-h --help -v --version -c --check --v8-options --completion-bash --prof-process -e -p -pe --eval --print
+    --run --experimental-sea-config --build-sea""".split())
+_AAD_RUNNER = re.compile(r"-?(?:(?:python|pypy)[\d.]*|node|nodejs|%s)" % "|".join(sorted((*_AAD_LAUNCHERS, *_AAD_SHELLS))), re.I)
+_AAD_SETUP = re.compile(r"(?:-m )?(?:pip[\d.]*|ensurepip|venv|py_compile|compileall)", re.I)     # prepares or checks, runs nothing
 
 
 def _aad_cut(word, after):
@@ -32673,34 +32703,97 @@ def _aad_cut(word, after):
     return False
 
 
+def _aad_shell_script(shell, words, exact):
+    """The index in `words` of the script a shell was given, or None if it runs none: Code from the command line or standard
+    input, help, or only a check of the script (-n, -o noexec, which a later +n takes back)."""
+    i, check, z = 1, None, shell in ("zsh", "ksh")                   # those two spell noexec as they like: NO_EXEC, +o exec
+    while i < len(words):
+        t = words[i]
+        if t[:1] not in ("-", "+"):
+            break
+        i += 1
+        if t in ("-", "--"):
+            break
+        if t.startswith("--") or (shell in ("bash", "sh") and t[0] == "-" and t[1:] in _AAD_SHELL_LONG):
+            name, eq, _ = t.lstrip("-").partition("=")
+            if shell == "ksh" and name == "dump-strings":            # it only turns noexec on, unless that was set before
+                check = check is not False
+                continue
+            if name in _AAD_SHELL_NOTHING:
+                return None
+            if re.sub("[-_]", "", name).lower() == "noexec":
+                check = True
+            if name in _AAD_SHELL_VALUES and not eq:
+                if not exact:
+                    return None
+                i += 1
+            continue
+        for k, c in enumerate(t[1:], 2):
+            if c in ("cnhv?" if shell == "fish" else "cs?" if z else "csD?") and t[0] == "-":
+                return None
+            if c == "D" and shell == "ksh" and t[0] == "-":
+                check = check is not False
+            elif c == "n":
+                check = t[0] == "-"
+            elif c in ("CdoDf" if shell == "fish" else "o" if z else "oO"):
+                attached = t[k:] if z or shell == "fish" else ""
+                value = attached or "".join(words[i:i + 1])
+                i += not attached
+                if z:
+                    value = re.sub("[-_]", "", value).lower()
+                if value == "noexec" and c == "o":
+                    check = t[0] == "-"
+                elif value == "exec" and z:
+                    check = t[0] == "+"
+                if attached:
+                    break
+    return None if check else i
+
+
 def _aad_launched(words, exact):
     """What an interpreter, shell or launcher was given to run, as (program, its arguments, whether it is a Python module),
-    or "" if that's code, unknown, or `words` don't start with one of them. See _aad_entry for `words` and `exact`."""
-    first, entry, after = os.path.basename(words[0]).lower().lstrip("-"), "", []
+    or "" if that's code, unknown or nothing (help, a check), or `words` don't start with one of them. Only its own options
+    count, the ones before the program. See _aad_entry for `words` and `exact`."""
+    first = os.path.basename(words[0]).lower().lstrip("-")
     if re.fullmatch(r"(?:python|pypy)[\d.]*|node|nodejs", first):
         return _aad_entry(words, exact)
-    shell, i = first in _AAD_SHELLS, 1
-    while (shell or first in _AAD_LAUNCHERS) and i < len(words):
+    if first in _AAD_SHELLS:
+        i = _aad_shell_script(first, words, exact)
+        return ("", [], False) if i is None else ("".join(words[i:i + 1]), words[i + 1:], False)
+    if first not in _AAD_LAUNCHERS:
+        return "", [], False
+    values, nothing = _AAD_LAUNCHERS[first]
+    i, module = 1, False
+    while i < len(words):
         t = words[i]
-        if (re.match(r"-[a-zA-Z]*[cs]", t) if shell else t.lower() in _AAD_LAUNCHER_CODE):
-            break
+        i += 1
+        name = t.lower() if first == "pwsh" else t
         if t in ("run", "x", "exec", "tool") and first in ("uv", "bun", "pipx", "deno"):
+            continue
+        if t == "--":
+            t = "".join(words[i:i + 1])
             i += 1
-        elif t.startswith("-") or (shell and t.startswith("+")):
-            i += 2 if t in (_AAD_SHELL_VALUES if shell else _AAD_LAUNCHER_VALUES) else 1
-        else:
-            entry, after = t, words[i + 1:]
-            break
-    if first in ("npx", "bun", "bunx", "uv", "uvx", "pipx"):
-        entry = re.sub(r"(?<=[^/@])(?:@|==)[^/]*$", "", entry)       # the version of a package
-    return entry, after, False
+        elif t.startswith("-"):
+            if name.split("=")[0] in nothing or (first in _AAD_LETTERS and _AAD_LETTERS[first].fullmatch(t)):
+                break
+            module = module or (first == "uv" and t in ("-m", "--module"))
+            if name in values:
+                i += 1
+            if not exact and (name in values or not re.fullmatch(r"[^=]*(=\d+)?", t)):
+                break
+            continue
+        if first in ("npx", "bun", "bunx", "uv", "uvx", "pipx"):
+            t = re.sub(r"(?<=[^/@])(?:@|==)[^/]*$", "", t)           # the version of a package
+        return t, words[i:], module
+    return "", [], False
 
 
 def _aad_launches(p):
     """What a process runs: its executable, argv[0], and what an interpreter, shell or launcher was given, each as (program,
     its arguments), a Python module as "-m module" (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run
-    cochise`). `p` is a process record, with its exact arguments in `args` if they are known. In a command known only as
-    text, a program whose path may go on after a space is left out."""
+    cochise`). An interpreter that was given nothing to run, or only pip or a check, isn't running a program itself either.
+    `p` is a process record, with its exact arguments in `args` if they are known. In a command known only as text, a
+    program whose path may go on after a space is left out."""
     exe, text, exact = (p.get("exe") or "").strip(), (p.get("cmdline") or "")[:4096], bool(p.get("args"))
     if exact:
         words = p["args"]
@@ -32716,7 +32809,10 @@ def _aad_launches(p):
         out.append(("-m " + entry if module else entry, after))
         if module:
             break
+        runner = _AAD_RUNNER.fullmatch(os.path.basename(entry))
         entry, after, module = _aad_launched([entry] + after, exact)
+        if runner and (not entry or _AAD_SETUP.fullmatch(os.path.basename(entry))):
+            return [x for x in out if not _AAD_RUNNER.fullmatch(os.path.basename(x[0]))]
     return out
 
 
@@ -32728,33 +32824,40 @@ _CONTAINER_FLAGS = frozenset("""--debug --debug-full --tls --tlsverify --remote 
     --http-proxy --no-hostname --passwd --read-only-tmpfs --tls-verify --latest --all --version""".split())
 
 
-def _container_options(args, i, got, short, flags=_CONTAINER_FLAGS):
+def _container_options(args, i, got, short, flags=_CONTAINER_FLAGS, nothing="h"):
     """The index of the first argument from `i` that is neither an option nor an option's value. Adds (option, value) to
-    `got`. `short`: the one-letter options without a value."""
+    `got`. `short`: the one-letter options without a value. `nothing`: the ones that, like --help, only print something:
+    then there is no such argument, and `got` is empty."""
     while i < len(args) and args[i].startswith("-") and args[i] != "-":
         t = args[i]
         i += 1
         if t == "--":
             break
+        name, eq, value = t.partition("=")
+        letters = "" if t.startswith("--") else t[1:].lstrip(short)
+        if (name in ("--help", "--version") and value.lower() not in ("false", "f", "0")) or letters[:1] in tuple(nothing):
+            got.clear()
+            return len(args)
         if t.startswith("--"):
-            name, eq, value = t.partition("=")
             if not eq and name not in flags:
                 value = "".join(args[i:i + 1])
                 i += 1
             got.append((name, value))
-        elif not t[1:].lstrip(short)[1:] and t[1:].lstrip(short):    # -itp 80:80, but not -it or -itp80:80
+        elif len(letters) == 1:                                      # -itp 80:80, but not -it or -itp80:80
             i += 1
     return i
 
 
 def _container_started(args):
     """(the image, the names) of the container that a container client's exact arguments start or enter, from `run`, `exec` or
-    `start`. The image is without registry, tag and digest. Pulling, building or creating one doesn't start it."""
-    i = _container_options(args, 0, [], "Dr")
-    i += args[i:i + 1] == ["container"]
+    `start`. The image is without registry, tag and digest. Pulling, building or creating one doesn't start it, nor does
+    asking for help."""
+    i = _container_options(args, 0, [], "Dr", nothing="hv")
+    if args[i:i + 1] == ["container"]:
+        i = _container_options(args, i + 1, [], "")
     verb, got = "".join(args[i:i + 1]), []
     if verb == "run":
-        i = _container_options(args, i + 1, got, "ditPq")
+        i = _container_options(args, i + 1, got, "ditPq", nothing="")     # -h is the host name
         image = re.sub(r"^docker://", "", "".join(args[i:i + 1])).split("@")[0]
         head, slash, last = image.rpartition("/")
         parts = (head + slash + last.split(":")[0]).split("/")
@@ -32781,15 +32884,15 @@ def _aad_has_option(args, option, value):
     return False
 
 
-_AAD_SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 _AAD_NODE_VALUES = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title",
-                    "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port", "--watch-path", "--run",
+                    "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port", "--watch-path",
                     "--diagnostic-dir", "--redirect-warnings", "--icu-data-dir", "--openssl-config"}
 
 
 def _aad_entry(words, exact=False):
     """What a command runs, as (program, its arguments, whether it is a Python module): For Python and Node the script
-    or module they were given, and "" for code from the command line or standard input. The other arguments never name
+    or module they were given, and "" for code from the command line or standard input, and for help or a check, where
+    they run nothing. The other arguments never name
     it: they can be any folder or text. A tool that starts another program, such as uv or npx, is only itself. `words`
     are its arguments if `exact`. If not, they are only its text cut at the spaces, where the end of an option's value
     can't be seen: after an option that can hold a space, the answer is ""."""
@@ -32807,7 +32910,9 @@ def _aad_entry(words, exact=False):
         if m and m.group(1) == "m":
             rest = ([m.group(2)] if m.group(2) else []) + rest[i + 1:]
             return (rest[0], rest[1:], True) if rest else ("", [], False)
-        if t == "-" or (m and m.group(1) == "c") or (not python and t in ("-c", "-e", "-p", "-pe", "--eval", "--print")):
+        if t == "-" or (m and m.group(1) == "c") or t.split("=")[0].replace("_", "-") in (
+                _AAD_PYTHON_NOTHING if python else _AAD_NODE_NOTHING) or (
+                python and not m and re.match(r"-[bBdEiIOPqRsStuvx]*[hV?]", t)):
             break
         own = (m and not m.group(2)) or t == "--check-hash-based-pycs" if python else t in _AAD_NODE_VALUES
         if not exact and (own or m or not re.fullmatch(r"[^=]*(=\d+)?", t)):
@@ -32822,7 +32927,7 @@ AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "Lit
 _AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
 # Every way to be recognized needs one of these words (a test checks each).
 _AI_PROGRAM_HINTS = set("""ray langflow litellm mlflow flowise agent-zero run_tunnel.py bughunter pensar /ares ares-hc- ares-jtr-
-    codex-supervisor --wait-for-followup burp-mcp pi/bridge.mjs chying _ctf.py darkmoon deadend godmode auto_jailbreak
+    codex-supervisor --wait-for-followup burp-mcp pi/bridge.mjs chying _ctf.py pentest-swarm-ai darkmoon deadend godmode auto_jailbreak
     parseltongue guardian incalmo mcp-kali-server mitsu nyxstrike scope_hook.py chain_pressure_hook.py autopilot_gate.py
     validity_guard.py raptor.py scratch_supervisor.py launch_scratch.py redamon shannon vigilo 0-verify- nebula
     hexstrike hackingbuddygpt""".split()).union(*(m["_names"] for m in AI_OFFENSIVE_FRAMEWORKS.values()))
@@ -32848,7 +32953,7 @@ _APP_SERVER_ONE_WORD = frozenset("""-b --bind -w --workers -k --worker-class --t
 
 def _served_app(server, args, exact=False):
     """The application an app server was given, found the way the server finds it: its first argument that is neither an
-    option nor an option's value. For words cut from text (see _aad_entry), "" if a value before it could hold a space."""
+    option nor an option's value. "" if it only prints help or checks its settings. For words cut from text (see _aad_entry), "" if a value before it could hold a space."""
     i = 0
     while i < len(args):
         t = args[i]
@@ -32856,6 +32961,8 @@ def _served_app(server, args, exact=False):
             return "".join(args[i + 1:i + 2])
         if not t.startswith("-"):
             return t
+        if t in _APP_SERVER_FLAGS[server] and t in ("-h", "--help", "-v", "--version", "--check-config", "--print-config"):
+            return ""
         if t in _APP_SERVER_FLAGS[server]:
             i += 1
             continue

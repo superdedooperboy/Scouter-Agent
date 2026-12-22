@@ -45,8 +45,9 @@ From VulnCheck's "Hunting for ARTEX" (December 2026).
 
 - **Commands that only name an attack framework (both agents):** `git clone …/strix`, `ls cairn` or a script in a folder
   called `artex notes` was reported as that framework running, and `vim hexstrike-server.py` raised a high alert. Now it
-  has to be what the process runs, read from its exact arguments, or the image of a container it starts. The alert rules
-  and the AI inventory use the same answer.
+  has to be what the process runs, read from its exact arguments, or the image of a container it starts. Asking a launcher
+  for help or to check a script (`bash -n`, `docker run --help`) doesn't count. The alert rules and the AI inventory use
+  the same answer.
 - **The browser extension's settings page (extension 1.0.2)** suggested the wrong port. It shows 28787 now, and
   says what to do if the console has moved.
 - **The console froze on a computer that can't reach the internet (both agents):** The MCP supply-chain check waited for one

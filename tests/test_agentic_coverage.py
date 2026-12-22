@@ -14,6 +14,7 @@ import io
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -156,7 +157,8 @@ class FrameworkCatalog(unittest.TestCase):
         nyxstrike | /o/nyxstrike-env/bin/python3 x.py
         openhack | python3 -m openhack scan
         pentest-agent-suite | python3 /x/tools/scope_hook.py
-        pentestswarm | docker run ghcr.io/armur-ai/pentestswarm-cli
+        pentestswarm | docker run --rm ghcr.io/armur-ai/pentestswarm:latest --help
+        pentestswarm | docker run pentest-swarm-ai scan x
         raptor | python3 raptor.py agentic x
         raptor | python3 /r/core/security/launch_scratch.py
         redai | bun run redai
@@ -207,6 +209,14 @@ class FrameworkCatalog(unittest.TestCase):
         docker build -t tomicdd/artex .
         docker run --rm vxcontrol/pentagi-tools:latest
         docker run --rm notvxcontrol/pentagi
+        docker run armur-ai/pentestswarm-docs-preview
+        docker run armur-ai/pentestswarmxyz
+        docker run ghcr.io/armur-ai/pentestswarm-cli
+        docker run chying-agent-docker-docs
+        docker run redamon-reconcile
+        docker run redamon-recon-docs
+        docker run --name mitsu-searxng-docs x
+        codexnotes exec --instance-id 3 --wait-for-followup
         docker run --rm vxcontrol/pentagi/x
         docker run --rm alpine echo vxcontrol/pentagi
         docker run -e IMAGE=tomicdd/artex alpine
@@ -264,6 +274,105 @@ class FrameworkCatalog(unittest.TestCase):
                            ["docker", "run", "--label", program, "alpine"], ["docker", "pull", program]):
                 self.assertEqual(self.framework(around), ([], "info"), around)
 
+    # A launcher's options (the program follows): with these it runs that program, with those it only prints help or checks it.
+    LAUNCHES = {
+        "bash /srv/redamon.sh": (["", "-x", "-h", "-v", "-eo pipefail", "-euo pipefail", "-n +n", "+n", "+o noexec", "--rcfile --help",
+                                  "--norc", "--", "-x --"],
+                                 ["-n", "-xn", "-nx", "-n --", "-n -i", "-o noexec", "-euo noexec", "-no pipefail", "-D", "--help",
+                                  "--version", "-version", "--dump-strings", "--dump-po-strings", "--pretty-print", "-x --help", "-c", "-s"]),
+        "zsh /srv/redamon.sh": (["", "-D", "-o pipefail", "-opipefail", "-n +n"],
+                                ["-n", "-o noexec", "-onoexec", "-o NO_EXEC", "+o exec", "--no-exec", "--help", "--version"]),
+        "fish /srv/redamon.sh": (["", "-N", "-C x", "--init-command x"],
+                                 ["-n", "--no-execute", "-h", "-v", "--version", "-c x", "--command=x"]),
+        "python3 /srv/hexstrike-server.py": (["", "-v", "-u", "-bB", "-W help", "-X --help", "-Wh", "--check-hash-based-pycs never", "--"],
+                                             ["--help", "-h", "-?", "-bh", "-V", "-VV", "--version", "--help-all", "--help-env",
+                                              "--help-xoptions", "-u --help", "-W ignore -h", "-m py_compile", "-m pip install -r", "-"]),
+        "node /srv/pensar.js pentest": (["", "--title --help", "--title --check", "--inspect=1", "--watch", "--test", "-r --check"],
+                                        ["-c", "--check", "--check --title x", "-h", "--help", "-v", "--version", "--v8-options",
+                                         "--v8_options", "--eval=1", "-e 1", "--run x", "--prof-process"]),
+        "perl /srv/strix": (["", "-w", "-I x", "-Mstrict", "-ic", "-l"], ["-c", "-wc", "-lc", "-0777c", "-v", "-V", "-h", "-MO=Deparse"]),
+        "ruby /srv/strix": (["", "-v", "-w", "-W0", "-I x", "-rset", "-C --help"],
+                            ["-c", "-wc", "-W2c", "-h", "-y", "--help", "--version", "--syntax", "--dump=insns", "--dump insns"]),
+        "pwsh /srv/strix": (["", "-File", "-NoProfile -File", "-ep Bypass -File"], ["-Help", "-?", "-Version", "-v", "-Command", "--help"]),
+        "uv run strix": (["", "--directory --help", "-q"], ["--help", "-h", "-V", "--version"]),
+        "uv strix": (["run", "tool run", "run -m", "run --with x", "run --"], ["run --help", "tool run -h", "help", "tool install"]),
+        "uvx strix": (["", "--from strix-agent", "-p 3.12"], ["--help", "-h", "--version", "--from x --help"]),
+        "npx blitzstrike": (["", "-y", "-p x"], ["--help", "-h", "--version", "-v", "-c"]),
+        "bun redai": (["run", "x", "--cwd --help run"], ["--help run", "run --help", "-v run", "build", "-p x"]),
+        "deno strix": (["run", "run -A", "run --check", "run --config x"], ["run --help", "--version run", "check"]),
+        "pipx strix": (["run", "run --spec x"], ["--help run", "run --help", "--version run", "install"]),
+        "docker vxcontrol/pentagi": (["run", "run -h x", "run --name --help", "run --help=false", "--debug run", "-D run", "container run",
+                                      "run -d --hostname x", "run --"],
+                                     ["run --help", "run --rm --help", "run --help=true", "--help run", "-h run", "--version run",
+                                      "-v run", "container --help run", "container run --help", "run --name redamon-kali --help",
+                                      "create", "pull", "image inspect"]),
+        "docker redamon-kali": (["start", "start -a", "exec", "exec -it"],
+                                ["start --help", "start -h", "exec --help", "exec -h", "exec -ith", "logs", "inspect", "stop", "attach"]),
+    }
+
+    def test_help_and_checks_run_nothing(self):
+        """What the launcher is asked to do decides, before its program. The program's own arguments don't."""
+        for cmd, (runs, not_) in self.LAUNCHES.items():
+            launcher, *program = cmd.split()
+            for options in runs + not_:
+                args = [launcher] + options.split() + program
+                for args in (args, args + ["--help"], args + ["-n", "--check", "--version"]):
+                    if options in runs:
+                        self.assertNotEqual(self.framework(args), ([], "info"), args)
+                    else:
+                        self.assertEqual(self.framework(args), ([], "info"), args)
+                        self.assertEqual(self.framework(args, False), ([], "info"), args)
+                        self.assertIsNone(self.exited(args), args)
+        for args in (["/o/nyxstrike-env/bin/python3", "--help"], ["/o/nyxstrike-env/bin/python3", "-m", "pip", "install", "x"],
+                     ["/o/nyxstrike-env/bin/python3", "/o/nyxstrike-env/bin/pip", "install", "x"], ["/o/nyxstrike-env/bin/python3", "-V"],
+                     ["uv", "run", "/o/nyxstrike-env/bin/python3", "--help"]):
+            self.assertEqual(self.framework(args), ([], "info"), args)
+
+    def test_a_crafted_command_takes_no_time(self):
+        for first, words in (("perl", ["-" + "l0w" * 1300 + "!"]), ("ruby", ["-" + "W0" * 2000 + "!"]), ("bash", ["-" + "xo" * 2000]),
+                             ("python3", ["-" + "b" * 4000 + "!"]), ("uv", ["run", "-q"] * 90), ("docker", ["run", "-" + "it" * 2000 + "!"]),
+                             ("codex" + "-." * 2000 + "!", ["-c", "cairn"]), ("node", ["--" + "a_" * 2000]), ("zsh", ["-o", "_-" * 2000])):
+            began = time.perf_counter()
+            for exact in (True, False):
+                self.framework([first] + words + ["strix", "redamon-recon-" + "-" * 3000 + "!"], exact)
+            self.assertLess(time.perf_counter() - began, 2, first)
+
+    def test_app_servers_and_platforms_asked_for_help(self):
+        for args, want in ((["gunicorn", "mlflow.server:app"], "MLflow"), (["gunicorn", "--check-config", "mlflow.server:app"], ""),
+                           (["gunicorn", "--name", "--help", "mlflow.server:app"], "MLflow"), (["uvicorn", "--help", "mlflow.server:app"], ""),
+                           (["python3", "-m", "langflow", "run"], "Langflow"), (["python3", "--help", "-m", "langflow", "run"], ""),
+                           (["python3", "-V", "/v/bin/langflow", "run"], ""), (["node", "--check", "/x/flowise/dist/index.js"], "")):
+            self.assertEqual(agent.ai_platform_of({"exe": "/usr/bin/" + args[0], "cmdline": " ".join(args), "args": args}), want, args)
+
+    def test_the_real_launchers_agree(self):
+        """Each shell and interpreter this machine has gets a harmless script and every option: if it ran the script, the
+        parser must say so, and if it was content not to, too. (One that refused the option tells nothing.)"""
+        shell = """-n -xn -nx -in -v -h -x -D -s -e +n +o\\ noexec -o\\ noexec -euo\\ noexec -eo\\ pipefail -no\\ pipefail -n\\ +n +n\\ -n -onoexec
+            -o\\ no_exec -o\\ NOEXEC +o\\ exec --noexec --no-exec --help --version -version --pretty-print --dump-strings --norc -- - -n\\ --"""
+        options = {("bash", "zsh", "dash", "ksh", "sh"): ("echo r''an", shell),
+                   ("python3",): ("#\nprint('ran')", """-h -V -VV -bh -Eh -? -v -i -x -u -Wh -Xh -W\\ ignore -X\\ dev -u\\ -- --help --version
+                       --help-all --help-env --help-xoptions"""),
+                   ("perl",): ("#!perl\nprint qq(ran\\n);", """-c -wc -lc -0777c -ic -v -V -h -? -w -l -X -t -W -Cc -s -x -n -I\\ . -MO=Deparse
+                       -Mstrict -mstrict"""),
+                   ("ruby",): ("puts 'ran'", """-c -wc -W2c -W0 -v -h -y -w -d -s -a -l -Ku -I\\ . -C\\ . -r\\ set -rset -E\\ utf-8 --help --version
+                       --copyright --syntax --yydebug --dump=insns --dump\\ insns --disable=gems --disable\\ gems --encoding\\ utf-8""")}
+        seen = 0
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x")
+            for names, (code, opts) in options.items():
+                with open(path, "w") as f:
+                    f.write(code + "\n")
+                for name in filter(shutil.which, names):
+                    for o in shlex.split(opts) + [""]:
+                        args = [name] + o.split() + [path]
+                        r = subprocess.run(args, input=b"\n", capture_output=True, timeout=60, cwd=d,
+                                           env={"PATH": os.environ["PATH"], "HOME": d})
+                        ran = b"ran" in r.stdout.split()
+                        if ran or not r.returncode:
+                            seen += 1
+                            self.assertEqual(agent._aad_launched(args, True)[0] == path, ran, args)
+        self.assertGreater(seen, 40)
+
     def test_text_in_doubt_is_no_framework(self):
         """Without the exact arguments, the end of a path, an option or its value can't be seen."""
         for cmd, want in (("python3 -m cai", ["cai"]), ("python3 /opt/x/hexstrike-server.py -p 1", ["hexstrike"]),
@@ -272,13 +381,19 @@ class FrameworkCatalog(unittest.TestCase):
                           ("python3 -X dev /o/hexstrike-server.py", []), ("python3 '/home/a/my tools/strix'", [])):
             self.assertEqual(self.framework(shlex.split(cmd), False)[0], want, cmd)
 
+    def exited(self, args):
+        """The node of a process that ended before the next scan, or None if no rule fires for it."""
+        info = {"exe": args[0] if args[0].startswith("/") else "/usr/bin/" + args[0], "cmdline": " ".join(args),
+                "args": agent.ai_program_args("", args), "start": 1.0}
+        live = agent.ESFCollector() if MAC else agent.RealtimeEvents()
+        with mock.patch.object(agent, "score_process", lambda *a: (0, [])), \
+                mock.patch.object(agent, "BUILTIN_RULES", [r for r in agent.BUILTIN_RULES if r["id"].startswith("b-ai-offensive")]):
+            return live._exec_node(9, info, 0.1)
+
     def test_an_exited_program_keeps_what_its_arguments_said(self):
         """Its record is gone with the process, and its text is in doubt."""
         for args, want in ((["python3", "/home/a/my tools/strix"], "Strix"), (["python3", "/srv/strix notes/app.py"], "")):
-            info = {"exe": "/usr/bin/python3", "cmdline": " ".join(args), "args": agent.ai_program_args("", args), "start": 1.0}
-            live = agent.ESFCollector() if MAC else agent.RealtimeEvents()
-            with mock.patch.object(agent, "score_process", lambda *a: (0, [])):
-                node = live._exec_node(9, info, 0.1)
+            node = self.exited(args)
             self.assertEqual(node is not None, bool(want), args)                # kept only if a rule fires
             if want:
                 agent.enrich_process_lineage([node], {})

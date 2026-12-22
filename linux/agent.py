@@ -1148,6 +1148,8 @@ RULE_CONFIDENCE = {
     "b-file-persist-write": 2,   # every package install writes a unit file
     "b-file-shellrc-write": 2,   # nvm and rbenv append to .bashrc
     "b-file-authkeys-write": 2,  # ssh-copy-id, run by an administrator
+    "b-ai-platform-rce": 2,      # somebody's own Ray job may ask who it runs as
+    "b-artex-file": 2,           # only a name, and any user can make a file with it
     "b-ai-key-theft": 2,         # a developer's own tooling reads its own provider key
 
     # -- correlation material: real signal, but alone it means almost nothing ---------------------

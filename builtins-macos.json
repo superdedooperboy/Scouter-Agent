@@ -1399,8 +1399,8 @@
     }
    ],
    "description": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target (.artex_id, artx_created_N, artx<random>.txt in a web folder). Scouter looks for them every five minutes in temporary folders and the usual web folders (--webshell-webroot adds more). Look at what wrote it and when.",
-   "confidence": 3,
-   "confidence_label": "strong"
+   "confidence": 2,
+   "confidence_label": "probable"
   },
   {
    "id": "b-ai-platform-rce",
@@ -1424,8 +1424,8 @@
     }
    ],
    "description": "A process under an AI platform (Ray, Langflow, LiteLLM, MLflow or Flowise) that asks which user it runs as, searches the environment for API keys, or reads another process's environment. Attackers do this right after breaking in, and AI attack frameworks go after these platforms for the model keys they hold. The platforms run as python or node, so Scouter recognizes them by the program they run, not by process name. Ray starts shells for ordinary jobs, so a shell alone doesn't match.",
-   "confidence": 3,
-   "confidence_label": "strong"
+   "confidence": 2,
+   "confidence_label": "probable"
   },
   {
    "id": "b-oast-callback",

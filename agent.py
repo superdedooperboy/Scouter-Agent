@@ -1209,6 +1209,8 @@ RULE_CONFIDENCE = {
     "b-file-persist-write": 2,   # every installer writes a LaunchAgent
     "b-file-shellrc-write": 2,   # nvm, rbenv and Homebrew all append to .zshrc
     "b-file-authkeys-write": 2,  # ssh-copy-id, run by an administrator
+    "b-ai-platform-rce": 2,      # somebody's own Ray job may ask who it runs as
+    "b-artex-file": 2,           # only a name, and any user can make a file with it
     "b-ai-key-theft": 2,         # a developer's own tooling reads its own provider key
     "b-config-defence-off": 2,   # an administrator turning the firewall off is a choice, not a breach
     "b-la-updater-masq": 2,      # Google Keystone genuinely IS an updater in Application Support

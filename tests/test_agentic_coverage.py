@@ -373,6 +373,11 @@ class Artex(unittest.TestCase):
             agent.apply_node_rules(n, [r for r in agent.BUILTIN_RULES if r["id"] == "b-ai-offensive-fw"])
             self.assertEqual(n["severity"], "medium", exe)
 
+    def test_nothing_is_stopped_automatically_for_a_name_or_a_whoami(self):
+        rate = {r["id"]: agent.rule_confidence(r) for r in agent.BUILTIN_RULES}
+        for rid in ("b-artex-file", "b-ai-platform-rce"):
+            self.assertLess(rate[rid], min(agent.AUTO_CONFIDENCE_FLOOR.values()), rid)
+
     def test_its_files_are_found_on_disk_by_the_scanner(self):
         """A rule on a file means nothing until a collector hands it that file."""
         drop, web = os.path.realpath(tempfile.mkdtemp()), os.path.realpath(tempfile.mkdtemp())

@@ -30,6 +30,14 @@ MAC = os.path.exists(os.path.join(AGENT_DIR, "linux", "agent.py"))
 PROC = MAC or os.path.exists("/proc/self/stat")                  # the Linux agent's own tests also run on a Mac
 
 
+@unittest.skipUnless(MAC, "the extension is kept next to the Mac agent")
+class Extension(unittest.TestCase):
+    def test_its_settings_page_suggests_the_default_port(self):
+        with open(os.path.join(AGENT_DIR, "extension", "options.html"), encoding="utf-8") as f:
+            ports = re.findall(r"http://127\.0\.0\.1:(\d+)", f.read())
+        self.assertEqual(set(ports), {str(agent.DEFAULT_PORT)})
+
+
 class Port(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()

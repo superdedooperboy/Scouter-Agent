@@ -82,9 +82,51 @@ class FrameworkCatalog(unittest.TestCase):
         self.assertIn("ares", run({"exe": "/usr/local/bin/ares", "cmdline": "/usr/local/bin/ares worker --id 3"}))
         self.assertEqual(run({"exe": "/usr/bin/vim", "cmdline": "vim notes-about-ares.txt"}), [])
 
-    def test_the_1_15_entries_keep_their_lenient_match(self):
-        self.assertIn("hexstrike", agent.offensive_frameworks_running(
-            {"exe": "/usr/bin/python3", "cmdline": "python3 /opt/x/hexstrike-server.py"}))
+    # (the framework, whether a rule sees it too, the command)
+    RUNS = (("hexstrike", 1, "python3 /opt/x/hexstrike-server.py"), ("hexstrike", 1, "python3 -u hexstrike-server.py --port 8888"),
+            ("cai", 0, "python3 -m cai"), ("cai", 0, "python3 -X dev -Im cai.cli"), ("cai", 0, "/v/bin/python /v/bin/cai"),
+            ("strix", 0, "python3.12 /home/a/.local/bin/strix --target x"), ("strix", 0, "uvx --from strix-agent strix"),
+            ("strix", 0, "python3 '/home/a/my tools/strix' -n"), ("strix", 0, "python3 -W 'ignore:old thing' /v/bin/strix"),
+            ("hackingbuddy", 1, "python3 src/hackingBuddyGPT/cli/wintermute.py x"), ("cairn", 0, "uv run cairn"),
+            ("pentestgpt", 1, "python3 -m pentestgpt.main"), ("nyxstrike", 1, "python3 -B /o/nyxstrike_server.py"),
+            ("pentagi", 0, "docker run -d vxcontrol/pentagi:latest"), ("cochise", 0, "uv run --with rich cochise"),
+            ("artex", 1, "'/srv/red team/artex' serve"),
+            ("hexstrike", 1, "/opt/pypy3 /o/hexstrike-server.py"), ("artex", 0, "podman --log-level=info container run x/tomicdd/artex"), ("redai", 0, "bun run redai"))
+    NAMED = ("python3 '/srv/artex notes/app.py'", "python3 '/srv/strix data.py'", "'/srv/cairn stones/bin/show' x", "ls /home/a/cairn",
+             "vim strix", "git clone https://github.com/x/strix", "vim pentestgpt.md", "grep cai notes", "vim hexstrike-server.py",
+             "pip install hackingbuddygpt", "python3 -c x artex", "python3 -W artex app.py", "python3 app.py --name strix",
+             "uv run --with artex app.py", "npx -p redai other", "sh -c 'strix scan'", "tar xf hexstrike_mcp.tgz hexstrike_mcp",
+             "python3 /srv/pentestgpt/web.py", "less lazyc2.py", "node --title cai web.js", "git diff -- nyxstrike_mcp.py",
+             "docker ps --filter name=pentagi", "perl -e x cairn", "echo docker run vxcontrol/pentagi",
+             "docker pull vxcontrol/pentagi", "docker build -t tomicdd/artex .", "python3 -c hexstrike-server.py",
+             "uv run --with hackingbuddygpt x.py", "python3 -m pip install hackingbuddygpt")
+
+    def test_a_framework_is_the_program_that_runs(self):
+        """Not one that a command names: a download, an editor, a folder, an option. With exact arguments and as text."""
+        rules = [r for r in agent.BUILTIN_RULES if r["id"].startswith("b-ai-offensive")]
+        cases = [(slug, rule, c) for slug, rule, c in self.RUNS] + [("", 0, c) for c in self.NAMED]
+        for slug, rule, cmd in cases:
+            args = shlex.split(cmd)
+            exe = args[0] if args[0].startswith("/") else "/usr/bin/" + args[0]
+            p = {"exe": exe, "cmdline": " ".join(args), "args": agent.ai_program_args(exe, args)}
+            self.assertTrue(p["args"] or not slug, cmd)
+            self.assertEqual(agent.offensive_frameworks_running(p), [slug] if slug else [], cmd)
+            # as text, a path or an option that may go on after a space is in doubt, and then it isn't one
+            doubt = " " in "".join(args[1:]) or "-X dev" in cmd
+            del p["args"]
+            self.assertEqual(agent.offensive_frameworks_running(p), [slug] if slug and not doubt else [], cmd)
+            n = proc(1, os.path.basename(exe), p["cmdline"], exe=exe)
+            agent.apply_node_rules(n, rules)
+            self.assertEqual(n["severity"] != "info", bool(rule), cmd)
+
+    def test_the_inventory_lists_what_runs_and_not_what_is_named(self):
+        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
+        with mock.patch.object(agent, "find_tool", lambda n: ""), mock.patch.object(agent, "offensive_framework_path", lambda *a: ""), \
+                mock.patch.object(agent, "home_dirs", lambda: []), mock.patch.object(agent, "_ai_project_roots", lambda: []):
+            for name, args in (("Strix", ["python3", "/home/a/my tools/strix"]), ("", ["python3", "/srv/strix data/app.py"]),
+                               ("", ["git", "clone", "https://github.com/x/strix"])):
+                p = {"exe": "/usr/bin/" + args[0], "cmdline": " ".join(args), "args": agent.ai_program_args("", args)}
+                self.assertEqual([r["name"] for r in c._gather_offensive({7: p}, {})], [name] if name else [], args)
 
     def test_home_folder_files(self):
         home = tempfile.mkdtemp()
@@ -473,7 +515,7 @@ class Artex(unittest.TestCase):
     def started(exe, cmd, **extra):
         """The record of a process started with `cmd` in a shell: its text, and its exact arguments."""
         args = [cmd] if re.match(r"ray::|gunicorn: ", cmd) else shlex.split(cmd)
-        return dict({"exe": exe, "cmdline": " ".join(args), "args": agent.ai_platform_args(exe, args)}, **extra)
+        return dict({"exe": exe, "cmdline": " ".join(args), "args": agent.ai_program_args(exe, args)}, **extra)
 
     def as_text(self, exe, cmd, **extra):
         p = self.started(exe, cmd, **extra)
@@ -605,9 +647,9 @@ class Artex(unittest.TestCase):
             self.assertEqual(self.fires(child, "b-ai-platform-rce"), bool(want), args)
 
     def test_only_a_possible_platform_keeps_its_arguments_and_no_secret(self):
-        self.assertIsNone(agent.ai_platform_args("/usr/bin/python3", ["python3", "app.py", "--name", "a b"]))
-        self.assertIsNone(agent.ai_platform_args("/usr/bin/python3", None))
-        got = agent.ai_platform_args("/usr/bin/python3", ["python3", "agent.py", "--mesh-token", "s3cret", "mlflow"])
+        self.assertIsNone(agent.ai_program_args("/usr/bin/python3", ["python3", "app.py", "--name", "a b"]))
+        self.assertIsNone(agent.ai_program_args("/usr/bin/python3", None))
+        got = agent.ai_program_args("/usr/bin/python3", ["python3", "agent.py", "--mesh-token", "s3cret", "mlflow"])
         self.assertEqual(got, ["python3", "agent.py", "--mesh-token", agent.SECRET_HIDDEN, "mlflow"])
 
 

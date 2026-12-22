@@ -26,7 +26,7 @@
     one-click, reversible site block that protects your whole device, not just the browser.</p>
 
   <label for="url">Agent URL</label>
-  <input id="url" placeholder="http://127.0.0.1:7777" autocomplete="off" spellcheck="false">
+  <input id="url" placeholder="http://127.0.0.1:28787" autocomplete="off" spellcheck="false">
   <label for="tok">Pairing token</label>
   <input id="tok" placeholder="paste the token from the pairing page" autocomplete="off" spellcheck="false">
 
@@ -39,8 +39,9 @@
 
   <div class="note">
     In the Scouter agent, open <code>&lt;agent URL&gt;/api/ext/pair-info</code> in your browser (e.g.
-    <code>http://127.0.0.1:7777/api/ext/pair-info</code>) to see your agent URL and pairing token, then
-    paste both here. The token stays on your device.
+    <code>http://127.0.0.1:28787/api/ext/pair-info</code>) and sign in if it asks. It shows your agent URL and
+    pairing token: Paste both here. The token stays on your device. Agents installed before Scouter 1.18.5
+    may still use port 8787.
   </div>
   <script src="options.js"></script>
 </body>

@@ -736,6 +736,9 @@ _VPN_HOSTING_ORGS = ("m247", "datacamp", "cdn77", "clouvider", "frantech", "buyv
 def _org_any(orgs):
     """An ANY-of group over geo.as_name org tokens — used inside a larger ALL rule."""
     return _group("any", [_c("geo.as_name", "icontains", v) for v in orgs])
+# The start of a command that runs what follows it, directly or through Python, uv, pipx, Node or Bun: not one that only
+# names it, such as an editor or a download.
+AI_RUNS_PATTERN = r"^(?:(?:\S*/)?(?:(?:python|pypy)[\d.]*|uvx?|pipx|node|bun)\s+(?:(?:run|-(?!c\s|-with)\S+)\s+){0,4})?(?:\S*/)?"
 # WebshellScanner looks for these names too: nothing else would hand such a file to the rules.
 ARTEX_FILE_PATTERN = r"/(?:\.artex_id|artx_created_\w+|artx[0-9a-z]{4,}\.(?:txt|jspx?|php))$"
 BUILTIN_RULES = [
@@ -875,20 +878,21 @@ BUILTIN_RULES = [
     # Exact label matches keep FP near zero; the richer, allowlist-aware view is the AI-Surface finding.
     _b("b-ai-offensive-hexstrike", "HexStrike AI offensive framework", "high", "T1588.002",
        [_c("label", "eq", "hexstrike-server"), _c("label", "eq", "hexstrike_mcp"),
-        _c("label", "eq", "hexstrike-mcp"), _c("cmdline", "regex", r"\bhexstrike[-_](?:server|mcp)\b")]),
+        _c("label", "eq", "hexstrike-mcp"),
+        _c("cmdline", "regex", AI_RUNS_PATTERN + r"hexstrike[-_](?:server|mcp)(?:\.py)?(?:\s|$)")]),
     _b("b-ai-offensive-fw", "Autonomous offensive AI framework process", "medium", "T1588.002",
        [_c("label", "eq", "cai"), _c("label", "eq", "strix"), _c("label", "eq", "pentagi"),
         _c("label", "eq", "wintermute"), _c("label", "eq", "pentestgpt"), _c("label", "eq", "vulnbot"),
         _c("label", "eq", "nebula-ai"), _c("label", "eq", "cairn"),
         _c("label", "in", "artex,artex-ultra,scopeweaver,antifox"),
-        _c("cmdline", "regex", r"\b(?:wintermute\.py|pentestgpt|hackingbuddygpt)\b"),
+        _c("cmdline", "regex", AI_RUNS_PATTERN + r"(?:wintermute\.py|(?:pentestgpt|hackingbuddygpt)(?:\.\w+)*)(?:\s|$)"),
         # 1.18: frameworks profiled by ThreatDefence/agentic-attack-detections
         _c("label", "in", "blitzstrike,aria-x,clearwing,cochise,cybermes-mcp,darkmoon-mcp,darkmoon-cli,decepticon,"
                           "pentestagent,kaligpt,kali-server-mcp,neurosploit,neurosploit-mcp,numasec,openhack,ptai,"
                           "pentestcode,pentesterflow,pentesterflow-browser-mcp,pentestswarm,redai,vigilo-record,"
                           "virga-server,virga-cli,virga-mcp-stdio,xalgorix,0security,tch-agent,bughunter-agent,"
                           "cain-agent,deadend-jsonrpc-server"),
-        _c("cmdline", "regex", r"\b(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\.py\b"),
+        _c("cmdline", "regex", AI_RUNS_PATTERN + r"(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\.py(?:\s|$)"),
         _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
                                r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
     # ARTEX leaves these on the machine it attacks, unless its operator changed the defaults (VulnCheck, FBI, ThreatDefence).
@@ -3018,7 +3022,7 @@ def process_args(pid):
 
 def collect_processes():
     """Return {pid: {pid, ppid, uid, user, cpu, mem, state, elapsed, exe, cmdline, argv}}. `argv` is cut from the text at the
-    spaces. A process that may be an AI platform also has its exact arguments, in `args`."""
+    spaces. A process that ai_program_hint picks also has its exact arguments, in `args`."""
     procs = {}
     # Full command line (with args). user assumed single token; command is the rest.
     rc, out, _ = run(["ps", "-axww", "-o", "pid=,ppid=,uid=,user=,pcpu=,pmem=,stat=,etime=,command="])
@@ -3065,8 +3069,8 @@ def collect_processes():
             if not exe and toks:
                 p["exe"] = toks[0]
             p["argv"] = toks[1:]
-        if _AI_PLATFORM_HINT.search(p["exe"]) or _AI_PLATFORM_HINT.search(cmd):
-            p["args"] = ai_platform_args(p["exe"], process_args(p["pid"]))
+        if ai_program_hint(p["exe"], (cmd,)):
+            p["args"] = ai_program_args(p["exe"], process_args(p["pid"]))
     return procs
 
 
@@ -10937,6 +10941,7 @@ AI_OFFENSIVE_FRAMEWORKS = {
     "strix":        {"name": "Strix", "procs": ["strix"], "modules": ["strix"], "markers": ["agent_runs"],
                      "mcp": False, "lineage": [r"strix"]},
     "pentagi":      {"name": "PentAGI", "procs": ["pentagi"], "modules": [], "markers": [],
+                     "cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s(?:[^\n]{0,100}\s)?(?:run|create)\s[^\n]{0,300}\bvxcontrol/pentagi\b"],
                      "mcp": False, "lineage": [r"pentagi"]},
     "hackingbuddy": {"name": "hackingBuddyGPT", "procs": ["wintermute", "wintermute.py"],
                      "modules": ["hackingBuddyGPT"], "markers": [], "mcp": False,
@@ -10948,7 +10953,6 @@ AI_OFFENSIVE_FRAMEWORKS = {
     "vulnbot":      {"name": "VulnBot", "procs": ["vulnbot"], "modules": ["vulnbot"], "markers": [],
                      "mcp": False, "lineage": [r"vulnbot"]},
     "artex":        {"name": "ARTEX", "procs": ["artex", "artex-ultra"], "modules": [], "markers": [], "mcp": False,
-                     "strict": True,             # one program, so a command that only mentions it isn't it
                      "lineage": [r"artex"]},
     "cairn":        {"name": "Cairn", "procs": ["cairn"], "modules": ["cairn"], "markers": [], "mcp": False,
                      "lineage": [r"cairn"]},
@@ -18776,7 +18780,7 @@ class ESFCollector:
             self.counts["exec"] += 1
             if pid is not None:
                 self.live[pid] = {"exe": exe, "cmdline": cmdline, "ppid": ppid, "uid": uid,
-                                  "args": ai_platform_args(exe, args) if isinstance(args, list)
+                                  "args": ai_program_args(exe, args) if isinstance(args, list)
                                   and all(isinstance(a, str) for a in args) else None,
                                   "argv0": hide_secrets(args[0]) if isinstance(args, list) and args
                                   and isinstance(args[0], str) else None,
@@ -32071,7 +32075,7 @@ AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA = {
     "pentagi":    {"domains": ["update.pentagi.com", "support.pentagi.com"]},
     "pentestgpt": {"paths": [".pentestgpt/sessions", ".pentestgpt/user_id"], "cmd": [r"-m\s+pentestgpt_agent\."]},
     # the image names are backdoored copies (ThreatDefence)
-    "artex":      {"cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s[^\n]{0,300}\b(?:tomicdd|congdonglinux)/artex\b"]},
+    "artex":      {"cmd": [r"^(?:\S*/)?(?:docker|podman|nerdctl)\s(?:[^\n]{0,100}\s)?(?:run|create)\s[^\n]{0,300}\b(?:tomicdd|congdonglinux)/artex\b"]},
     "cairn":      {"cmd": [r"--provider\s+cairn\b", r"/tmp/cairn-p(?:i|rompts)/", r"\bcairn\s+dispatch\b"]},
     "nebula":     {"cmd": [r"\bnebula-core\s+(?:runtime-service|serve|headless)\b", r"-m\s+nebula\.v3\.cli\b",
                            r"\bnebula-browserd\b"],
@@ -32082,7 +32086,7 @@ for _slug, _extra in AI_OFFENSIVE_FRAMEWORKS_1_18_EXTRA.items():
         AI_OFFENSIVE_FRAMEWORKS[_slug].setdefault(_k, [])
         AI_OFFENSIVE_FRAMEWORKS[_slug][_k] = list(AI_OFFENSIVE_FRAMEWORKS[_slug][_k]) + list(_v)
 for _slug, _meta in AI_OFFENSIVE_FRAMEWORKS_1_18.items():
-    _rec = {"procs": [], "modules": [], "markers": [], "mcp": False, "lineage": [], "strict": True,
+    _rec = {"procs": [], "modules": [], "markers": [], "mcp": False, "lineage": [],
             "source": _slug}
     _rec.update(_meta)
     AI_OFFENSIVE_FRAMEWORKS[_slug] = _rec
@@ -32091,6 +32095,7 @@ for _meta in AI_OFFENSIVE_FRAMEWORKS.values():
     _meta.setdefault("paths", [])
     _meta.setdefault("domains", [])
     _meta["_cmd_rx"] = [re.compile(p, re.I) for p in _meta["cmd"]]
+    _meta["_names"] = {n.lower() for n in _meta["procs"]} | {m.lower() for m in _meta["markers"] if m.lower().endswith(".py")}
 # rebuilt: the lineage list was compiled from the 1.15 catalog before the entries above were added
 AI_OFFENSIVE_LINEAGE = [
     (meta["name"], re.compile(r"\b(?:" + "|".join(meta["lineage"]) + r")\b", re.I))
@@ -32108,30 +32113,56 @@ _AAD_LAUNCHERS = _TOOLCHAIN_INTERP | {"bun", "deno", "npx", "uv", "uvx", "pipx",
                                       "python3.12", "python3.13", "python3.14"}
 
 
-def _aad_program_names(exe, cmdline):
-    """The names a process runs AS: its executable, argv[0], and for an interpreter or launcher the first
-    real argument (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run cochise`)."""
-    names = {os.path.basename((exe or "").strip()).lower()}
-    toks = [t for t in (cmdline or "").split() if t]
-    if toks:
-        first = os.path.basename(toks[0]).lower()
+# Options of those launchers whose value is the next word, and the ones that take code.
+_AAD_LAUNCHER_VALUES = frozenset("""--with --with-editable --with-requirements -p --python --from --extra --group --directory
+    --project --env-file --index-url --index --spec --pip-args --package --cwd -r --preload --config --import-map""".split())
+_AAD_LAUNCHER_CODE = {"-e", "--eval", "-c", "--call", "-command"}
+
+
+def _aad_cut(word, after):
+    """Whether `word`, from a command known only as text, may be just the start of a path with a space in it."""
+    for w in after if "/" in word else ():
+        if w.startswith(("-", "/")):
+            return False
+        if "/" in w or re.search(r"\.(?:py|js|mjs|cjs|ts|sh|rb|pl)$", w):
+            return True
+    return False
+
+
+def _aad_program_names(p):
+    """The names a process runs AS: its executable, argv[0], and for an interpreter or launcher the program it was given
+    (`python3 nyxstrike_server.py`, `python -m pentestagent`, `uv run cochise`). Not the other arguments: they can be any
+    folder or text. `p` is a process record, with its exact arguments in `args` if they are known."""
+    exe, text, exact = (p.get("exe") or "").strip(), (p.get("cmdline") or "")[:4096], bool(p.get("args"))
+    names = {os.path.basename(exe).lower()}
+    if exact:
+        words = p["args"]
+    elif exe and (text + " ").startswith(exe + " "):
+        words = [exe] + text[len(exe):].split()
+    else:
+        words = text.split()
+    if words and (exact or words[0] == exe or not _aad_cut(words[0], words[1:])):
+        first = os.path.basename(words[0]).lower()
         names.add(first)
-        if first in _AAD_LAUNCHERS or re.match(r"python\d", first):
-            rest = toks[1:]
-            i = 0
-            while i < len(rest):
-                t = rest[i]
-                if t == "-m" and i + 1 < len(rest):
-                    names.add(rest[i + 1].split(".")[0].lower())
+        entry, after, module = "", [], False
+        if re.fullmatch(r"(?:python|pypy)[\d.]*|node|nodejs", first):
+            entry, after, module = _aad_entry(words, exact)
+        elif first in _AAD_LAUNCHERS:
+            i = 1
+            while i < len(words):
+                t = words[i]
+                if t.lower() in _AAD_LAUNCHER_CODE:
                     break
-                if t in ("run", "x", "exec") and first in ("uv", "uvx", "bun", "npx", "pipx"):
+                if t in ("run", "x", "exec", "tool") and first in ("uv", "uvx", "bun", "npx", "pipx", "deno"):
                     i += 1
-                    continue
-                if t.startswith("-"):
-                    i += 1
-                    continue
-                names.add(os.path.basename(t).lower())
-                break
+                elif t.startswith("-"):
+                    i += 2 if t in _AAD_LAUNCHER_VALUES else 1
+                else:
+                    entry, after = t, words[i + 1:]
+                    break
+        if exact or not _aad_cut(entry, after):
+            entry = os.path.basename(entry).lower()
+            names.add(entry.split(".")[0] if module else entry)
     names.discard("")
     return names
 
@@ -32150,7 +32181,7 @@ def _aad_entry(words, exact=False):
     if not words:
         return "", [], False
     first, rest, i = os.path.basename(words[0]).lower(), words[1:], 0
-    python = bool(re.fullmatch(r"python[\d.]*", first))
+    python = bool(re.fullmatch(r"(?:python|pypy)[\d.]*", first))
     if not python and first not in ("node", "nodejs"):
         return words[0], rest, False
     while i < len(rest):
@@ -32174,6 +32205,8 @@ def _aad_entry(words, exact=False):
 # only the interpreter; what the process runs names the platform.
 AI_PLATFORM_PROGRAMS = {"raylet": "Ray", "langflow": "Langflow", "litellm": "LiteLLM"}
 _AI_PLATFORM_HINT = re.compile(r"ray|langflow|litellm|mlflow|flowise", re.I)
+_AI_PROGRAM_HINTS = {"ray", "langflow", "litellm", "mlflow", "flowise"}.union(*(m["_names"] for m in AI_OFFENSIVE_FRAMEWORKS.values()))
+_AI_PROGRAM_HINTS = tuple(sorted(n for n in _AI_PROGRAM_HINTS if not any(o != n and o in n for o in _AI_PROGRAM_HINTS)))
 _AI_PLATFORM_APP = re.compile(r"(mlflow\.server|langflow\.main|litellm\.proxy\.proxy_server)(?:\.\w+)*:.+")
 _AI_PLATFORM_APPS = {"mlflow.server": "MLflow", "langflow.main": "Langflow", "litellm.proxy.proxy_server": "LiteLLM"}
 # The servers that run such an application, and their options without a value. Any other option takes the next word.
@@ -32212,13 +32245,18 @@ def _served_app(server, args, exact=False):
     return ""
 
 
-def ai_platform_args(exe, args):
+def ai_program_hint(exe, words):
+    """Whether a process may be an AI platform or an offensive framework: Its command names one. A quick first look."""
+    text = " ".join((exe, *words))[:65536].lower()
+    return any(n in text for n in _AI_PROGRAM_HINTS)
+
+
+def ai_program_args(exe, args):
     """`args`, the exact arguments a process was started with (its name first), without Scouter's secrets, if it may be an
-    AI platform, or None. Kept only to tell what it runs: a command's text no longer shows where each argument ends."""
+    AI platform or an offensive framework, or None. Kept only to tell what it runs: a command's text no longer shows where
+    each argument ends."""
     args = [a[:4096] for a in (args or ())[:200]]
-    if args and any(_AI_PLATFORM_HINT.search(a) for a in [exe or ""] + args):
-        return hide_argv_secrets(args)
-    return None
+    return hide_argv_secrets(args) if args and ai_program_hint(exe or "", args) else None
 
 
 def _ray_dashboard(p):
@@ -32230,7 +32268,7 @@ def _ray_dashboard(p):
 def ai_platform_of(p):
     """The AI platform server a process is ("Ray", "Langflow", …), or "". Only what the process runs counts, so a command
     that mentions one, or serves a folder named after one, isn't it. `p` has `exe`, `cmdline` and, if they are known, the
-    exact arguments in `args` (see ai_platform_args). Going by `cmdline` alone, a doubtful one isn't a platform."""
+    exact arguments in `args` (see ai_program_args). Going by `cmdline` alone, a doubtful one isn't a platform."""
     if "runs_platform" in p:                                         # found while its arguments were known
         return p["runs_platform"]
     exe, exact = p.get("exe") or "", bool(p.get("args"))
@@ -32270,21 +32308,11 @@ def ai_platform_ancestor(chain):
 
 
 def offensive_frameworks_running(p):
-    """Slugs of the catalogued offensive frameworks this process is. 1.15 entries keep their original,
-    lenient match (any command-line token's file name); 1.18 entries are strict (the program it runs as)
-    or match a command-line signature."""
-    exe, cmd = p.get("exe") or "", p.get("cmdline") or ""
-    lenient = {os.path.basename(exe.strip()).lower()} | {os.path.basename(t).lower() for t in cmd.split() if t}
-    lenient.discard("")
-    strict = _aad_program_names(exe, cmd)
-    out = []
-    for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items():
-        names = {n.lower() for n in meta["procs"]} \
-            | {m.lower() for m in meta["markers"] if m.lower().endswith(".py")}
-        if (strict if meta.get("strict") else lenient) & names \
-                or (cmd and any(rx.search(cmd) for rx in meta["_cmd_rx"])):
-            out.append(slug)
-    return out
+    """Slugs of the catalogued offensive frameworks this process is: By the program it runs as, or by a command-line
+    signature. A command that only names one, such as a download, an editor or a folder, isn't it."""
+    cmd, names = p.get("cmdline") or "", _aad_program_names(p)
+    return [slug for slug, meta in AI_OFFENSIVE_FRAMEWORKS.items()
+            if names & meta["_names"] or (cmd and any(rx.search(cmd) for rx in meta["_cmd_rx"]))]
 
 
 def offensive_framework_path(meta, home=None):

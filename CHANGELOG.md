@@ -40,11 +40,14 @@ From VulnCheck's "Hunting for ARTEX" (December 2026).
 - **Exposed AI platforms:** AI Surface lists these five and raises a high finding when one is reachable from the network.
   It goes by the program that owns the port, because the ports themselves are common.
 - **Renamed ARTEX builds:** ScopeWeaver, AntiFox and `artex-ultra` are recognized as well.
-- **Fixed:** A command that only mentioned the word "artex" was reported as the framework running. Only the program itself
-  and its known container images count now.
 
 ### Fixed
 
+- **Commands that only name an attack framework (both agents):** `git clone …/strix`, `ls cairn` or a script in a folder
+  called `artex notes` was reported as that framework running, and `vim hexstrike-server.py` raised a high alert. Now it
+  has to be the program that runs, a container started from its image, or one of its known command lines.
+- **The browser extension's settings page (extension 1.0.2)** suggested the wrong port. It shows 28787 now, and
+  says what to do if the console has moved.
 - **The console froze on a computer that can't reach the internet (both agents):** The MCP supply-chain check waited for one
   lookup after another, and every page waited with it. Pages no longer wait for it. After a failed connection it tries
   again an hour later instead of at every scan, and keeps what it had learned about each publisher.

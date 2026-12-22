@@ -795,7 +795,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\bhexstrike[-_](?:server|mcp)\\b"
+     "value": "^(?:(?:\\S*/)?(?:(?:python|pypy)[\\d.]*|uvx?|pipx|node|bun)\\s+(?:(?:run|-(?!c\\s|-with)\\S+)\\s+){0,4})?(?:\\S*/)?hexstrike[-_](?:server|mcp)(?:\\.py)?(?:\\s|$)"
     }
    ],
    "description": "HexStrike AI is an autonomous offensive framework that bridges an LLM to 150+ attack tools over MCP, exposing a Flask control server (hexstrike-server) and an MCP bridge (hexstrike_mcp). Its process on a monitored host means AI-driven offensive tooling is staged here; Mandiant/GTIG and Check Point reported real-world abuse in 2025-2026. Keyed on the exact server/bridge process names \u2014 near-zero false positive.",
@@ -860,7 +860,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(?:wintermute\\.py|pentestgpt|hackingbuddygpt)\\b"
+     "value": "^(?:(?:\\S*/)?(?:(?:python|pypy)[\\d.]*|uvx?|pipx|node|bun)\\s+(?:(?:run|-(?!c\\s|-with)\\S+)\\s+){0,4})?(?:\\S*/)?(?:wintermute\\.py|(?:pentestgpt|hackingbuddygpt)(?:\\.\\w+)*)(?:\\s|$)"
     },
     {
      "field": "label",
@@ -870,7 +870,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "\\b(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\\.py\\b"
+     "value": "^(?:(?:\\S*/)?(?:(?:python|pypy)[\\d.]*|uvx?|pipx|node|bun)\\s+(?:(?:run|-(?!c\\s|-with)\\S+)\\s+){0,4})?(?:\\S*/)?(?:nyxstrike_(?:server|mcp)|lazyc2|lazyown_mcp)\\.py(?:\\s|$)"
     },
     {
      "field": "cmdline",

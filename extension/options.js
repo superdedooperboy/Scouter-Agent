@@ -42,7 +42,7 @@
           if (chrome.runtime.lastError) { show("No response from the extension worker.", "err"); return; }
           if (!r) { show("No response.", "err"); return; }
           if (!r.paired) { show("Not configured.", "err"); return; }
-          if (r.ok === false) { show("Couldn’t reach the agent (" + (r.error || "error") + "). Check the URL and that the agent is running.", "err"); return; }
+          if (r.ok === false) { show("Couldn’t reach the agent (" + (r.error || "error") + "). Check the URL and that the agent is running. Scouter 1.18.5 moved from port 8787 to 28787: If yours moved, pair again.", "err"); return; }
           show("✓ Connected to Scouter agent v" + (r.version || "?") + (r.armed ? " (armed)" : " (scouting)") + ".", "ok");
         });
       });

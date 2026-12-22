@@ -12,6 +12,8 @@ Pure stdlib. Run from the agent folder:  python3 -m unittest discover -s tests -
 """
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -447,17 +449,50 @@ class Artex(unittest.TestCase):
            ("/usr/local/bin/uv", "uv run --with litellm app.py"), ("/usr/local/bin/uvx", "uvx --with langflow jupyter lab"),
            ("/usr/bin/python3", "python3 -W mlflow app.py server"), ("/usr/bin/python3", "python3 - mlflow server"),
            ("/usr/local/bin/node", "node --title flowise start.js"), ("/usr/local/bin/node", "node -r flowise start"),
-           ("/bin/sh", "langflow.sh start"), ("/usr/bin/python3", "python3 langflow.py"))
+           ("/bin/sh", "langflow.sh start"), ("/usr/bin/python3", "python3 langflow.py"),
+           # arguments with a space in them: a label, a path, an option of the interpreter
+           ("/usr/bin/python3", "python3 -m gunicorn --name 'shop mlflow.server:app' shop:app"),
+           ("/usr/bin/python3", "python3 -m gunicorn --name='shop mlflow.server:app' shop:app"),
+           ("/usr/bin/python3", "python3 -m gunicorn -b :8000 -e 'A=b mlflow.server:app' shop:app"),
+           ("/usr/bin/python3", "python3 -m uvicorn --log-config '/srv/my mlflow.server:app' shop:app"),
+           ("/usr/bin/python3", "python3 '/srv/langflow notes/app.py'"), ("/usr/bin/python3", "python3 '/srv/litellm test/app.py' --port 1"),
+           ("/usr/bin/python3", "python3 -W 'ignore:old mlflow ui' app.py"), ("/usr/bin/python3", "python3 '-Wignore:old mlflow ui' app.py"),
+           ("/usr/local/bin/node", "node --title 'my flowise start' web.js"), ("/usr/local/bin/node", "node --title='my flowise start' web.js"))
+    # What only the exact arguments can tell. The command's text alone is in doubt, and then it isn't one.
+    DOUBTFUL = (("MLflow", "/usr/bin/python3", "python3 -m gunicorn --name 'production API' mlflow.server:app"),
+                ("MLflow", "/usr/bin/python3", "python3 -m gunicorn --name shop mlflow.server:app"),
+                ("MLflow", "/usr/bin/python3", "python3 -m gunicorn --name '' -b :80 mlflow.server:app"),
+                ("MLflow", "/usr/bin/python3", "python3 -m uvicorn --app-dir '/srv/my apps' --port 1 mlflow.server.fastapi_app:app"),
+                ("MLflow", "/usr/bin/python3", "'/srv/my venv/bin/python' '/srv/my venv/bin/mlflow' server"),
+                ("Langflow", "/usr/bin/python3", "python3 '/srv/my venv/bin/langflow' run"),
+                ("Flowise", "/usr/local/bin/node", "node --title 'my flows' /usr/local/bin/flowise start"))
+    IN_DOUBT = ("--name shop:app", "--access-log -", "-W ignore", "-X dev", "-r dotenv/config")   # of PLATFORMS, as text
+
+    @staticmethod
+    def started(exe, cmd, **extra):
+        """The record of a process started with `cmd` in a shell: its text, and its exact arguments."""
+        args = [cmd] if re.match(r"ray::|gunicorn: ", cmd) else shlex.split(cmd)
+        return dict({"exe": exe, "cmdline": " ".join(args), "args": agent.ai_platform_args(exe, args)}, **extra)
+
+    def as_text(self, exe, cmd, **extra):
+        p = self.started(exe, cmd, **extra)
+        del p["args"]
+        return p
+
+    def cases(self):
+        """(platform or "", record) for every command above, with its arguments and as text."""
+        for want, exe, cmd in self.PLATFORMS + self.DOUBTFUL + tuple(("",) + c for c in self.NOT):
+            yield want, self.started(exe, cmd)
+            doubt = (want, exe, cmd) in self.DOUBTFUL or any(x in cmd for x in self.IN_DOUBT)
+            yield "" if doubt else want, self.as_text(exe, cmd)
 
     def test_platforms_are_known_by_what_they_run(self):
-        for want, exe, cmd in self.PLATFORMS:
-            self.assertEqual(agent.ai_platform_of(exe, cmd), want, cmd)
-        for exe, cmd in self.NOT:
-            self.assertEqual(agent.ai_platform_of(exe, cmd), "", cmd)
+        for want, p in self.cases():
+            self.assertEqual(agent.ai_platform_of(p), want, p)
 
-    def under(self, exe, cmd, child):
+    def under(self, parent, child):
         """The rule's answer for `child` run by a shell that the program started."""
-        procs = {10: {"exe": exe, "cmdline": cmd, "ppid": 1}, 11: {"exe": "/bin/sh", "cmdline": "sh -c x", "ppid": 10}}
+        procs = {10: dict(parent, ppid=1), 11: {"exe": "/bin/sh", "cmdline": "sh -c x", "ppid": 10}}
         n = proc(12, "sh", child, ppid=11)
         agent.enrich_process_lineage([n], procs)
         return self.fires(n, "b-ai-platform-rce")
@@ -467,32 +502,88 @@ class Artex(unittest.TestCase):
                "printenv OPENAI_API_KEY", "cat /proc/1/environ", "sh -c x=$(id)")
         ordinary = ("sh -c nvidia-smi -L", "/bin/sh -c python train.py --id 5", "sh -c id -u", "hostname", "env python3 job.py",
                     "sh -c grep id /etc/passwd", "bash -c export RUN_ID=3; python3 eval.py", "sh -c echo id", "uv run job.py")
-        for _, exe, cmd in self.PLATFORMS:
-            for c in bad:
-                self.assertTrue(self.under(exe, cmd, c), (cmd, c))
-            for c in ordinary:
-                self.assertFalse(self.under(exe, cmd, c), (cmd, c))
+        for want, p in self.cases():
+            for c in bad if want else bad[:2]:
+                self.assertEqual(self.under(p, c), bool(want), (p, c))
+            for c in ordinary if want else ():
+                self.assertFalse(self.under(p, c), (p, c))
         for c in bad:                                            # the same commands anywhere else are somebody at work
-            self.assertFalse(self.under("/usr/bin/python3", "python3 app.py", c), c)
+            self.assertFalse(self.under({"exe": "/usr/bin/python3", "cmdline": "python3 app.py"}, c), c)
+
+    @staticmethod
+    def listening(p, *where):
+        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
+        return c._gather_runtimes({5: p}, {5: [{"state": "LISTEN", "laddr": a, "lport": str(n), "raddr": "", "rport": "", "proto": "TCP"}
+                                              for a, n in where]})
 
     def test_an_exposed_platform_is_reported_by_its_owner_not_its_port(self):
-        def listen(addr, port):
-            return {"state": "LISTEN", "laddr": addr, "lport": str(port), "raddr": "", "rport": "", "proto": "TCP"}
-
-        c = agent.AISurfaceCollector(enabled=True, endpoints=None)
-        for want, exe, cmd in self.PLATFORMS:
-            rows = c._gather_runtimes({5: {"exe": exe, "cmdline": cmd}}, {5: [listen("0.0.0.0", 8265), listen("127.0.0.1", 8266),
-                                                                             listen("0.0.0.0", 61000)]})
-            if want == "Ray" and "dashboard.py" not in cmd:      # the cluster's own ports are always open
-                self.assertEqual(rows, [], cmd)
+        for want, p in self.cases():                             # a file server for a platform's folder isn't one
+            rows = self.listening(p, ("0.0.0.0", 8265), ("127.0.0.1", 8266), ("0.0.0.0", 61000))
+            rows = [r for r in rows if r.get("platform")]
+            if not want or (want == "Ray" and "dashboard.py" not in p["cmdline"]):   # Ray's own ports are always open
+                self.assertEqual(rows, [], p)
                 continue
-            self.assertEqual([(r["name"], r["port"], r["public"]) for r in rows], [(want, 8265, True), (want, 8266, False)], cmd)
-        self.assertEqual(c._gather_runtimes({5: {"exe": "/usr/bin/python3", "cmdline": "python3 app.py"}},
-                                            {5: [listen("0.0.0.0", 7860)]}), [])
-        for exe, cmd in self.NOT:                                # a file server for a platform's folder, for one
-            rows = c._gather_runtimes({5: {"exe": exe, "cmdline": cmd}}, {5: [listen("0.0.0.0", 8000)]})
-            self.assertEqual([r for r in rows if r.get("platform")], [], cmd)
-            self.assertFalse(self.under(exe, cmd, "whoami"), cmd)
+            self.assertEqual([(r["name"], r["port"], r["public"]) for r in rows], [(want, 8265, True), (want, 8266, False)], p)
+        self.assertEqual(self.listening({"exe": "/usr/bin/python3", "cmdline": "python3 app.py"}, ("0.0.0.0", 7860)), [])
+
+    # (the platform, the arguments of a Gunicorn started for real)
+    LABELS = (("", ["--name", "shop mlflow.server:app", "shop:app"]), ("MLflow", ["--name", "production API", "mlflow.server:app"]),
+              ("MLflow", ["--name", "shop", "mlflow.server:app"]), ("MLflow", ["--name", "", "mlflow.server:app"]),
+              ("", ["--name", "", "shop:app", "mlflow.server:app"]), ("MLflow", ["--name", "café 日本", "mlflow.server:app"]),
+              ("", ["-e", "A=1\nmlflow.server:app", "shop:app"]))
+
+    @unittest.skipUnless(MAC or os.path.isdir("/proc/self"), "needs /proc")
+    def test_the_arguments_stay_apart_from_the_process_table_to_the_alert(self):
+        """Real processes, read the way the agent reads them."""
+        with tempfile.TemporaryDirectory() as d:
+            server = os.path.join(d, "gunicorn")
+            with open(server, "w") as f:
+                f.write("import sys, time\nprint('up', flush=True)\ntime.sleep(60)\n")
+            running = []
+            try:
+                for want, args in self.LABELS:
+                    c = subprocess.Popen([sys.executable, server] + args, stdout=subprocess.PIPE,
+                                         env=dict(os.environ, SCOUTER_TEST_ENV="not-an-argument"))
+                    running.append((want, args, c))
+                for _, _, c in running:
+                    c.stdout.readline()
+                procs = agent.collect_processes()
+                for want, args, c in running:
+                    p = procs[c.pid]
+                    self.assertEqual(p["args"][1:], [server] + args)
+                    self.assertEqual(agent.process_args(c.pid) if MAC else p["args"], p["args"])
+                    self.assertEqual([r["name"] for r in self.listening(p, ("0.0.0.0", 8000))], [want] if want else [], args)
+                    self.assertEqual(self.under(p, "whoami"), bool(want), args)
+            finally:
+                for _, _, c in running:
+                    c.kill()
+                    c.wait()
+                    c.stdout.close()
+        self.assertIsNone(procs[os.getpid()].get("args"))         # only for a process that may be a platform
+
+    def test_the_arguments_stay_apart_for_a_program_that_already_ended(self):
+        for want, args in self.LABELS:
+            args = ["python3", "-m", "gunicorn"] + args
+            live = agent.ESFCollector() if MAC else agent.RealtimeEvents()
+            if MAC:
+                live._on_exec({"args": args, "target": {"executable": {"path": "/usr/bin/python3"}, "audit_token": {"pid": 10, "euid": 0},
+                                                        "ppid": 1}}, {})
+            else:
+                with mock.patch.object(live, "_proc_read", lambda pid: ("/usr/bin/python3", " ".join(args), 1, 0)), \
+                        mock.patch.object(agent, "_read_proc", lambda pid, name: "\0".join(args + [""]).encode()):
+                    live._on_exec(10)
+            with mock.patch.object(agent, "score_process", lambda *a: (50, [])):       # only a flagged one gets a node
+                live._on_exit({"process": {"audit_token": {"pid": 10}}} if MAC else 10)
+            (_, node), = live.flagged_exec.values()
+            child = proc(12, "sh", "whoami", ppid=10)
+            agent.enrich_process_lineage([node, child], {})
+            self.assertEqual(self.fires(child, "b-ai-platform-rce"), bool(want), args)
+
+    def test_only_a_possible_platform_keeps_its_arguments_and_no_secret(self):
+        self.assertIsNone(agent.ai_platform_args("/usr/bin/python3", ["python3", "app.py", "--name", "a b"]))
+        self.assertIsNone(agent.ai_platform_args("/usr/bin/python3", None))
+        got = agent.ai_platform_args("/usr/bin/python3", ["python3", "agent.py", "--mesh-token", "s3cret", "mlflow"])
+        self.assertEqual(got, ["python3", "agent.py", "--mesh-token", agent.SECRET_HIDDEN, "mlflow"])
 
 
 class BuiltinRules(unittest.TestCase):

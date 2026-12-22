@@ -2998,8 +2998,27 @@ def is_loopback_addr(ip):
 # Collectors
 # ---------------------------------------------------------------------------
 
+def process_args(pid):
+    """The exact arguments of a running process, its name first, or None. macOS tells them to root and to the process's own
+    user. Its environment follows them in the same answer and is left out."""
+    try:
+        sysctl = ctypes.CDLL(None).sysctl
+        sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                           ctypes.c_void_p, ctypes.c_size_t]
+        size = ctypes.c_size_t(1 << 20)                              # the most a command can hold (ARG_MAX)
+        buf = ctypes.create_string_buffer(size.value)
+        if sysctl((ctypes.c_int * 3)(1, 49, int(pid)), 3, buf, ctypes.byref(size), None, 0):      # CTL_KERN, KERN_PROCARGS2
+            return None
+        count = struct.unpack_from("i", buf)[0]                      # then the program's path, zeros, and the arguments
+        rest = ctypes.string_at(ctypes.addressof(buf) + 4, max(0, size.value - 4)).partition(b"\0")[2].lstrip(b"\0")
+        return [a.decode("utf-8", "replace") for a in rest.split(b"\0")[:count]] or None
+    except (OSError, ValueError, AttributeError, struct.error):
+        return None
+
+
 def collect_processes():
-    """Return {pid: {pid, ppid, uid, user, cpu, mem, state, elapsed, exe, cmdline, argv}}."""
+    """Return {pid: {pid, ppid, uid, user, cpu, mem, state, elapsed, exe, cmdline, argv}}. `argv` is cut from the text at the
+    spaces. A process that may be an AI platform also has its exact arguments, in `args`."""
     procs = {}
     # Full command line (with args). user assumed single token; command is the rest.
     rc, out, _ = run(["ps", "-axww", "-o", "pid=,ppid=,uid=,user=,pcpu=,pmem=,stat=,etime=,command="])
@@ -3046,6 +3065,8 @@ def collect_processes():
             if not exe and toks:
                 p["exe"] = toks[0]
             p["argv"] = toks[1:]
+        if _AI_PLATFORM_HINT.search(p["exe"]) or _AI_PLATFORM_HINT.search(cmd):
+            p["args"] = ai_platform_args(p["exe"], process_args(p["pid"]))
     return procs
 
 
@@ -16923,9 +16944,8 @@ class AISurfaceCollector:
         # AI platforms (Ray, Langflow, LiteLLM, MLflow, Flowise): only a process that is one, and what it listens on.
         # For Ray that is the dashboard, which takes jobs. Its other parts always listen, for the rest of the cluster.
         for pid, p in procs.items():
-            cmd = p.get("cmdline") or ""
-            name = ai_platform_of(p.get("exe") or "", cmd)
-            if not name or (name == "Ray" and not _ray_dashboard(cmd)):
+            name = ai_platform_of(p)
+            if not name or (name == "Ray" and not _ray_dashboard(p)):
                 continue
             for c in net.get(pid) or ():
                 lport = str(c.get("lport") or "")
@@ -18756,6 +18776,8 @@ class ESFCollector:
             self.counts["exec"] += 1
             if pid is not None:
                 self.live[pid] = {"exe": exe, "cmdline": cmdline, "ppid": ppid, "uid": uid,
+                                  "args": ai_platform_args(exe, args) if isinstance(args, list)
+                                  and all(isinstance(a, str) for a in args) else None,
                                   "argv0": hide_secrets(args[0]) if isinstance(args, list) and args
                                   and isinstance(args[0], str) else None,
                                   "signing_id": signing_id, "platform": platform_bin, "start": now}
@@ -18819,6 +18841,8 @@ class ESFCollector:
                        "lifetime_s": round(lifetime, 3),
                        "elapsed": None, "cpu": None, "mem": None, "state": "exited"},
         }
+        if info.get("args"):
+            node["detail"]["runs_platform"] = ai_platform_of(info)
         # Decide whether it's worth surfacing: keep if scoring already flags it OR a built-in
         # detection would (tested on a copy so the authoritative single pass runs later in the
         # builder without duplicated reasons).
@@ -31535,24 +31559,25 @@ def enrich_process_lineage(nodes, procs=None, max_depth=8):
     by_pid = {}
     for pid, p in (procs or {}).items():           # the live snapshot is authoritative
         nm = os.path.basename(p.get("exe") or ((p.get("cmdline") or "").split(" ") or [""])[0] or "")
-        by_pid[pid] = (nm or str(pid), p.get("ppid"), p.get("cmdline") or "")
+        by_pid[pid] = (nm or str(pid), p.get("ppid"), p)
     for n in nodes:                                # fill gaps from nodes (e.g. exited ESF execs)
         if n.get("type") != "process":
             continue
         d = n.get("detail") or {}
         pid = d.get("pid")
         if pid is not None and pid not in by_pid:
-            by_pid[pid] = (n.get("label") or str(pid), d.get("ppid"), d.get("cmdline") or "")
+            by_pid[pid] = (n.get("label") or str(pid), d.get("ppid"), d)
     for n in nodes:
         if n.get("type") != "process":
             continue
         d = n.setdefault("detail", {})
-        chain, cmds, seen, cur, depth = [], [], set(), d.get("ppid"), 0
+        chain, cmds, records, seen, cur, depth = [], [], [], set(), d.get("ppid"), 0
         while cur is not None and cur in by_pid and cur not in seen and depth < max_depth:
             seen.add(cur)
-            nm, nxt, pcmd = by_pid[cur]
+            nm, nxt, p = by_pid[cur]
             chain.append(nm)
-            cmds.append((nm, pcmd))
+            cmds.append((nm, p.get("cmdline") or ""))
+            records.append(p)
             cur, depth = nxt, depth + 1
         if chain:
             d["ppid_name"] = chain[0]
@@ -31562,7 +31587,7 @@ def enrich_process_lineage(nodes, procs=None, max_depth=8):
             anc_ai = ai_ancestor_of(cmds)
             if anc_ai:
                 d["ai_ancestor"] = anc_ai
-            platform_ai = ai_platform_ancestor(cmds)
+            platform_ai = ai_platform_ancestor(records)
             if platform_ai:
                 d["ai_platform"] = platform_ai
 
@@ -32116,29 +32141,32 @@ _AAD_NODE_VALUES = {"-r", "--require", "--import", "--loader", "--experimental-l
                     "--diagnostic-dir", "--redirect-warnings", "--icu-data-dir", "--openssl-config"}
 
 
-def _aad_entry(cmdline):
-    """What a command line runs, as (program, its arguments, whether it is a Python module): For Python and Node the
-    script or module they were given, and "" for code from the command line or standard input. The other arguments never
-    name it: they can be any folder or text. A tool that starts another program, such as uv or npx, is only itself."""
-    toks = (cmdline or "").split()
-    if not toks:
+def _aad_entry(words, exact=False):
+    """What a command runs, as (program, its arguments, whether it is a Python module): For Python and Node the script
+    or module they were given, and "" for code from the command line or standard input. The other arguments never name
+    it: they can be any folder or text. A tool that starts another program, such as uv or npx, is only itself. `words`
+    are its arguments if `exact`. If not, they are only its text cut at the spaces, where the end of an option's value
+    can't be seen: after an option that can hold a space, the answer is ""."""
+    if not words:
         return "", [], False
-    first, rest, i = os.path.basename(toks[0]).lower(), toks[1:], 0
+    first, rest, i = os.path.basename(words[0]).lower(), words[1:], 0
     python = bool(re.fullmatch(r"python[\d.]*", first))
     if not python and first not in ("node", "nodejs"):
-        return toks[0], rest, False
+        return words[0], rest, False
     while i < len(rest):
         t = rest[i]
         if not t.startswith("-"):
             return t, rest[i + 1:], False
-        m = re.match(r"-[bBdEiIOPqsSuvx]*([cmWX])(.*)", t) if python else None
+        m = re.match(r"-[bBdEiIOPqsSuvx]*([cmWX])(.*)", t, re.S) if python else None
         if m and m.group(1) == "m":
             rest = ([m.group(2)] if m.group(2) else []) + rest[i + 1:]
             return (rest[0], rest[1:], True) if rest else ("", [], False)
         if t == "-" or (m and m.group(1) == "c") or (not python and t in ("-c", "-e", "-p", "-pe", "--eval", "--print")):
             break
         own = (m and not m.group(2)) or t == "--check-hash-based-pycs" if python else t in _AAD_NODE_VALUES
-        i += 2 if own else 1                                         # the option's value is the next word
+        if not exact and (own or m or not re.fullmatch(r"[^=]*(=\d+)?", t)):
+            break
+        i += 2 if own else 1                                         # the option's value is the next argument
     return "", [], False
 
 
@@ -32160,13 +32188,14 @@ _APP_SERVER_FLAGS = {
     "hypercorn": "-D --daemon --debug --reload -h --help",
 }
 _APP_SERVER_FLAGS = {k: frozenset(v.split()) for k, v in _APP_SERVER_FLAGS.items()}
+# Options whose value never holds a space, for a command known only as text.
+_APP_SERVER_ONE_WORD = frozenset("""-b --bind -w --workers -k --worker-class --threads -t --timeout --graceful-timeout --keep-alive
+    --max-requests --host --port --log-level --loop --http --ws --lifespan --interface""".split())
 
 
-def _served_app(server, args):
+def _served_app(server, args, exact=False):
     """The application an app server was given, found the way the server finds it: its first argument that is neither an
-    option nor an option's value."""
-    if server == "gunicorn:":                                        # its processes are titled "gunicorn: worker [app]"
-        return args[1].strip("[]") if len(args) > 1 else ""
+    option nor an option's value. For words cut from text (see _aad_entry), "" if a value before it could hold a space."""
     i = 0
     while i < len(args):
         t = args[i]
@@ -32174,49 +32203,69 @@ def _served_app(server, args):
             return "".join(args[i + 1:i + 2])
         if not t.startswith("-"):
             return t
-        alone = t in _APP_SERVER_FLAGS[server] or "=" in t or (len(t) > 2 and t[1] != "-")       # the last: -w4
-        i += 1 if alone else 2
+        if t in _APP_SERVER_FLAGS[server]:
+            i += 1
+            continue
+        if not exact and (t.split("=")[0] if t.startswith("--") else t[:2]) not in _APP_SERVER_ONE_WORD:
+            return ""
+        i += 1 if "=" in t or (len(t) > 2 and t[1] != "-") else 2     # -w4, --workers=4, or the value is the next one
     return ""
 
 
-def _ray_dashboard(cmdline):
-    return _aad_entry((cmdline or "")[:4096])[0].endswith("/ray/dashboard/dashboard.py")
+def ai_platform_args(exe, args):
+    """`args`, the exact arguments a process was started with (its name first), without Scouter's secrets, if it may be an
+    AI platform, or None. Kept only to tell what it runs: a command's text no longer shows where each argument ends."""
+    args = [a[:4096] for a in (args or ())[:200]]
+    if args and any(_AI_PLATFORM_HINT.search(a) for a in [exe or ""] + args):
+        return hide_argv_secrets(args)
+    return None
 
 
-def ai_platform_of(exe, cmdline):
+def _ray_dashboard(p):
+    args = p.get("args")
+    words = args or (p.get("cmdline") or "")[:4096].split()
+    return _aad_entry(words, bool(args))[0].endswith("/ray/dashboard/dashboard.py")
+
+
+def ai_platform_of(p):
     """The AI platform server a process is ("Ray", "Langflow", …), or "". Only what the process runs counts, so a command
-    that mentions one, or serves a folder named after one, isn't it."""
-    cmd = (cmdline or "")[:4096]
-    if not _AI_PLATFORM_HINT.search(cmd) and not _AI_PLATFORM_HINT.search(exe or ""):
+    that mentions one, or serves a folder named after one, isn't it. `p` has `exe`, `cmdline` and, if they are known, the
+    exact arguments in `args` (see ai_platform_args). Going by `cmdline` alone, a doubtful one isn't a platform."""
+    if "runs_platform" in p:                                         # found while its arguments were known
+        return p["runs_platform"]
+    exe, exact = p.get("exe") or "", bool(p.get("args"))
+    text = p["args"][0] if exact else (p.get("cmdline") or "")[:4096]
+    words = p["args"] if exact else text.split()
+    if not any(_AI_PLATFORM_HINT.search(w) for w in (exe, text, *words)):
         return ""
-    if cmd.startswith("ray::"):                                      # a Ray worker's title
+    if text.startswith("ray::"):                                     # a Ray worker's title
         return "Ray"
-    entry, args, module = _aad_entry(cmd)
+    title = re.fullmatch(r"gunicorn: [\w-]+ \[(.*)\]\s*", text)      # "gunicorn: worker [app]"
+    entry, args, module = _aad_entry(words, exact)
     name = os.path.basename(entry).lower()
     name = name.split(".")[0] if module else name
-    for prog in (os.path.basename(exe or "").lower(), name):
-        if prog in AI_PLATFORM_PROGRAMS:
-            return AI_PLATFORM_PROGRAMS[prog]
-    if _ray_dashboard(cmd):
+    prog = os.path.basename(exe).lower()
+    if prog in AI_PLATFORM_PROGRAMS:
+        return AI_PLATFORM_PROGRAMS[prog]
+    # in text, "/srv/langflow notes/app.py" may be one path
+    if name in AI_PLATFORM_PROGRAMS and (exact or not args or args[0].startswith("-") or args[0] == "run"):
+        return AI_PLATFORM_PROGRAMS[name]
+    if _ray_dashboard(p):
         return "Ray"
     if name == "mlflow" and args[:1] in (["server"], ["ui"]):
         return "MLflow"
     if (name == "flowise" or re.search(r"/flowise/bin/run(?:\.js)?$", entry)) and args[:1] == ["start"] \
             or re.search(r"/flowise/dist/index\.js$", entry):
         return "Flowise"
-    if name in _APP_SERVER_FLAGS or name == "gunicorn:":
-        m = _AI_PLATFORM_APP.fullmatch(_served_app(name, args))
+    if title or name in _APP_SERVER_FLAGS:
+        m = _AI_PLATFORM_APP.fullmatch(title.group(1) if title else _served_app(name, args, exact))
         return _AI_PLATFORM_APPS[m.group(1)] if m else ""
     return ""
 
 
 def ai_platform_ancestor(chain):
-    """The nearest AI platform in an ancestry given as [(name, cmdline), ...], nearest parent first, or ""."""
-    for name, cmd in chain:
-        product = ai_platform_of(name, cmd)
-        if product:
-            return product
-    return ""
+    """The nearest AI platform in an ancestry given as process records, nearest parent first, or ""."""
+    return next((name for name in map(ai_platform_of, chain) if name), "")
 
 
 

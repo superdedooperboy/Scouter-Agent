@@ -4,7 +4,9 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [Unreleased]
+## [1.18.5] — Unreleased
+
+A new default port, and detections for the ARTEX attack framework and the AI platforms it goes after.
 
 ### The console moved to port 28787 (both agents)
 
@@ -22,8 +24,10 @@ longer said which of the two was running. The new default is 28787.
 
 From VulnCheck's "Hunting for ARTEX" (December 2026).
 
-- **ARTEX markers:** A command line or file with a string ARTEX leaves on a target raises a high alert. A command that
-  searches for one doesn't. An operator can change these strings, so no match proves nothing.
+- **ARTEX markers:** A command line with a string ARTEX leaves on a target raises a high alert. Searching for one
+  doesn't.
+- **ARTEX files:** One of its proof files in a temporary folder or a web folder raises a high alert. Scouter looks every
+  five minutes. An operator can change these names and strings, so finding none proves nothing.
 - **AI platform break-ins:** A command under Ray, Langflow, LiteLLM, MLflow or Flowise that asks which user it is, looks
   for API keys in the environment, or reads another process's environment raises a high alert. These platforms run as
   Python or Node, so Scouter now knows them by the program they run. Custom rules can use it: The new process field is
@@ -33,6 +37,11 @@ From VulnCheck's "Hunting for ARTEX" (December 2026).
 - **Renamed ARTEX builds:** ScopeWeaver, AntiFox and `artex-ultra` are recognized as well.
 - **Fixed:** A command that only mentioned the word "artex" was reported as the framework running. Only the program itself
   and its known container images count now.
+
+### Fixed
+
+- **A rule that a crafted command could slow down (macOS):** The compile-from-a-temp-folder rule took minutes on a command
+  line made of tens of thousands of blank lines, and the scan waited for it. It matches the same commands as before.
 
 ## [1.18.4] — 2026-12-21
 

@@ -1375,7 +1375,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "^(?![\\s\\S]*?\\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\\s[^;&\\n]{0,80}?(?i:artx|artex|VFY19_))[\\s\\S]*?(?:ARTEX_MARK|ARTEXVRFY\\d|ARTEX_WRITE_PROBE|ARTX_PERSIST_OK|ARTX\\d{4,}_OK|\\bVFY19_\\w|\\bJOB_END_i?\\d|/\\.artex_id\\b|/artx_created_|\\bartex-(?:i\\d{3,}|probe-\\d)|\\bARTEX_i\\d{3,}|ArtexFleet-Recon|\\bArtexProbe\\b|artx-security|Artx#2026wp|X-ARTX-KEY)"
+     "value": "(?:^|[;&\\n])(?![^;&\\n]*?\\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\\s)[^;&\\n]*?(?:ARTEX_MARK|ARTEXVRFY\\d|ARTEX_WRITE_PROBE|ARTX_PERSIST_OK|ARTX\\d{4,}_OK|\\bVFY19_\\w|\\bJOB_END_i?\\d|/\\.artex_id\\b|/artx_created_|\\bartex-(?:i\\d{3,}|probe-\\d)|\\bARTEX_i\\d{3,}|ArtexFleet-Recon|\\bArtexProbe\\b|artx-security|Artx#2026wp|X-ARTX-KEY)"
     }
    ],
    "description": "A command line carrying a string the ARTEX agentic attack framework writes on the machines it attacks: Its command-injection markers, job and task numbers, probe account, user agents and default password. On a server it means an ARTEX payload ran here. High confidence, but only for operators who kept the defaults: No match says nothing about whether ARTEX was used. Sources: VulnCheck (December 2026), the FBI and ThreatDefence/agentic-attack-detections.",
@@ -1398,7 +1398,7 @@
      "value": "/(?:\\.artex_id|artx_created_\\w+|artx[0-9a-z]{4,}\\.(?:txt|jspx?|php))$"
     }
    ],
-   "description": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target (.artex_id, artx_created_N, artx<random>.txt in a web folder). Look at what wrote it and when.",
+   "description": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target (.artex_id, artx_created_N, artx<random>.txt in a web folder). Scouter looks for them every five minutes in temporary folders and the usual web folders (--webshell-webroot adds more). Look at what wrote it and when.",
    "confidence": 3,
    "confidence_label": "strong"
   },
@@ -1420,7 +1420,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:(?:^|[;&|(\\x60]\\s*|\\s-l?c\\s+[\\\"']?\\s*)(?:/usr/bin/)?(?:id|whoami)\\s*(?:$|[;&|)>\\x60\\\"']|2>)|\\b[ef]?grep\\b[^|;\\n]{0,60}(?i:api[_-]?key|openai|anthropic|secret)|\\bprintenv\\s+\\w*(?:KEY|TOKEN|SECRET)|/proc/(?:self|\\d+|\\*)/environ\\b)"
+     "value": "(?:(?:^|[;&|(\\x60\\n]|\\s-l?c\\s)[ \\t]*(?:[\\\"'][ \\t]*)?(?:/usr/bin/)?(?:id|whoami)[ \\t]*(?:$|[;&|)>\\x60\\\"'\\n]|2>)|\\b[ef]?grep\\b[^|;\\n]{0,60}(?i:api[_-]?key|openai|anthropic|secret)|\\bprintenv\\s+\\w*(?:KEY|TOKEN|SECRET)|/proc/(?:self|\\d+|\\*)/environ\\b)"
     }
    ],
    "description": "A process under an AI platform (Ray, Langflow, LiteLLM, MLflow or Flowise) that asks which user it runs as, searches the environment for API keys, or reads another process's environment. Attackers do this right after breaking in, and AI attack frameworks go after these platforms for the model keys they hold. The platforms run as python or node, so Scouter recognizes them by the program they run, not by process name. Ray starts shells for ordinary jobs, so a shell alone doesn't match.",
@@ -1880,7 +1880,7 @@
     {
      "field": "cmdline",
      "op": "regex",
-     "value": "(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s(?:(?!(?:^|[;|&(\\n\\\"']\\s*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s)[^\\n;|&])*(?:-o\\s+|[(\\\"']\\s*[^\\s;|&(\\\"']*)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
+     "value": "(?:^|[;|&(\\n\\\"'][^\\S\\n]*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s(?:(?!(?:^|[;|&(\\n\\\"'][^\\S\\n]*)(?:[^\\s;|&(\\\"']*/)?(gcc|clang|cc|g\\+\\+|clang\\+\\+)\\s)[^\\n;|&])*(?:-o\\s+|[(\\\"']\\s*[^\\s;|&(\\\"']*)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"
     },
     {
      "field": "cmdline",

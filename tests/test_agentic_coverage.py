@@ -343,7 +343,8 @@ class Artex(unittest.TestCase):
     def test_markers(self):
         for c in ("sh -c echo ARTEX_MARK_134", "sh -c echo ARTEXVRFY19_B_1765; id; hostname", "cat /app/.artex_id",
                   "bash -c for N in 1 2; do id > /tmp/artx_created_$N; done", "curl -A artex-i28722 http://10.0.0.1/",
-                  "sh -c env | grep -i API_KEY; echo ARTEX_MARK_9", "sh -c id\necho ARTX_PERSIST_OK"):
+                  "sh -c env | grep -i API_KEY; echo ARTEX_MARK_9", "sh -c id\necho ARTX_PERSIST_OK",
+                  "sh -c find / -name .artex_id; echo ARTEX_MARK_1", "grep artex /etc/hosts && echo ARTEXVRFY19_B_1"):
             self.assertTrue(self.fires(proc(1, "sh", c), "b-artex-marker"), c)
 
     def test_searching_for_a_marker_or_naming_the_tool_is_not_one(self):
@@ -354,7 +355,8 @@ class Artex(unittest.TestCase):
 
     def test_a_long_command_is_quick(self):
         rules = [r for r in agent.BUILTIN_RULES if r["id"] in ("b-artex-marker", "b-ai-platform-rce")]
-        for c in ("grep " * 13000, "grep a" * 11000, "ARTEX" * 13000, "; " * 32000, "\n" * 64000, "sh -c " * 11000):
+        for c in ("grep " * 13000, "grep a" * 11000, "ARTEX" * 13000, "; " * 32000, "\n" * 64000, "sh -c " * 11000, "\t" * 64000,
+                  "sh -c " + " " * 64000, "id" + " " * 64000, ";\t" * 32000, "sh -c '" + "\t" * 64000):
             t = time.monotonic()
             agent.apply_node_rules(proc(1, "sh", c, ai_platform="Ray"), rules)
             self.assertLess(time.monotonic() - t, 2, c[:12])
@@ -370,6 +372,21 @@ class Artex(unittest.TestCase):
             n = proc(1, os.path.basename(exe), exe + " serve", exe=exe)
             agent.apply_node_rules(n, [r for r in agent.BUILTIN_RULES if r["id"] == "b-ai-offensive-fw"])
             self.assertEqual(n["severity"], "medium", exe)
+
+    def test_its_files_are_found_on_disk_by_the_scanner(self):
+        """A rule on a file means nothing until a collector hands it that file."""
+        drop, web = os.path.realpath(tempfile.mkdtemp()), os.path.realpath(tempfile.mkdtemp())
+        os.makedirs(os.path.join(web, "app"))
+        want = [os.path.join(drop, "artx_created_3"), os.path.join(web, "app", ".artex_id"), os.path.join(web, "artx81hd2k.txt")]
+        for p in want + [os.path.join(drop, "artex.txt"), os.path.join(web, "notes.txt")]:
+            open(p, "w").close()                                 # empty, as a marker can be
+        os.symlink(want[0], os.path.join(drop, "artx_created_4"))
+        s = agent.WebshellScanner(dirs=(drop,), webroots=(web,))
+        s._collect()
+        nodes = s.snapshot()
+        for n in nodes:
+            agent.apply_node_rules(n, list(agent.BUILTIN_RULES))
+        self.assertEqual({n["detail"]["path"]: n["severity"] for n in nodes}, dict.fromkeys(want, "high"))
 
     def test_a_command_that_only_mentions_artex_is_not_artex(self):
         for exe, cmd in (("/bin/zsh", "zsh -c echo notes about ARTEX and artex"), ("/usr/bin/grep", "grep artex notes.md"),
@@ -405,7 +422,7 @@ class Artex(unittest.TestCase):
         return self.fires(n, "b-ai-platform-rce")
 
     def test_recon_and_key_theft_under_a_platform(self):
-        bad = ("/bin/sh -c id; hostname", "whoami", "sh -c nvidia-smi -L; env | grep -i API_KEY", "bash -c 'id'",
+        bad = ("/bin/sh -c id; hostname", "whoami", "sh -c nvidia-smi -L; env | grep -i API_KEY", "bash -c 'id'", "bash -c cd /tmp\nid\nhostname",
                "printenv OPENAI_API_KEY", "cat /proc/1/environ", "sh -c x=$(id)")
         ordinary = ("sh -c nvidia-smi -L", "/bin/sh -c python train.py --id 5", "sh -c id -u", "hostname", "env python3 job.py",
                     "sh -c grep id /etc/passwd", "bash -c export RUN_ID=3; python3 eval.py", "sh -c echo id", "uv run job.py")

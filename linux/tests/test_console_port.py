@@ -40,6 +40,14 @@ class Port(unittest.TestCase):
             self.service(*extra)
             self.assertEqual(agent.service_port(self.root), want, extra)
 
+    def test_a_damaged_service_file_stops_nothing(self):
+        self.service()
+        path = self.root + (agent.SERVICE_PLIST if MAC else agent.SERVICE_UNIT)
+        for body in (b"", b"<plist><dict><key>", b"text", b"<?xml version='1.0'?><plist><array/></plist>", b"bplist00xx", b"\xff\xfe"):
+            with open(path, "wb") as f:
+                f.write(body)
+            self.assertEqual(agent.service_port(self.root), 8787, body)
+
     def resolved(self, *argv):
         """The port main() settles on, read where the sign-in command uses it."""
         seen = []

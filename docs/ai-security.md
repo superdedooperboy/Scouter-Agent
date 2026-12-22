@@ -226,8 +226,8 @@ one on a monitored host as a finding in itself.
   or listening is high; installed only is medium (T1588.002). Names that collide with other software
   need a path or signature.
 - **ARTEX on the receiving end:** ARTEX normally attacks from somewhere else, so two built-in rules look for what it
-  leaves on a target: Its markers in a command line, and its proof files. Both are high. An operator can change these
-  strings, so finding none doesn't rule ARTEX out.
+  leaves on a target: Its markers in a command line, and its proof files in temporary and web folders, checked every
+  five minutes. Both are high. An operator can change these strings, so finding none doesn't rule ARTEX out.
 - **Lineage escalation:** A flagged action whose ancestry leads to an offensive framework gets a
   stronger reason and a higher floor than the coding-agent case, and recon, scanning and exploitation
   techniques count here.

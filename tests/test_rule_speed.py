@@ -45,8 +45,11 @@ def crafted(pattern, n):
     for s in (" ", "/", ""):
         j = s.join(words) + s
         yield (j * (n // (len(j) + 1) + 1))[:n]
-    yield " " * n
-    yield ("a " * n)[:n]
+    for s in (" ", "\t", "\n", ";\t", "a "):
+        yield (s * n)[:n]
+    for w in ["-c"] + words[:20]:                            # a word, then nothing but spaces: 1.18.5 had a rule slow on it
+        yield (w + " " * n)[:n]
+        yield (w + "\t" * n)[:n]
 
 
 def regex_conditions():

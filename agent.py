@@ -124,7 +124,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. mac-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.18.4"
+__version__ = "1.18.5"
 AGENT_PLATFORM = "macOS"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Mac Scouter"
@@ -736,6 +736,8 @@ _VPN_HOSTING_ORGS = ("m247", "datacamp", "cdn77", "clouvider", "frantech", "buyv
 def _org_any(orgs):
     """An ANY-of group over geo.as_name org tokens — used inside a larger ALL rule."""
     return _group("any", [_c("geo.as_name", "icontains", v) for v in orgs])
+# WebshellScanner looks for these names too: nothing else would hand such a file to the rules.
+ARTEX_FILE_PATTERN = r"/(?:\.artex_id|artx_created_\w+|artx[0-9a-z]{4,}\.(?:txt|jspx?|php))$"
 BUILTIN_RULES = [
     # ---- Execution / scripting ----
     _b("b-revshell", "Reverse shell in command line", "high", "T1059.004",
@@ -890,19 +892,19 @@ BUILTIN_RULES = [
         _c("cmdline", "regex", r"\b(?:blitzstrike\s+serve|aria-x\s+serve|bughunter\s+mcp\s+serve|"
                                r"pensar(?:\.js)?\s+(?:targeted-)?pentest)\b")]),
     # ARTEX leaves these on the machine it attacks, unless its operator changed the defaults (VulnCheck, FBI, ThreatDefence).
-    # A command that searches for them, as in an investigation, isn't one of them.
+    # The part of a command that searches for them, as in an investigation, isn't one of them.
     _b("b-artex-marker", "ARTEX attack framework marker in a command line", "high", "T1190",
-       [_c("cmdline", "regex", r"^(?![\s\S]*?\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\s[^;&\n]{0,80}?(?i:artx|artex|VFY19_))"
-                               r"[\s\S]*?(?:ARTEX_MARK|ARTEXVRFY\d|ARTEX_WRITE_PROBE"
+       [_c("cmdline", "regex", r"(?:^|[;&\n])(?![^;&\n]*?\b(?:[efz]?grep|rg|ag|ack|jq|awk|sed|find|git|gh)\s)"
+                               r"[^;&\n]*?(?:ARTEX_MARK|ARTEXVRFY\d|ARTEX_WRITE_PROBE"
                                r"|ARTX_PERSIST_OK|ARTX\d{4,}_OK|\bVFY19_\w|\bJOB_END_i?\d|/\.artex_id\b|/artx_created_|\bartex-(?:i\d{3,}|probe-\d)"
                                r"|\bARTEX_i\d{3,}|ArtexFleet-Recon|\bArtexProbe\b|artx-security|Artx#2026wp|X-ARTX-KEY)")]),
     _b("b-artex-file", "File left behind by the ARTEX attack framework", "high", "T1190",
-       [_c("path", "regex", r"/(?:\.artex_id|artx_created_\w+|artx[0-9a-z]{4,}\.(?:txt|jspx?|php))$")], nt="file"),
+       [_c("path", "regex", ARTEX_FILE_PATTERN)], nt="file"),
     # These platforms run python or node, so nothing in the ancestry names them; ai_platform is filled in from what each
     # ancestor runs. Ray starts shells for ordinary jobs, so a shell alone isn't enough.
     _b("b-ai-platform-rce", "Reconnaissance or key theft run by an AI platform (possible RCE)", "high", "T1190",
        [_c("ai_platform", "regex", r"\w"),
-        _c("cmdline", "regex", r"(?:(?:^|[;&|(\x60]\s*|\s-l?c\s+[\"']?\s*)(?:/usr/bin/)?(?:id|whoami)\s*(?:$|[;&|)>\x60\"']|2>)"
+        _c("cmdline", "regex", r"(?:(?:^|[;&|(\x60\n]|\s-l?c\s)[ \t]*(?:[\"'][ \t]*)?(?:/usr/bin/)?(?:id|whoami)[ \t]*(?:$|[;&|)>\x60\"'\n]|2>)"
                                r"|\b[ef]?grep\b[^|;\n]{0,60}(?i:api[_-]?key|openai|anthropic|secret)"
                                r"|\bprintenv\s+\w*(?:KEY|TOKEN|SECRET)|/proc/(?:self|\d+|\*)/environ\b)")], match="all"),
     _b("b-oast-callback", "Out-of-band testing domain in a command line", "medium", "T1071",
@@ -966,8 +968,8 @@ BUILTIN_RULES = [
     _b("b-dyld-inject", "Dylib injection via DYLD_INSERT_LIBRARIES", "high", "T1574.006",
        [_c("cmdline", "regex", r"\bDYLD_INSERT_LIBRARIES\s*=")]),
     _b("b-compile-drop", "Compile-after-delivery from a temp/staging path", "low", "T1027.004",
-       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s(?:(?!(?:^|[;"
-                               r"|&(\n\"']\s*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s)[^\n;|&])*(?:-o\s+|["
+       [_c("cmdline", "regex", r"(?:^|[;|&(\n\"'][^\S\n]*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s(?:(?!(?:^|[;"
+                               r"|&(\n\"'][^\S\n]*)(?:[^\s;|&(\"']*/)?(gcc|clang|cc|g\+\+|clang\+\+)\s)[^\n;|&])*(?:-o\s+|["
                                r"(\"']\s*[^\s;|&(\"']*)?(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)"),
         _c("cmdline", "regex", r"\bgo\s+run\b[^\n]*(/tmp/|/var/tmp/|/private/tmp/|/Users/Shared/)")]),
     _b("b-upx", "UPX-packed binary", "low", "T1027.002",
@@ -1615,7 +1617,8 @@ _BUILTIN_DESC = {
         "No match says nothing about whether ARTEX was used. Sources: VulnCheck (December 2026), the FBI and "
         "ThreatDefence/agentic-attack-detections.",
     "b-artex-file": "A file with a name the ARTEX agentic attack framework gives the proof files it leaves on a target "
-        "(.artex_id, artx_created_N, artx<random>.txt in a web folder). Look at what wrote it and when.",
+        "(.artex_id, artx_created_N, artx<random>.txt in a web folder). Scouter looks for them every five minutes in temporary folders and the usual "
+        "web folders (--webshell-webroot adds more). Look at what wrote it and when.",
     "b-ai-platform-rce": "A process under an AI platform (Ray, Langflow, LiteLLM, MLflow or Flowise) that asks which user it "
         "runs as, searches the environment for API keys, or reads another process's environment. Attackers do this right "
         "after breaking in, and AI attack frameworks go after these platforms for the model keys they hold. The platforms "
@@ -8596,8 +8599,21 @@ class WebshellScanner:
                            "location": location, "finding": finding, "source": "VulnCheck IAC",
                            "hashes": {"status": "n/a"}}}
 
+    @staticmethod
+    def _artex_node(path, st, location):
+        """A file with one of ARTEX's names. The built-in rule b-artex-file rates it, so it can be tuned like any other."""
+        return {"id": "artex-file:" + path, "type": "file", "label": os.path.basename(path), "score": 0, "severity": "info",
+                "reasons": [reason("File named like the proof files ARTEX leaves on a target: %s" % path, "T1190", 0)],
+                "detail": {"category": "attack-marker", "path": path, "size": st.st_size, "mtime": int(st.st_mtime),
+                           "location": location, "hashes": {"status": "n/a"}}}
+
     def _collect(self):
         now, scanned, found = int(time.time()), 0, {}
+
+        def by_name(p, lst, location):
+            if stat.S_ISREG(lst.st_mode) and re.search(ARTEX_FILE_PATTERN, p):      # also when it is empty
+                n = self._artex_node(p, lst, location)
+                found[n["id"]] = (now, n)
 
         def consider(p, lst, in_webroot):
             try:
@@ -8642,6 +8658,7 @@ class WebshellScanner:
                     lst = os.lstat(p)
                 except OSError:
                     continue
+                by_name(p, lst, "drop")
                 if not stat.S_ISREG(lst.st_mode) or lst.st_size == 0 or lst.st_size > WEBSHELL_MAX_FILE:
                     continue                                   # regular, non-empty, bounded files only
                 scanned += 1
@@ -8668,6 +8685,7 @@ class WebshellScanner:
                         lst = os.lstat(p)
                     except OSError:
                         continue
+                    by_name(p, lst, "webroot")
                     if not stat.S_ISREG(lst.st_mode) or lst.st_size == 0 \
                             or lst.st_size > WEBSHELL_MAX_FILE:
                         continue
@@ -29260,6 +29278,7 @@ ALERT_REASON_TITLES = [
     (r"New file in a watched location", "New file in a watched location", ""),
     (r"New file in an SSH directory", "New file in an SSH directory", ""),
     (r"Initial-access exploit artifact on disk", "Initial-access exploit artifact", ""),
+    (r"File named like the proof files ARTEX leaves", "File named like an ARTEX proof file", ""),
     (r"Initial-access exploit trace in an application log", "Exploit trace in an application log", ""),
     (r"New installer-package receipt", "New installer package", ""),
     (r"New \S+ package installed", "New package installed", ""),
@@ -44653,7 +44672,7 @@ def service_port(root=""):
             words = " ".join(map(str, plistlib.load(f).get("ProgramArguments") or []))
     except OSError:
         return None
-    except (ValueError, AttributeError, plistlib.InvalidFileException):
+    except Exception:  # noqa: BLE001 - a damaged plist raises whatever its parser does; every command asks here
         words = ""
     m = re.search(r"\s--port[=\s](\d{1,5})(?=\s|$)", words)
     return int(m.group(1)) if m else OLD_DEFAULT_PORT

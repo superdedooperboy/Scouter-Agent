@@ -4,7 +4,7 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [1.18.5] — Unreleased
+## [1.18.5] — 2026-12-22
 
 A new default port, and detections for the ARTEX attack framework and the AI platforms it goes after.
 

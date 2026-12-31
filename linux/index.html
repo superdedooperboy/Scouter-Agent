@@ -6798,6 +6798,9 @@ var PQC_OUT={'harvestable':['harvestable','var(--sev-high)'],'protected':['prote
   'pending':['not probed yet','var(--muted)'],'not-assessed':['not assessed','var(--muted)'],'unencrypted':['unencrypted','var(--hot)']};
 var PQC_SEVCOL={'medium':'var(--sev-medium)','low':'var(--sev-low)','info':'var(--muted)'};
 function pqcChip(s){ s=s||'unknown'; return aiChip(PQC_LBL[s]||s, PQC_COL[s]||'var(--muted)'); }
+// Post-quantum, but not a NIST standard (NTRU Prime): said wherever the key exchange is shown.
+function pqcKexChip(x){ x=x||{}; const v=x.verdict; return pqcChip(v)+((v==='pq'||v==='pq-default')&&(x.family==='sntrup'||/sntrup/.test(x.group||''))?' '+aiChip('not NIST-approved','var(--sev-low)'):''); }
+function pqcNist(s){ return s==='disallowed'?' '+aiChip('NIST: disallowed','var(--sev-high)'):s==='deprecated'?' '+aiChip('NIST: deprecated','var(--sev-medium)'):''; }
 function pqcOutChip(o){ const x=PQC_OUT[o]||[o||'unknown','var(--muted)']; return aiChip(x[0],x[1]); }
 function pqcTile(n,of,label,tone){
   const col=tone==='bad'?'var(--sev-high)':tone==='warn'?'var(--sev-medium)':tone==='good'?'var(--good)':'var(--txt)';
@@ -6879,7 +6882,7 @@ function pqcFinding(f){
   return '<div style="border:1px solid var(--line);border-left:3px solid '+col+';border-radius:12px;background:var(--panel);padding:9px 12px;margin-bottom:8px">'+
     '<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">'+aiChip(f.severity,col)+
     '<b style="flex:1;min-width:240px">'+esc(f.title)+'</b>'+
-    (dl?'<span class="hint pqcdl" style="white-space:nowrap" title="'+esc(dl.label||'')+'">by <b style="font-variant-numeric:tabular-nums">'+esc(dl.date||'')+'</b> · '+esc(dl.label||'')+'</span>':'')+'</div>'+
+    (dl?'<span class="hint pqcdl" style="white-space:nowrap" title="'+esc(dl.label||'')+'">'+((dl.date||'')<new Date().toISOString().slice(0,10)?'<b>now</b>':'by <b style="font-variant-numeric:tabular-nums">'+esc(dl.date||'')+'</b>')+' · '+esc(dl.label||'')+'</span>':'')+'</div>'+
     (f.detail?'<div class="hint" style="margin-top:4px">'+esc(f.detail)+'</div>':'')+
     (f.remediation?'<div style="margin-top:5px;font-size:12px"><b>Fix:</b> '+esc(f.remediation).replace(/`([^`]+)`/g,'<code>$1</code>')+'</div>':'')+'</div>';
 }
@@ -6915,12 +6918,12 @@ function pqcDraw(){
   // summary strip
   const assessed=exp.destinations||0, harv=cnt.harvestable||0, unk=(cnt.unknown||0)+(cnt.pending||0);
   h+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">'+
-     pqcTile(cnt.protected||0, assessed, 'Destinations PQ-protected', (cnt.protected||0)&&(cnt.protected===assessed)?'good':null)+
+     pqcTile(cnt.protected||0, assessed, 'Destinations PQ-protected'+(exp.protected_unapproved?' ('+exp.protected_unapproved+' not NIST-approved)':''), (cnt.protected||0)&&(cnt.protected===assessed)?'good':null)+
      pqcTile(harv, null, 'Harvestable today', harv?'bad':'good')+
      pqcTile(unk, null, 'Unknown or not probed yet', null)+
      pqcTile(lst.filter(l=>ok(l.verdict)).length, lst.length, 'Own listeners PQ', lst.some(l=>l.exposed&&!ok(l.verdict))?'warn':null)+
      '<div class="stile">'+
-       '<span style="color:var(--muted);font-size:11px">SSH client</span><div style="margin-top:4px">'+pqcChip(cli.verdict)+'</div></div>'+
+       '<span style="color:var(--muted);font-size:11px">SSH client</span><div style="margin-top:4px">'+pqcKexChip(cli)+'</div></div>'+
      '<div class="stile">'+
        '<span style="color:var(--muted);font-size:11px">Next deadline</span><div style="font-weight:700;font-variant-numeric:tabular-nums">'+esc(next?next.date:'—')+'</div>'+
        '<div class="hint" style="font-size:11px">'+esc(next?next.label:'')+'</div></div></div>';
@@ -6953,7 +6956,7 @@ function pqcDraw(){
       h+='<tr><td title="'+esc(r.exe||'')+'">'+esc(r.process||'')+'</td>'+
          '<td><code>'+esc(r.dest||r.ip)+'</code>'+(r.dest!==r.ip?'<div class="hint" style="font-size:10.5px">'+esc(r.ip)+(r.name_source?' · name from '+esc(r.name_source):'')+'</div>':'')+(r.internal?' '+aiChip('internal','var(--sev-low)'):'')+'</td>'+
          '<td style="font-variant-numeric:tabular-nums">'+esc(r.port)+' <span class="hint">'+esc(r.kind==='quic'?'QUIC':(r.kind||'').toUpperCase())+'</span></td>'+
-         '<td>'+pqcOutChip(r.outcome)+'</td><td class="hint">'+esc(r.confidence||'')+'</td>'+
+         '<td>'+pqcOutChip(r.outcome)+(r.nist_approved===false?' '+aiChip('not NIST-approved','var(--sev-low)'):'')+'</td><td class="hint">'+esc(r.confidence||'')+'</td>'+
          '<td class="hint" style="max-width:380px">'+esc(r.note||'')+(r.client&&r.client.name?'<div style="font-size:10.5px">client: '+esc(r.client.name)+(r.client.via?' ('+esc(r.client.via)+')':'')+'</div>':'')+'</td>'+
          '<td style="font-variant-numeric:tabular-nums;text-align:right">'+esc(r.volume||0)+'</td>'+
          '<td>'+(can?'<button class="btn" style="padding:2px 8px;font-size:11px;white-space:nowrap"'+(busy||st.probe_enabled===false?' disabled':'')+' onclick="pqcReprobe('+i+')">'+(busy?'Probing…':'Re-probe')+'</button>':'')+'</td></tr>';
@@ -6972,14 +6975,14 @@ function pqcDraw(){
   h+='<div style="margin-top:8px"><div class="psec">SSH</div><div class="hint" style="margin:2px 0 6px;max-width:720px">'+
      esc('OpenSSH '+(((ssh.version||{}).openssh)||'?')+' with '+(((ssh.version||{}).lib_stack)||'?')+' '+(((ssh.version||{}).lib_version)||''))+'. The client’s first algorithm that the server also supports is the one used, so the client is judged by its preference order.</div>';
   h+='<div style="overflow-x:auto"><table class="aisurf-tbl"><thead><tr><th>Side</th><th>Status</th><th>Preferred</th><th>Set by</th><th>Why</th></tr></thead><tbody>';
-  h+='<tr><td>Client (outbound)</td><td>'+pqcChip(cli.verdict)+'</td><td><code>'+esc((cli.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(cli.source||'built-in default')+'</code></td><td class="hint">'+esc(cli.note||'')+'</td></tr>';
-  h+='<tr><td>Server (sshd)</td><td>'+(srv.verdict?pqcChip(srv.verdict):'<span class="hint">not configured</span>')+'</td><td><code>'+esc(srv.group||'—')+'</code></td><td class="hint"><code>'+esc(srv.source||'')+'</code></td><td class="hint">'+esc(srv.note||'')+'</td></tr>';
-  (ssh.client_users||[]).forEach(u=>{ h+='<tr><td>Client ('+esc(u.home)+')</td><td>'+pqcChip(u.verdict)+'</td><td><code>'+esc((u.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(u.source||'')+'</code></td><td class="hint">'+esc(u.note||'')+'</td></tr>'; });
+  h+='<tr><td>Client (outbound)</td><td>'+pqcKexChip(cli)+'</td><td><code>'+esc((cli.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(cli.source||'built-in default')+'</code></td><td class="hint">'+esc(cli.note||'')+'</td></tr>';
+  h+='<tr><td>Server (sshd)</td><td>'+(srv.verdict?pqcKexChip(srv):'<span class="hint">not configured</span>')+'</td><td><code>'+esc(srv.group||'—')+'</code></td><td class="hint"><code>'+esc(srv.source||'')+'</code></td><td class="hint">'+esc(srv.note||'')+'</td></tr>';
+  (ssh.client_users||[]).forEach(u=>{ h+='<tr><td>Client ('+esc(u.home)+')</td><td>'+pqcKexChip(u)+'</td><td><code>'+esc((u.kex||[])[0]||'—')+'</code></td><td class="hint"><code>'+esc(u.source||'')+'</code></td><td class="hint">'+esc(u.note||'')+'</td></tr>'; });
   h+='</tbody></table></div>';
   const k=ssh.keys||{}; const kt=o=>Object.keys(o||{}).map(t=>esc(t)+' ×'+o[t]).join(', ')||'—';
   h+='<div class="hint" style="margin-top:6px">Key types (counts only): host keys '+kt(k.host_keys)+' · authorized_keys '+kt(k.authorized_keys)+' · known_hosts '+kt(k.known_hosts)+' · user keys '+kt(k.user_keys)+'</div></div>';
   h+=aiSurfSection('This host’s listeners','TCP services on this host, probed over loopback: SSH servers for their key exchange, everything that answers TLS for its groups and the certificate it serves. '+(inv.other_listeners||0)+' other listeners speak neither.',
-     lst, l=>'<td style="font-variant-numeric:tabular-nums">'+esc(l.port)+'</td><td>'+esc((l.processes||[]).join(', '))+'</td><td>'+esc((l.service||'').toUpperCase())+'</td><td>'+pqcChip(l.verdict)+'</td><td>'+(l.exposed?aiChip('reachable off-host','var(--sev-medium)'):aiChip('loopback','var(--good)'))+'</td><td class="hint">'+esc(l.cert?(l.cert.key_alg+(l.cert.key_bits?' '+l.cert.key_bits:'')+', expires '+l.cert.not_after):'—')+'</td>',
+     lst, l=>'<td style="font-variant-numeric:tabular-nums">'+esc(l.port)+'</td><td>'+esc((l.processes||[]).join(', '))+'</td><td>'+esc((l.service||'').toUpperCase())+'</td><td>'+pqcKexChip(l)+'</td><td>'+(l.exposed?aiChip('reachable off-host','var(--sev-medium)'):aiChip('loopback','var(--good)'))+'</td><td class="hint">'+esc(l.cert?(l.cert.key_alg+(l.cert.key_bits?' '+l.cert.key_bits:'')+', expires '+l.cert.not_after):'—')+'</td>',
      ['Port','Process','Service','Status','Reach','Certificate']);
   h+=aiSurfSection('Crypto libraries','TLS libraries on this host, classified by version against the capability catalog (inferred from the version, so the confidence is “expected”).',
      libs, l=>'<td>'+esc(l.name)+'</td><td>'+pqcChip(l.status)+'</td><td class="hint">'+esc(l.note||'')+'</td><td class="hint" style="word-break:break-all"><code>'+esc(l.path||'—')+'</code></td>',
@@ -6987,8 +6990,8 @@ function pqcDraw(){
   h+=aiSurfSection('Runtimes','Python, Node.js, Java and curl builds, judged by the TLS library each one uses, plus running Go programs by the Go version that built them.',
      rts, r=>'<td>'+esc(r.name)+'</td><td class="hint">'+esc(r.lib||'')+'</td><td>'+pqcChip(r.status)+'</td><td class="hint" style="word-break:break-all"><code>'+esc(r.path||'')+'</code>'+((r.also||[]).length?' <span class="hint">+'+r.also.length+' more</span>':'')+'</td>',
      ['Runtime','TLS library','Status','Path']);
-  h+=aiSurfSection('Certificates','Certificates with a private key on this host, and those its listeners serve. RSA and ECC are quantum-vulnerable; NIST deprecates them after 2030.',
-     certs, c=>'<td>'+esc(c.label||c.subject||'—')+'</td><td>'+esc((c.key_alg||'?')+(c.key_bits?' '+c.key_bits:'')+(c.curve?' ('+c.curve+')':''))+'</td><td>'+(c.quantum==='pq'?aiChip('post-quantum','var(--good)'):aiChip('quantum-vulnerable','var(--sev-medium)'))+'</td><td style="font-variant-numeric:tabular-nums">'+esc(c.not_after||'')+(c.past_deprecation?' '+aiChip('past 2030','var(--sev-medium)'):'')+'</td><td class="hint">'+esc(c.source||'')+'</td>',
+  h+=aiSurfSection('Certificates','Certificates with a private key on this host, and those its listeners serve. RSA and ECC are quantum-vulnerable. NIST retires most elliptic curves first (P-256 and Ed25519 among them), then P-384, P-521 and RSA. The dates are under Deadlines.',
+     certs, c=>'<td>'+esc(c.label||c.subject||'—')+'</td><td>'+esc((c.key_alg||'?')+(c.key_bits?' '+c.key_bits:'')+(c.curve?' ('+c.curve+')':''))+'</td><td>'+(c.quantum==='pq'?aiChip('post-quantum','var(--good)'):aiChip('quantum-vulnerable','var(--sev-medium)')+pqcNist(c.nist_status))+'</td><td style="font-variant-numeric:tabular-nums">'+esc(c.not_after||'')+(c.past_deprecation&&c.nist_status!=='disallowed'?' '+aiChip('past '+String(c.past_date||'').slice(0,4),'var(--sev-medium)'):'')+'</td><td class="hint">'+esc(c.source||'')+'</td>',
      ['Certificate','Key','Quantum','Expires','Source']);
   h+=aiSurfSection('VPN','Configured VPN services and tunnels.',
      inv.vpn||[], v=>'<td>'+esc(v.name)+'</td><td class="hint">'+esc(v.kind||'')+'</td><td>'+pqcChip(v.status)+'</td><td class="hint">'+esc(v.note||'')+'</td>',
@@ -6997,7 +7000,7 @@ function pqcDraw(){
      inv.safe||[], s=>'<td>'+esc(s.name)+'</td><td>'+pqcChip(s.status)+'</td><td class="hint">'+esc(s.detail||'')+'</td>',
      ['Item','Status','Detail']);
   h+=aiSurfSection('Deadlines','Migration dates from the capability catalog, each with its source.',
-     deadlines, x=>'<td style="font-variant-numeric:tabular-nums">'+esc(x.date)+'</td><td>'+esc(x.label)+'</td><td class="hint">'+esc(x.scope||'')+'</td>',
+     deadlines, x=>'<td style="font-variant-numeric:tabular-nums">'+esc(x.date)+(x.date<today?' <span class="hint">in effect</span>':'')+'</td><td>'+esc(x.label)+'</td><td class="hint">'+esc(x.scope||'')+'</td>',
      ['Date','Milestone','Applies to']);
   if((inv.errors||[]).length) h+='<div class="hint" style="margin-top:10px">Sections that could not be read: '+esc(inv.errors.map(e=>e.section+' ('+e.error+')').join('; '))+'</div>';
   if(st.watch_error) h+='<div class="hint" style="margin-top:6px">Downgrade watch error: '+esc(st.watch_error)+'</div>';

@@ -124,7 +124,7 @@ HTML = os.path.join(HERE, "index.html")
 # pushed commit), so a newer version is surfaced the moment it lands; a GitHub release tagged
 # `<platform>-v<version>` (e.g. mac-v0.1.0) is optional and only enriches the notice with notes + a
 # link. 1.0 is reserved for the public open-source launch.
-__version__ = "1.18.5"
+__version__ = "1.19.0"
 AGENT_PLATFORM = "macOS"   # for mesh rule-library sync (per-platform authority)
 AGENT_PROTOCOL = 1         # mesh<->agent wire contract version (bump when the protocol changes)
 PRODUCT = "Mac Scouter"
@@ -473,7 +473,7 @@ REMOTE_SERVICES = {
 }
 SSH_AUTHKEYS_NAMES = ("authorized_keys", "authorized_keys2")
 SSH_KEY_RE = re.compile(
-    r"(ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-\S+|sk-ssh-ed25519@openssh\.com|"
+    r"(ssh-rsa|ssh-dss|ssh-ed25519|ssh-mldsa[A-Za-z0-9-]*(?:@openssh\.com)?|ecdsa-sha2-\S+|sk-ssh-ed25519@openssh\.com|"
     r"sk-ecdsa-sha2-\S+)\s+([A-Za-z0-9+/=]+)\s*(.*)$")
 
 # Local accounts & privilege. New local users (esp. hidden uid<500 with a login
@@ -24048,9 +24048,9 @@ PQC_STATUS = ("pq-default", "pq-capable", "pre-standard", "classical", "unknown"
 # Capability catalog: which crypto stacks negotiate post-quantum key exchange, by version. Data, not
 # code: a pqc-catalog.json next to the agent (written by a later release or a Mesh push) overrides it.
 # `basis` says how each row was established (primary source, secondary report, or checked locally);
-# fact check 2026-12-05, see docs/design/pqc-readiness.md §9.
+# fact check 2026-12-05, deadlines 2026-12-31, see docs/design/pqc-readiness.md §9.
 PQC_CATALOG = {
-    "version": "2026-12-05",
+    "version": "2026-12-31",
     "stacks": [
         {"stack": "openssl", "min": "3.5", "status": "pq-default",
          "note": "X25519MLKEM768 + X25519 in the default key shares", "source": "OpenSSL 3.5.0 release notes", "basis": "primary"},
@@ -24108,11 +24108,18 @@ PQC_CATALOG = {
          "label": "Post-quantum key establishment (EO 14412, OMB M-26-15)", "basis": "primary"},
         {"id": "omb-signatures", "date": "2031-12-31", "scope": "US federal high-value / high-impact",
          "label": "Post-quantum digital signatures (EO 14412, OMB M-26-15)", "basis": "primary"},
-        {"id": "nist-deprecated", "date": "2030-12-31", "scope": "NIST standards",
-         "label": "Quantum-vulnerable public-key crypto deprecated after 2030 (NIST IR 8547)", "basis": "primary"},
-        {"id": "nist-disallowed", "date": "2035-12-31", "scope": "NIST standards",
-         "label": "Quantum-vulnerable public-key crypto disallowed after 2035 (NIST IR 8547)", "basis": "primary"},
-        {"id": "ncsc-priority", "date": "2031-12-31", "scope": "UK",
+        # NIST's algorithm transition schedule, csrc.nist.gov/projects/crypto-transitions/timelines, published
+        # 2026-12-30. It replaces the dates in IR 8547 and SP 800-131A.
+        {"id": "nist-legacy", "date": "2026-12-30", "scope": "NIST standards",
+         "label": "DSA, RSA under 2048 bits and old Diffie-Hellman groups disallowed (NIST)", "basis": "primary"},
+        {"id": "nist-small-curves", "date": "2027-12-31", "scope": "NIST standards",
+         "label": "Curves under 384 bits (P-256, Ed25519) disallowed after 2027 (NIST)", "basis": "primary"},
+        {"id": "nist-deprecated", "date": "2028-12-31", "scope": "NIST standards",
+         "label": "All quantum-vulnerable public-key crypto, RSA and P-384 included, deprecated after 2028 (NIST)",
+         "basis": "primary"},
+        {"id": "nist-disallowed", "date": "2032-12-31", "scope": "NIST standards",
+         "label": "All quantum-vulnerable public-key crypto planned to be disallowed after 2032 (NIST)", "basis": "primary"},
+        {"id": "ncsc-priority", "date": "2031-01-01", "scope": "UK",
          "label": "Highest-priority migration complete (NCSC)", "basis": "primary"},
         {"id": "eu-high-risk", "date": "2030-12-31", "scope": "EU",
          "label": "High-risk systems and critical infrastructure migrated (EU roadmap)", "basis": "secondary"},
@@ -24460,6 +24467,77 @@ def pqc_probe_ssh(host, port=22, timeout=PQC_PROBE_TIMEOUT, connect=None):
     return res
 
 
+def pqc_nist_group(name, bits=None, curve=None):
+    """The group NIST's transition schedule puts a key type or key exchange in, by any name it goes by here
+    (certificates, SSH, TLS, IKE):
+      legacy         disallowed already: DSA, RSA under 2048 bits, P-192, Diffie-Hellman under 2048 bits and
+                     its FIPS 186-type groups (IKE 22, 23 and 24)
+      early-curve    retired first: every elliptic curve but P-384, P-521 and Ed448. NIST lists the ones under
+                     384 bits; curves it never listed for this use (X25519, brainpool) are treated the same
+      classical      quantum-vulnerable, retired later: RSA, P-384, P-521, Ed448, larger Diffie-Hellman groups
+      pq             ML-KEM, ML-DSA or SLH-DSA, alone or in a hybrid (NIST allows a classical half in one)
+      pq-unapproved  post-quantum, but not a NIST standard: NTRU Prime (sntrup761), the Kyber draft
+    None for anything else: never guess."""
+    low = re.sub(r"[_ ]+", "-", ("%s %s" % (name or "", curve or "")).strip().lower())
+    if not low or re.fullmatch(r"[\d.]+", low):           # an OID nobody has a name for
+        return None
+    if re.search(r"ml-?kem|ml-?dsa|slh-?dsa", low):
+        return "pq"
+    if re.search(r"kyber|sntrup|ntru", low):
+        return "pq-unapproved"
+    if re.search(r"(?:^|-)ds[as]\b", low):
+        return "legacy"
+    if "rsa" in low:
+        m = re.search(r"rsa(?:-pss)?-(\d{3,5})\b", low)
+        bits = bits or (int(m.group(1)) if m else None)
+        return "legacy" if bits and bits < 2048 else "classical"
+    m = re.match(r"(?:modp|ffdhe)(\d+)(s\d+)?$", low)
+    if m:
+        return "legacy" if m.group(2) or int(m.group(1)) < 2048 else "classical"
+    m = re.match(r"diffie-hellman-group(\d+)-", low)
+    if m:
+        return "legacy" if int(m.group(1)) in (1, 2, 5, 22, 23, 24) else "classical"
+    if low.startswith("diffie-hellman-"):
+        return "classical"
+    if "ed448" in low:
+        return "classical"
+    if re.search(r"brainpool|\dbp$|secp256k1|25519|448", low):
+        return "early-curve"
+    m = re.search(r"p-?(\d{3})(?!\d)", low)                # P-256, nistp256, ecp256, secp256r1
+    if m:
+        return {"192": "legacy", "384": "classical", "521": "classical"}.get(m.group(1), "early-curve")
+    if low == "ec" or low.startswith("ec-unknown"):       # P-384 and P-521 would have been recognized
+        return "early-curve"
+    return None
+
+
+def pqc_nist_status(group, catalog=None, today=None):
+    """What NIST says about a group on a day: {"status"} and, when it is due to change, {"next", "date"}
+    (the last day of the present status). {} for a group that isn't on the schedule."""
+    if group in ("pq", "pq-unapproved"):
+        return {"status": "approved" if group == "pq" else "not-approved"}
+    if group not in PQC_NIST_STEPS:
+        return {}
+    today = today or time.strftime("%Y-%m-%d")
+    status, steps = PQC_NIST_STEPS[group]
+    for did, after in steps:
+        date = _pqc_deadline(catalog, did)["date"]
+        if today <= date:
+            return {"status": status, "next": after, "date": date}
+        status = after
+    return {"status": status}
+
+
+def pqc_cert_schedule(cert, catalog=None, today=None):
+    """Where a certificate's key stands on NIST's schedule. `past_date` is the date it outlives: the end of
+    its curve for an early curve, the start of the deprecation for RSA, P-384 and P-521."""
+    group = pqc_nist_group(cert.get("key_alg"), cert.get("key_bits"), cert.get("curve"))
+    dl = _pqc_deadline(catalog, PQC_NIST_DEADLINE[group]) if group in PQC_NIST_DEADLINE else None
+    past = bool(dl and (cert.get("not_after") or "") > dl["date"])
+    return {"nist_group": group, "nist_status": pqc_nist_status(group, catalog, today).get("status"),
+            "past_deprecation": past, "past_date": dl["date"] if past else None}
+
+
 def _pqc_is_loopback(host):
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -24506,17 +24584,26 @@ for _i, _n in enumerate(("SHA2-128s", "SHA2-128f", "SHA2-192s", "SHA2-192f", "SH
                          "SHAKE-128s", "SHAKE-128f", "SHAKE-192s", "SHAKE-192f", "SHAKE-256s", "SHAKE-256f")):
     PQC_KEY_OIDS["2.16.840.1.101.3.4.3.%d" % (20 + _i)] = ("SLH-DSA-" + _n, "pq")   # FIPS 205
 PQC_CURVE_OIDS = {"1.2.840.10045.3.1.7": ("P-256", 256), "1.3.132.0.34": ("P-384", 384),
-                  "1.3.132.0.35": ("P-521", 521), "1.3.132.0.10": ("secp256k1", 256)}
+                  "1.3.132.0.35": ("P-521", 521), "1.3.132.0.10": ("secp256k1", 256),
+                  "1.3.132.0.33": ("P-224", 224), "1.2.840.10045.3.1.1": ("P-192", 192)}
 PQC_SIG_OIDS = {"1.2.840.113549.1.1.5": "sha1WithRSAEncryption", "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
                 "1.2.840.113549.1.1.12": "sha384WithRSAEncryption", "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
                 "1.2.840.113549.1.1.10": "RSASSA-PSS", "1.2.840.10045.4.3.2": "ecdsa-with-SHA256",
                 "1.2.840.10045.4.3.3": "ecdsa-with-SHA384", "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
                 "1.3.101.112": "Ed25519", "1.3.101.113": "Ed448"}
-PQC_DEPRECATION_DATE = "2030-12-31"     # NIST IR 8547: quantum-vulnerable public-key crypto deprecated after 2030
+# How NIST's schedule treats an algorithm: its status now, and the catalog deadlines that change it.
+PQC_NIST_STEPS = {
+    "legacy": ("disallowed", ()),
+    "early-curve": ("deprecated", (("nist-small-curves", "disallowed"),)),
+    "classical": ("acceptable", (("nist-deprecated", "deprecated"), ("nist-disallowed", "disallowed"))),
+}
+PQC_NIST_DEADLINE = {"legacy": "nist-legacy", "early-curve": "nist-small-curves", "classical": "nist-deprecated"}
+PQC_IKE_NUMBERS = {"modp768": 1, "modp1024": 2, "modp1536": 5, "modp1024s160": 22, "modp2048s224": 23,
+                   "modp2048s256": 24, "ecp192": 25}
 PQC_LIB_RE = re.compile(r"\b(OpenSSL|LibreSSL|BoringSSL|GnuTLS|NSS|wolfSSL)[ /_]v?(\d+(?:\.\d+){0,3}[a-z]?)")
 PQC_LIB_STACK = {"openssl": "openssl", "libressl": "libressl", "gnutls": "gnutls", "nss": "nss"}
 PQC_SSH_KEYTYPE_RE = re.compile(
-    r"(?:^|\s)((?:sk-)?(?:ssh-(?:rsa|dss|ed25519|ed448)|ecdsa-sha2-[A-Za-z0-9-]+)"
+    r"(?:^|\s)((?:sk-)?(?:ssh-(?:rsa|dss|ed25519|ed448|mldsa[A-Za-z0-9-]*)|ecdsa-sha2-[A-Za-z0-9-]+)"
     r"(?:-cert-v01)?(?:@openssh\.com)?)\s+AAAA")
 PQC_SSH_CLASSICAL_DEFAULT = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256",
                              "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256",
@@ -24657,15 +24744,16 @@ def pqc_cert_summary(der):
     subj, iss = _pqc_name(b, subject[1], subject[2]), _pqc_name(b, issuer[1], issuer[2])
     not_after = _pqc_der_time(times[1][0], b[times[1][1]:times[1][2]]) if len(times) > 1 else None
     sig_name = PQC_SIG_OIDS.get(sig_oid) or PQC_KEY_OIDS.get(sig_oid, (sig_oid,))[0]
-    return {"subject": subj.get("cn") or subj.get("o") or "", "issuer": iss.get("cn") or iss.get("o") or "",
-            "self_signed": b[subject[1]:subject[2]] == b[issuer[1]:issuer[2]],
-            "key_alg": name, "key_bits": bits, "curve": curve, "sig_alg": sig_name,
-            "not_before": _pqc_der_time(times[0][0], b[times[0][1]:times[0][2]]) if times else None,
-            "not_after": not_after, "quantum": status,
-            "past_deprecation": bool(status == "vulnerable" and not_after and not_after > PQC_DEPRECATION_DATE),
-            "weak": bool(name in ("RSA", "RSA-PSS", "DSA") and bits and bits < 2048),
-            "dns_names": dns_names,
-            "sha256": hashlib.sha256(b).hexdigest()}
+    out = {"subject": subj.get("cn") or subj.get("o") or "", "issuer": iss.get("cn") or iss.get("o") or "",
+           "self_signed": b[subject[1]:subject[2]] == b[issuer[1]:issuer[2]],
+           "key_alg": name, "key_bits": bits, "curve": curve, "sig_alg": sig_name,
+           "not_before": _pqc_der_time(times[0][0], b[times[0][1]:times[0][2]]) if times else None,
+           "not_after": not_after, "quantum": status,
+           "weak": bool(name in ("RSA", "RSA-PSS", "DSA") and bits and bits < 2048),
+           "dns_names": dns_names,
+           "sha256": hashlib.sha256(b).hexdigest()}
+    out.update(pqc_cert_schedule(out))
+    return out
 
 
 def pqc_pem_certificates(text):
@@ -25148,14 +25236,18 @@ def pqc_ssh_version(text):
 
 def pqc_ssh_default_kex(openssh_version):
     """The post-quantum part of OpenSSH's default KexAlgorithms for a version, followed by the
-    classical defaults. Membership is what matters here, not exact order."""
+    classical defaults, in order of preference: 9.9 added ML-KEM after NTRU Prime, 10.0 put it first, and
+    10.7 prefers the larger classical curves."""
     vk = pqc_version_key(openssh_version)
     pq = []
-    if vk and vk >= (9, 9):
-        pq.append("mlkem768x25519-sha256")
     if vk and vk >= (9, 0):
-        pq += ["sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"]
-    return pq + list(PQC_SSH_CLASSICAL_DEFAULT)
+        pq = ["sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"]
+    if vk and vk >= (9, 9):
+        pq.insert(0 if vk >= (10, 0) else len(pq), "mlkem768x25519-sha256")
+    classical = list(PQC_SSH_CLASSICAL_DEFAULT)
+    if vk and vk >= (10, 7):
+        classical.sort(key=lambda k: k not in ("ecdh-sha2-nistp384", "ecdh-sha2-nistp521"))
+    return pq + classical
 
 
 def _pqc_glob_match(pattern, name):
@@ -25286,6 +25378,9 @@ def pqc_ssh_client_verdict(kex):
         return {"verdict": "classical-preferred", "family": v["family"], "group": real[0], "confidence": "high",
                 "note": "prefers %s over %s, so any server that supports %s negotiates classical key exchange"
                         % (real[0], v["group"], real[0])}
+    if v["verdict"] == "pq" and v["family"] != PQC_SSH_KEX[real[0]]:       # NTRU Prime ahead of ML-KEM
+        return dict(v, family=PQC_SSH_KEX[real[0]], group=real[0],
+                    note="prefers %s; it also offers %s" % (real[0], v["group"]))
     return v
 
 
@@ -25736,6 +25831,17 @@ def pqc_wireguard_row(name, path, text):
     return dict(s, name=name, kind="wireguard", path=path, status=status, note=note, confidence="high")
 
 
+def pqc_ike_groups(proposals):
+    """The key-exchange groups named in strongSwan proposals ("aes256-sha256-modp2048s256!"), in order."""
+    out = []
+    for p in proposals or []:
+        for tok in re.split(r"[^a-z0-9]+", str(p).lower()):
+            if re.fullmatch(r"mlkem(?:512|768|1024)|x25519|x448|curve25519|curve448|ecp\d{3}(?:bp)?|modp\d{3,4}(?:s\d{3})?",
+                            tok) and tok not in out:
+                out.append(tok)
+    return out
+
+
 def pqc_ike_proposals_row(name, path, proposals):
     """strongSwan / IKE proposals -> status. ML-KEM in an (additional) key exchange is post-quantum."""
     joined = ",".join(proposals).lower()
@@ -25747,8 +25853,12 @@ def pqc_ike_proposals_row(name, path, proposals):
         status, note = "classical", "no ML-KEM in the configured proposals"
     else:
         status, note = "classical", "default proposals (no ML-KEM)"
-    return {"name": name, "kind": "ipsec", "path": path, "status": status, "note": note,
-            "proposals": [p[:200] for p in proposals[:20]], "confidence": "medium"}
+    groups = pqc_ike_groups(proposals)
+    legacy = [g for g in groups if pqc_nist_group(g) == "legacy"]
+    if legacy:
+        note += "; allows %s, which NIST disallows" % ", ".join(legacy)
+    return {"name": name, "kind": "ipsec", "path": path, "status": status, "note": note, "groups": groups[:20],
+            "legacy_groups": legacy, "proposals": [p[:200] for p in proposals[:20]], "confidence": "medium"}
 
 
 def pqc_config_values(text, keys):
@@ -25814,6 +25924,8 @@ def pqc_collect_inventory(procs, net, platform=None, probe=None, run_cmd=None, c
                 if r.get("cert"):
                     inv["certificates"].append(dict(r["cert"], source="served on port %d" % r["port"],
                                                     exposed=r["exposed"]))
+    for c in inv["certificates"]:
+        c.update(pqc_cert_schedule(c, catalog))
     return inv
 
 
@@ -25833,7 +25945,7 @@ def pqc_inventory_summary(inv):
             "listeners": tally(inv.get("listeners"), "verdict"), "vpn": tally(inv.get("vpn")),
             "certificates": {"total": len(certs),
                              "quantum_vulnerable": sum(1 for c in certs if c.get("quantum") == "vulnerable"),
-                             "valid_past_2030": sum(1 for c in certs if c.get("past_deprecation"))},
+                             "valid_past_nist_date": sum(1 for c in certs if c.get("past_deprecation"))},
             "ssh_client": ((inv.get("ssh") or {}).get("client") or {}).get("verdict"),
             "ssh_server": ((inv.get("ssh") or {}).get("server") or {}).get("verdict"),
             "safe": len(inv.get("safe") or []), "errors": len(inv.get("errors") or [])}
@@ -26508,6 +26620,9 @@ def pqc_build_exposure(rows, names, probe, inventory=None, client_fn=None, live_
                "client": {k: client.get(k) for k in ("name", "stack", "version", "status", "via", "confidence",
                                                      "doubt")}}
         row.update(o)
+        if (o["outcome"] == "protected"
+                and pqc_nist_group(o.get("negotiated") or (server or {}).get("group")) == "pq-unapproved"):
+            row.update(nist_approved=False, note=row["note"] + "; post-quantum, but not a method NIST has approved")
         (unencrypted if o["outcome"] == "unencrypted" else out).append(row)
     out.sort(key=lambda r: (PQC_OUTCOME_RANK.get(r["outcome"], 9),) + pqc_dest_order(r))
     return pqc_exposure_summary(out, unencrypted)
@@ -26519,10 +26634,13 @@ def pqc_exposure_summary(rows, unencrypted):
     for r in rows:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
     top = [r for r in rows if r["outcome"] == "harvestable"][:3]
+    unapproved = sum(1 for r in rows if r.get("nist_approved") is False)
     headline = "%d of %d destinations are post-quantum protected" % (counts.get("protected", 0), len(assessed))
+    if unapproved:
+        headline += " (%d with a method NIST hasn't approved)" % unapproved
     if counts.get("harvestable"):
         headline += "; %d %s harvestable today" % (counts["harvestable"], "is" if counts["harvestable"] == 1 else "are")
-    return {"generated": int(time.time()), "headline": headline, "counts": counts,
+    return {"generated": int(time.time()), "headline": headline, "counts": counts, "protected_unapproved": unapproved,
             "destinations": len(assessed), "top": ["%s → %s:%d (%s)" % (r["process"], r["dest"], r["port"], r["note"])
                                                    for r in top],
             "rows": rows[:PQC_EXPOSURE_ROWS], "truncated": max(0, len(rows) - PQC_EXPOSURE_ROWS),
@@ -26540,7 +26658,8 @@ PQC_SEVERITIES = ("medium", "low", "info")
 PQC_SEV_RANK = {"medium": 0, "low": 1, "info": 2}
 PQC_FINDING_CAP = 15                 # per finding family, so one noisy area can't bury the rest
 PQC_SSH_VERDICT_RANK = {"pq": 2, "pq-default": 2, "classical-preferred": 1, "pre-standard": 1, "classical": 0}
-PQC_SSH_KEX_FIX = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256"
+PQC_SSH_KEX_FIX = ("mlkem768x25519-sha256,sntrup761x25519-sha512,ecdh-sha2-nistp384,curve25519-sha256,"
+                   "ecdh-sha2-nistp256")
 PQC_DOWNGRADE_RULE = "b-pqc-downgrade"
 PQC_DOWNGRADE_MITRE = "T1600"        # Weaken Encryption (ATT&CK scopes it to network devices; closest match)
 PQC_DOWNGRADE_SCORE = 30
@@ -26552,10 +26671,19 @@ PQC_DOWNGRADE_EXPLAIN = ("A configuration change removed post-quantum key exchan
 
 
 def _pqc_deadline(catalog, did):
-    for d in (catalog or PQC_CATALOG).get("deadlines", []):
-        if d.get("id") == did:
-            return {"id": did, "date": d.get("date"), "label": d.get("label")}
+    """A deadline by id. A catalog file that doesn't have it, or has it without a date, gets the built-in one."""
+    for cat in (catalog, PQC_CATALOG):
+        for d in (cat or {}).get("deadlines") or []:
+            if isinstance(d, dict) and d.get("id") == did and re.fullmatch(r"\d{4}-\d\d-\d\d", str(d.get("date"))):
+                return {"id": did, "date": d["date"], "label": d.get("label")}
     return None
+
+
+def _pqc_kex_deadline(*names):
+    """The NIST date for a classical key exchange: the earliest among the algorithms named, or the one that
+    covers all of them when none is known."""
+    groups = [pqc_nist_group(n) for n in names]
+    return PQC_NIST_DEADLINE[next((g for g in ("legacy", "early-curve") if g in groups), "classical")]
 
 
 def _pqc_finding(key, severity, area, title, detail, remediation, deadline=None, catalog=None, **evidence):
@@ -26584,7 +26712,7 @@ def _pqc_row_used(row, ext_rows):
     return False
 
 
-def pqc_findings(inv, exposure, catalog=None, watch=None):
+def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
     """Prioritized posture findings from the inventory (Phase 2), the exposure map (Phase 3) and the
     downgrade watch state. Each carries remediation text and, where one applies, a dated deadline."""
     inv = inv or {}
@@ -26607,7 +26735,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                 "listener:%s:%s" % (svc, port), "medium", "listener",
                 "%s on port %s is reachable off-host with classical-only key exchange" % (svc.upper(), port),
                 "%s (%s). %s" % (procs, ", ".join(r.get("addresses") or []), r.get("note") or ""),
-                fix, "omb-key-establishment", cat, port=port, service=svc, processes=r.get("processes") or []))
+                fix, _pqc_kex_deadline(r.get("group")), cat, port=port, service=svc, processes=r.get("processes") or []))
         elif v == "pre-standard":
             out.append(_pqc_finding(
                 "listener-kyber:%s" % port, "low", "listener",
@@ -26649,7 +26777,8 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
         out.append(_pqc_finding(
             "ssh-client", sev, "ssh", title,
             "%s (set by %s).%s" % (cli.get("note") or "", cli.get("source") or "the built-in default", extra),
-            fix, "omb-key-establishment", cat, source=cli.get("source"), preferred=(cli.get("kex") or [None])[0]))
+            fix, _pqc_kex_deadline((cli.get("kex") or [None])[0]), cat, source=cli.get("source"),
+            preferred=(cli.get("kex") or [None])[0]))
     for u in users[:PQC_FINDING_CAP]:
         if u.get("verdict") in ("classical-preferred", "classical") and cli.get("verdict") not in (
                 "classical-preferred", "classical"):
@@ -26657,8 +26786,8 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                 "ssh-client:%s" % u.get("home"), "low", "ssh",
                 "SSH config in %s prefers classical key exchange" % u.get("home"),
                 "%s (set by %s)." % (u.get("note") or "", u.get("source") or "?"),
-                "Put mlkem768x25519-sha256 first in that KexAlgorithms line.", "omb-key-establishment", cat,
-                source=u.get("source")))
+                "Put mlkem768x25519-sha256 first in that KexAlgorithms line.",
+                _pqc_kex_deadline((u.get("kex") or [None])[0]), cat, source=u.get("source")))
 
     # 3) outbound SSH sessions that negotiate classical key exchange
     for e in [e for e in ssh_rows if e.get("outcome") == "harvestable"][:PQC_FINDING_CAP]:
@@ -26669,7 +26798,8 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
             "%s → %s:%s, %s." % (e.get("process"), e.get("dest"), e.get("port"), e.get("note")),
             "Fix the SSH client's preference order (see the SSH client finding)." if client_side else
             "Ask the server's owner to upgrade OpenSSH to 10.0+ (or 9.9+ with mlkem768x25519-sha256 enabled).",
-            "omb-key-establishment", cat, dest=e.get("dest"), port=e.get("port"), process=e.get("process")))
+            _pqc_kex_deadline(e.get("negotiated")), cat, dest=e.get("dest"), port=e.get("port"),
+            process=e.get("process")))
 
     # 4) VPN tunnels
     for v in (inv.get("vpn") or [])[:PQC_FINDING_CAP]:
@@ -26682,7 +26812,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                 "%s. Without one, recorded tunnel traffic falls to anyone who can break Curve25519." % v.get("note", ""),
                 "Add a PresharedKey to every peer (generate it with `wg genpsk` and share it out of band). It mixes "
                 "a symmetric secret into the handshake, which a quantum computer can't recover.",
-                "omb-key-establishment", cat, path=v.get("path")))
+                _pqc_kex_deadline("X25519"), cat, path=v.get("path")))
         elif st == "classical":
             out.append(_pqc_finding(
                 "vpn:%s:%s" % (kind, name), "medium", "vpn",
@@ -26691,12 +26821,23 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                 v.get("note") or "", "Add an ML-KEM additional key exchange (RFC 9370; strongSwan 6.0+ "
                 "`ke1_mlkem768`) or move the tunnel to a post-quantum-capable VPN." if kind == "ipsec" else
                 "Move the tunnel to a VPN with post-quantum key exchange, or upgrade its crypto library.",
-                "omb-key-establishment", cat, path=v.get("path")))
+                _pqc_kex_deadline(*[g for g in v.get("groups") or [] if g not in (v.get("legacy_groups") or [])]),
+                cat, path=v.get("path")))
         elif st == "pre-standard":
             out.append(_pqc_finding(
                 "vpn-kyber:%s" % name, "low", "vpn", "VPN %s proposes the pre-standard Kyber draft" % name,
                 v.get("note") or "", "Replace the Kyber proposal with ML-KEM (FIPS 203).",
                 "omb-key-establishment", cat, path=v.get("path")))
+        if v.get("legacy_groups"):
+            out.append(_pqc_finding(
+                "vpn-dh:%s" % name, "medium", "vpn",
+                "VPN %s allows key exchange groups that NIST disallows" % name,
+                "Its proposals include %s." % ", ".join(
+                    "%s (IKE group %d)" % (g, PQC_IKE_NUMBERS[g]) if g in PQC_IKE_NUMBERS else g
+                    for g in v["legacy_groups"]),
+                "Remove them from the proposals on both ends. Use ML-KEM with ecp384 (`ecp384-ke1_mlkem768`, strongSwan "
+                "6.0+), or ecp384 or modp3072 and larger until both ends support it.",
+                "nist-legacy", cat, path=v.get("path"), groups=v["legacy_groups"]))
 
     # 5) client crypto stacks: classical and used for external traffic (low) vs. installed but unused (info)
     ext = [e for e in rows if not e.get("internal")]
@@ -26718,7 +26859,8 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                                                     (" " + c["version"]) if c.get("version") else "",
                                                     ", ".join(sorted({d.get("dest") for d in g["dests"]})[:4])),
             "Update the program (or the TLS library it bundles) to a version with ML-KEM: OpenSSL 3.5+, "
-            "BoringSSL/Chromium 131+, Go 1.24+, GnuTLS 3.8.8+.", "omb-key-establishment", cat,
+            "BoringSSL/Chromium 131+, Go 1.24+, GnuTLS 3.8.8+.",
+            "omb-key-establishment" if kyber else _pqc_kex_deadline(), cat,
             client=k, destinations=len(g["dests"])))
     unused = []
     for r in (inv.get("libraries") or []) + (inv.get("runtimes") or []):
@@ -26761,17 +26903,50 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
                 "Seen from %s. Post-quantum key exchange in TLS needs TLS 1.3." % e.get("process"),
                 "Enable TLS 1.3 on the server.", "omb-tls13", cat, dest=key[0], port=key[1]))
 
-    # 7) certificates valid past the NIST deprecation date
-    certs = [c for c in inv.get("certificates") or [] if c.get("past_deprecation")]
-    for c in certs[:PQC_FINDING_CAP]:
+    # 7) certificates whose key NIST has withdrawn, or withdraws before they expire
+    today, soon, shown = today or time.strftime("%Y-%m-%d"), [], 0
+    until = _pqc_deadline(cat, "nist-deprecated")["date"][:4]
+    interim = ("Use a P-384 or RSA 3072-bit key, which NIST accepts through %s, and plan an ML-DSA (or hybrid) "
+               "replacement once your CA offers one." % until)
+    for c in inv.get("certificates") or []:
+        sch = pqc_cert_schedule(c, cat, today)
+        group, not_after = sch["nist_group"], c.get("not_after") or ""
+        if group not in PQC_NIST_DEADLINE or not_after < today:
+            continue
         label = c.get("label") or c.get("subject") or "certificate"
+        kind = "%s%s" % (c.get("curve") or c.get("key_alg") or "?",
+                         " %s" % c["key_bits"] if c.get("key_bits") and not c.get("curve") else "")
+        if group == "early-curve" and not sch["past_deprecation"]:
+            soon.append("%s (%s, expires %s)" % (label, kind, not_after))
+            continue
+        if (group == "classical" and not sch["past_deprecation"]) or shown >= PQC_FINDING_CAP:
+            continue
+        shown += 1
+        detail = "Expires %s; %s." % (not_after, c.get("source") or "on this host")
+        if group == "legacy":
+            sev, title = "medium", "Certificate %s (%s) has a key that NIST disallows" % (label, kind)
+            fix = "Reissue it now. " + interim
+        elif group == "early-curve":
+            year = sch["past_date"][:4]
+            sev = "medium" if c.get("exposed") else "low"
+            title = "Certificate %s (%s) is valid past %s" % (label, kind, year)
+            detail += " NIST has deprecated this key type, and disallows new signatures with it after %s." % year
+            fix = "Reissue it. " + interim
+        else:
+            sev, title = "low", "Certificate %s (%s) is valid past %s" % (label, kind, sch["past_date"][:4])
+            fix = ("Reissue it with a shorter lifetime now, and plan an ML-DSA (or hybrid) replacement once your CA "
+                   "offers one.")
+        out.append(_pqc_finding("cert:%s:%s" % (label, not_after), sev, "certificate", title, detail, fix,
+                                PQC_NIST_DEADLINE[group], cat, not_after=c.get("not_after"), source=c.get("source")))
+    if soon:
         out.append(_pqc_finding(
-            "cert:%s:%s" % (label, c.get("not_after")), "low", "certificate",
-            "Certificate %s (%s) is valid past 2030" % (label, (c.get("key_alg") or "?") +
-                                                        (" %s" % c["key_bits"] if c.get("key_bits") else "")),
-            "Expires %s; %s." % (c.get("not_after"), c.get("source") or "on this host"),
-            "Reissue it with a shorter lifetime now, and plan an ML-DSA (or hybrid) replacement once your CA "
-            "offers one.", "nist-deprecated", cat, not_after=c.get("not_after"), source=c.get("source")))
+            "cert-curves", "info", "certificate",
+            "%d certificate%s an elliptic curve that NIST has deprecated"
+            % (len(soon), " uses" if len(soon) == 1 else "s use"),
+            "; ".join(soon[:8]) + (" (+%d more)" % (len(soon) - 8) if len(soon) > 8 else ""),
+            "%s before the curves are disallowed. When you renew: %s" % (
+                "It expires" if len(soon) == 1 else "They expire", interim),
+            "nist-small-curves", cat, items=soon[:50]))
 
     # 8) Apple's post-quantum TLS fallback switch
     fb = (watch or {}).get("tls_fallback") or {}
@@ -26782,10 +26957,55 @@ def pqc_findings(inv, exposure, catalog=None, watch=None):
             "AllowPQTLSFallback is set in %s. It lets the system network stack fall back from quantum-secure "
             "TLS. Apple describes it as a temporary compatibility switch." % ", ".join(fb.get("where") or ["?"]),
             "Run `defaults delete com.apple.network.tls AllowPQTLSFallback` (with sudo for /Library/Preferences) "
-            "once the server or middlebox that needed it is fixed.", "omb-key-establishment", cat,
+            "once the server or middlebox that needed it is fixed.", _pqc_kex_deadline(), cat,
             where=fb.get("where") or []))
 
-    out.sort(key=lambda f: (PQC_SEV_RANK.get(f["severity"], 9), f["area"], f["title"]))
+    # 9) SSH keys, by type (counts only)
+    held = {"legacy": [], "early-curve": []}
+    for bucket, where in (("host_keys", "host keys"), ("authorized_keys", "authorized_keys"), ("user_keys", "users' keys")):
+        for ktype, n in sorted(((ssh.get("keys") or {}).get(bucket) or {}).items()):
+            if pqc_nist_group(ktype) in held:
+                held[pqc_nist_group(ktype)].append("%s in %s: %d" % (ktype, where, n))
+    new_key = ("`ssh-keygen -t mldsa44-ed25519` makes a post-quantum key, which both ends need OpenSSH 10.6 or later to "
+               "use. Until then, `ssh-keygen -t ecdsa -b 384` makes one that NIST accepts through %s." % until)
+    if held["legacy"]:
+        out.append(_pqc_finding(
+            "ssh-keys-dsa", "medium", "ssh", "DSA keys are still set up for SSH", "; ".join(held["legacy"]) + ".",
+            "Remove them, and replace any that are still needed. " + new_key, "nist-legacy", cat, keys=held["legacy"]))
+    if held["early-curve"]:
+        out.append(_pqc_finding(
+            "ssh-keys-curves", "low", "ssh", "SSH keys use elliptic curves that NIST retires first",
+            "%s. NIST has deprecated these curves, and disallows new signatures with them after %s." % (
+                "; ".join(held["early-curve"]), _pqc_deadline(cat, "nist-small-curves")["date"][:4]),
+            new_key + " Clients have to accept a new host key, so plan that change.",
+            "nist-small-curves", cat, keys=held["early-curve"]))
+
+    # 10) SSH set up to allow Diffie-Hellman groups that NIST disallows
+    for side, cfg in ([("client", cli), ("server", ssh.get("server") or {})]
+                      + [("client:%s" % u.get("home"), u) for u in users[:PQC_FINDING_CAP]]):
+        old = [k for k in cfg.get("kex") or [] if pqc_nist_group(k) == "legacy"]
+        if old:
+            out.append(_pqc_finding(
+                "ssh-dh:%s" % side, "medium", "ssh",
+                "The SSH %s allows key exchange that NIST disallows" % side.split(":")[0],
+                "%s (set by %s)." % (", ".join(old), cfg.get("source") or "the built-in default"),
+                "Remove %s from KexAlgorithms." % ("it" if len(old) == 1 else "them"), "nist-legacy", cat,
+                source=cfg.get("source"), kex=old))
+
+    # 11) post-quantum, but not a NIST standard
+    other = sorted({"%s:%s" % (e.get("dest"), e.get("port")) for e in rows if e.get("nist_approved") is False})
+    own = [n for n, x in (("this host's SSH client", cli), ("this host's SSH server", ssh.get("server") or {}))
+           if x.get("verdict") in ("pq", "pq-default") and x.get("family") == "sntrup"]
+    if other or own:
+        out.append(_pqc_finding(
+            "pq-unapproved", "info", "ssh", "SSH uses a post-quantum key exchange that NIST hasn't approved",
+            "%s: sntrup761 (NTRU Prime). It protects against a quantum computer, but it isn't a NIST standard."
+            % ", ".join(own + other[:6] + (["%d more" % (len(other) - 6)] if len(other) > 6 else [])),
+            "No action needed unless you have to follow NIST's standards. OpenSSH 10.0 and later prefers "
+            "mlkem768x25519-sha256, which is based on one.", None, cat, destinations=other[:50]))
+
+    out.sort(key=lambda f: (PQC_SEV_RANK.get(f["severity"], 9), (f["deadline"] or {}).get("date") or "9999",
+                            f["area"], f["title"]))
     return out
 
 
@@ -27217,7 +27437,7 @@ PQC_CBOM_OIDS = {"ML-KEM-512": "2.16.840.1.101.3.4.4.1", "ML-KEM-768": "2.16.840
                  "ML-DSA-65": "2.16.840.1.101.3.4.3.18", "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
                  "X25519": "1.3.101.110", "X448": "1.3.101.111", "Ed25519": "1.3.101.112", "Ed448": "1.3.101.113"}
 PQC_CBOM_CURVES = {"p256": ("secp256r1", 128), "p-256": ("secp256r1", 128), "secp256r1": ("secp256r1", 128),
-                   "ecp256": ("secp256r1", 128), "p384": ("secp384r1", 192), "p-384": ("secp384r1", 192),
+                   "ecp256": ("secp256r1", 128), "ecp192": ("secp192r1", 80), "ecp224": ("secp224r1", 112), "p384": ("secp384r1", 192), "p-384": ("secp384r1", 192),
                    "secp384r1": ("secp384r1", 192), "ecp384": ("secp384r1", 192), "p521": ("secp521r1", 256),
                    "p-521": ("secp521r1", 256), "secp521r1": ("secp521r1", 256), "ecp521": ("secp521r1", 256),
                    "secp256k1": ("secp256k1", 128)}
@@ -27265,6 +27485,9 @@ def pqc_cbom_algorithm(name, use=None):
         props["cryptoFunctions"] = ["sign", "verify"] if use != "kex" else ["encrypt", "decrypt"]
     elif "dsa" in low or "dss" in low:
         props = {"primitive": "signature", "nistQuantumSecurityLevel": 0, "cryptoFunctions": ["sign", "verify"]}
+    elif re.fullmatch(r"ecp\d{3}bp", low):              # strongSwan's name for a brainpool curve
+        props = {"primitive": "key-agree", "curve": "brainpoolP%sr1" % low[3:6], "nistQuantumSecurityLevel": 0,
+                 "classicalSecurityLevel": int(low[3:6]) // 2, "cryptoFunctions": ["keygen", "keyderive"]}
     else:
         curve = next((PQC_CBOM_CURVES[k] for k in sorted(PQC_CBOM_CURVES, key=len, reverse=True) if k in low), None)
         if curve and ("ecdsa" in low or use == "sig"):
@@ -27352,6 +27575,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     inv = inv or {}
     catalog = catalog or PQC_CATALOG
     now = now if now is not None else time.time()
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
     comps, deps, algs = [], {}, {}
 
     red = pqc_home_redactor(home)
@@ -27390,6 +27614,10 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         if ref not in algs:
             algs[ref] = {"type": "cryptographic-asset", "bom-ref": ref, "name": name,
                          "cryptoProperties": pqc_cbom_algorithm(name, use)}
+            st = pqc_nist_status(pqc_nist_group(name), catalog, today)
+            if st and ("rsa" not in name.lower() or re.search(r"rsa(?:-pss)?-\d{3,5}\b", name.lower())):  # RSA: size known
+                algs[ref]["properties"] = props(pqc__nist_status=st["status"], pqc__nist_change=(
+                    "%s after %s" % (st["next"], st["date"]) if st.get("next") else None))
         return ref
 
     def add(c):
@@ -27499,7 +27727,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         comp = {"type": "cryptographic-asset", "bom-ref": cref, "name": str(c.get("subject") or "certificate " + sha[:16]),
                 "cryptoProperties": {"assetType": "certificate", "certificateProperties": cp},
                 "properties": props(source=c.get("source"), label=c.get("label"), pqc__quantum=c.get("quantum"),
-                                    pqc__valid_past_2030=c.get("past_deprecation") or None, weak=c.get("weak") or None,
+                                    pqc__valid_past=pqc_cert_schedule(c, catalog, today)["past_date"], weak=c.get("weak") or None,
                                     self_signed=c.get("self_signed") or None, exposed=c.get("exposed"),
                                     dns_names=(c.get("dns_names") or [])[:20])}
         if re.match(r"^[0-9a-fA-F]{64}$", sha):
@@ -27541,15 +27769,11 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         refs = []
         if v.get("kind") == "wireguard":
             refs = [alg("X25519", "kex")]
-        for p in v.get("proposals") or []:
-            for tok in re.split(r"[-,+_ ]", str(p).lower()):
-                m = re.match(r"^(mlkem(?:512|768|1024)|x25519|x448|curve25519|ecp(?:256|384|521)|modp\d{4})$", tok)
-                if m:
-                    name = {"x25519": "X25519", "curve25519": "X25519", "x448": "X448"}.get(tok) or (
-                        tok.replace("mlkem", "ML-KEM-") if tok.startswith("mlkem") else tok)
-                    r = alg(name, "kex")
-                    if r not in refs:
-                        refs.append(r)
+        for tok in pqc_ike_groups(v.get("proposals")):
+            r = alg({"x25519": "X25519", "curve25519": "X25519", "x448": "X448", "curve448": "X448"}.get(tok)
+                    or tok.replace("mlkem", "ML-KEM-"), "kex")
+            if r not in refs:
+                refs.append(r)
         pp = {"type": "ike" if v.get("kind") == "ipsec" else "other"}
         if refs:
             pp["cryptoRefArray"] = refs

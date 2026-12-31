@@ -356,7 +356,7 @@ class CbomContent(unittest.TestCase):
         self.assertEqual(cp["notValidAfter"], "2031-06-01T00:00:00Z")
         self.assertEqual(cp["signatureAlgorithmRef"], "crypto/algorithm/sha256WithRSAEncryption")
         self.assertEqual(cert["hashes"], [{"alg": "SHA-256", "content": "ab" * 32}])
-        self.assertEqual(prop(cert, "scouter:pqc:valid-past-2030"), "True")
+        self.assertEqual(prop(cert, "scouter:pqc:valid-past"), "2028-12-31")
         key = next(c for c in self.bom["components"] if c["bom-ref"] == cp["subjectPublicKeyRef"])
         self.assertEqual(key["cryptoProperties"]["relatedCryptoMaterialProperties"]["size"], 2048)
         # the served certificate appears once, and the listener that serves it points at it

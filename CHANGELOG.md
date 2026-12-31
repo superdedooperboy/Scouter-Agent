@@ -4,9 +4,9 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [Unreleased]
+## [1.19.0] - Unreleased
 
-A home page for the console, and a cleaner look throughout.
+A home page for the console, a cleaner look throughout, and NIST's new post-quantum dates.
 
 ### Overview, the console's home page (both agents)
 
@@ -33,6 +33,24 @@ A home page for the console, and a cleaner look throughout.
   color, and the workspace below carries that color and the mode's name.
 - **Sensor Health is a list of rows by group,** with a filter. Open a row for the explanation and the steps. An open row stays
   open while the page updates.
+
+### Quantum readiness follows NIST's new schedule (both agents)
+
+NIST published new dates on December 30, 2026. They replace the 2030 and 2035 dates Scouter used.
+
+- **New dates:** RSA, P-384 and P-521 are deprecated after 2028 and planned to be disallowed after 2032. P-256, Ed25519 and the
+  other small curves are disallowed after 2027. DSA, RSA under 2048 bits and old Diffie-Hellman groups are disallowed
+  already. The UK NCSC's date is now January 1, 2031.
+- **Certificates are held to the date for their key.** A P-256 certificate that expires in 2029 raised nothing before.
+- **The smaller curves come first.** Findings of the same severity are sorted by date, so P-256, Ed25519 and X25519 rank ahead
+  of RSA and P-384.
+- **SSH keys raise findings:** DSA keys (medium), and Ed25519 and P-256 keys (one low finding for all of them). The fix names
+  OpenSSH's post-quantum keys. Those keys are now recognized, also when one is added to `authorized_keys`.
+- **Old Diffie-Hellman groups are called out** in VPN and SSH settings, even next to ML-KEM. The CBOM no longer leaves some out.
+- **SSH's `sntrup761` is labeled "not NIST-approved".** It still counts as protected: It is post-quantum, but not a NIST standard.
+- **The CBOM says where each algorithm stands** on NIST's schedule. The certificate property `scouter:pqc:valid-past-2030` is now
+  `scouter:pqc:valid-past`, with the date.
+- OpenSSH's default order is now read by version: 9.9 still prefers `sntrup761`, and 10.7 puts P-384 ahead of X25519.
 
 ### Fixed
 

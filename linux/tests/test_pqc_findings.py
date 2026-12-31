@@ -57,7 +57,7 @@ class Findings(unittest.TestCase):
             {"service": "tls", "port": 9443, "verdict": "pq", "exposed": True, "processes": ["y"]}]}
         f = keys(agent.pqc_findings(inv, None))
         self.assertEqual(f["listener:ssh:22"]["severity"], "medium")
-        self.assertEqual(f["listener:ssh:22"]["deadline"]["date"], "2030-12-31")
+        self.assertEqual(f["listener:ssh:22"]["deadline"]["date"], "2028-12-31")
         self.assertIn("OpenSSH", f["listener:ssh:22"]["remediation"])
         self.assertNotIn("listener:tls:8443", f)
         self.assertNotIn("listener:tls:9443", f)
@@ -151,12 +151,12 @@ class Findings(unittest.TestCase):
         self.assertEqual(f["tls12:internal:10.1.1.1:443"]["deadline"]["id"], "omb-tls13")
         self.assertNotIn("tls12:internal:8.8.8.8:443", f)
 
-    def test_certificates_past_2030(self):
+    def test_certificates_past_their_nist_date(self):
         inv = {"certificates": [
             {"subject": "api.corp", "key_alg": "RSA", "key_bits": 2048, "not_after": "2031-06-01",
              "past_deprecation": True, "source": "served on port 443"},
-            {"subject": "short", "key_alg": "EC", "not_after": "2027-01-01", "past_deprecation": False}]}
-        f = keys(agent.pqc_findings(inv, None))
+            {"subject": "short", "key_alg": "RSA", "key_bits": 2048, "not_after": "2027-06-01"}]}
+        f = keys(agent.pqc_findings(inv, None, today="2026-12-31"))
         self.assertEqual(f["cert:api.corp:2031-06-01"]["deadline"]["id"], "nist-deprecated")
         self.assertIn("RSA 2048", f["cert:api.corp:2031-06-01"]["title"])
         self.assertEqual(len(f), 1)

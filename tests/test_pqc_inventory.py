@@ -188,7 +188,7 @@ CERTS = {
 
 # ---------------------------------------------------------------------------- certificates
 class CertificateReader(unittest.TestCase):
-    def test_rsa_2048_valid_past_2030(self):
+    def test_rsa_2048_valid_past_2028(self):
         c = agent.pqc_cert_summary(der("rsa2048"))
         self.assertEqual((c["key_alg"], c["key_bits"], c["quantum"]), ("RSA", 2048, "vulnerable"))
         self.assertEqual(c["subject"], "rsa2048.test")
@@ -203,7 +203,8 @@ class CertificateReader(unittest.TestCase):
         c = agent.pqc_cert_summary(der("rsa1024"))
         self.assertEqual(c["key_bits"], 1024)
         self.assertTrue(c["weak"])
-        self.assertFalse(c["past_deprecation"])
+        self.assertTrue(c["past_deprecation"])               # NIST already disallows this size
+        self.assertEqual((c["nist_group"], c["past_date"]), ("legacy", "2026-12-30"))
 
     def test_p256(self):
         c = agent.pqc_cert_summary(der("p256"))
@@ -579,7 +580,7 @@ class Assembly(unittest.TestCase):
         self.assertEqual({e["section"] for e in inv["errors"]}, {"ssh", "vpn"})
         s = agent.pqc_inventory_summary(inv)
         self.assertEqual(s["libraries"], {"classical": 1})
-        self.assertEqual(s["certificates"], {"total": 1, "quantum_vulnerable": 1, "valid_past_2030": 1})
+        self.assertEqual(s["certificates"], {"total": 1, "quantum_vulnerable": 1, "valid_past_nist_date": 1})
         self.assertEqual((s["safe"], s["errors"]), (1, 2))
         json.dumps(inv)
 

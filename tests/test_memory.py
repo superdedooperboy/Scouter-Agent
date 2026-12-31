@@ -376,12 +376,12 @@ class Cases(unittest.TestCase):
         iid = self.closed_case(s, "a", "b")
         real, s.db = s.db, mock.MagicMock()
         s.db.__enter__.side_effect = sqlite3.OperationalError("disk I/O error")
-        self.assertIsNone(s.add_note(iid, "kept for later"))
+        self.assertIsNone(s.add_note(iid, "not saved"))
         self.assertIn("disk I/O error", s.problem)
         s.db = real
         self.assertTrue(s._save(force=True))
         self.assertEqual(s.problem, "")
-        self.assertEqual(self.store().get(iid)["notes"][-1]["text"], "kept for later")
+        self.assertEqual([n["text"] for n in self.store().get(iid)["notes"]], ["what I found"])     # nor does it turn up later
 
     def test_edits_made_by_the_older_version_come_back(self):
         s = self.store()
@@ -1155,10 +1155,10 @@ class Cases(unittest.TestCase):
         iid = self.closed_case(s, "a", "b")
         real, s.db = s.db, mock.MagicMock()
         s.db.__enter__.side_effect = sqlite3.OperationalError("disk full")
-        s.add_note(iid, "kept")
+        s.log_event(iid, "response", "kept")                    # what Scouter adds by itself
         s.db = real
         s._save(force=True)
-        self.assertEqual(self.store().get(iid)["notes"][-1]["text"], "kept")
+        self.assertEqual(self.store().get(iid)["events"][-1]["detail"], "kept")
 
     def test_listing_everything_has_a_limit_on_evidence(self):
         s = self.store()
@@ -1302,7 +1302,7 @@ class AlertArchive(unittest.TestCase):
 var R=new Map(), shown=0, el={style:{}}, document={hidden:false, getElementById:()=>el}, suppressState={}, toasts=[];
 var updateSevCounts=()=>{}, renderAlerts=()=>{shown++;}, triageSelectOpen=()=>false, selectAlert=()=>{};
 var wantsFullAlerts=()=>currentTab==='alerts', suppressFields=f=>Object.keys(f.detail), suppressLoad=()=>{}, suppressRender=()=>{};
-var suppressNodeFor=id=>histIndex.get(id), esc=s=>String(s);
+var suppressNodeFor=id=>histIndex.get(id), esc=s=>String(s), within=()=>({}), savedAlertsNote=()=>'';
 var fetch=u=>{ asked.push(u); return new Promise(r=>{ const f=v=>r({json:()=>v}); f.u=u; waiting.push(f); }); };
 var A=(id,st,d,seen)=>Object.assign({node_id:id,triage_status:st,last_seen:seen||1}, d?{detail:{exe:id}}:{});
 var tick=async()=>{ for(let i=0;i<12;i++) await null; };

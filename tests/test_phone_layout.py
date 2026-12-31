@@ -56,7 +56,12 @@ class PhoneLayout(unittest.TestCase):
 
     def test_alert_cards_have_their_hooks(self):
         self.assertTrue('<table class="atbl">' in self.page)
-        self.assertTrue('data-sev="${esc(i.effSev||i.sev||\'\')}"' in self.page)
+        self.assertTrue('data-sev="${esc(shownSev(i.sev,i.effSev)||\'\')}"' in self.page)      # the stripe is the severity shown
+
+    def test_evidence_uses_the_whole_card(self):
+        """The table's column width also reached the cards and left the evidence a strip one letter wide."""
+        self.assertIn(".atbl td.awhy{width:36%}", self.page)
+        self.assertIn("html.phone .atbl td.awhy{width:auto}", self.page)
 
 
     def test_long_lines_wrap_on_a_phone(self):

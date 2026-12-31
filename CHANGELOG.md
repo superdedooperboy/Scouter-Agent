@@ -4,6 +4,71 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
+## [Unreleased]
+
+A home page for the console, and a cleaner look throughout.
+
+### Overview, the console's home page (both agents)
+
+- **The console opens on Overview:** Active alerts over time, sensor health, the most severe alerts, open investigations, host
+  protection, vulnerabilities, sign-ins, techniques, AI and quantum readiness, and response and decoys. Every tile opens
+  the tab behind it. A link to one alert still opens that alert.
+- On a phone it is **Home** in the bottom bar.
+
+### A cleaner look (both agents)
+
+- **New colors, type and controls on every tab, in light and dark.** The header now follows the light theme. Severity
+  colors are spaced so that medium and high stay apart for color-blind readers, and every severity has a label.
+- **The alerts table shows what raised each alert:** The command and what started it, the address, the file or the account, and
+  the reason in words. ATT&CK techniques moved out of the table. They are in the details panel, as before.
+- **The table is easier to read.** Active, Open, Investigating, Closed and (on a Mac) Suppressed sit above it with their counts, in
+  place of the two check boxes. The open alert's row is highlighted. When there is little room, details move under the alert
+  instead of being cut off. Sorting, bulk changes, statuses, the details panel and the collapsible sides work as before.
+- **The severity buttons and counts go by the severity you see,** including one that a vulnerability has raised.
+- **A link to an alert or investigation always shows it in the list,** and says so when it had to change the view, or when the item
+  is closed or gone.
+- **Every page is laid out the same way:** A title, a line on what the page is for, then the same tiles, tables, tags and
+  filter buttons everywhere.
+- **Hunt has two separate buttons for its two modes,** SQL and Velociraptor, in place of the small switch. Each mode has its own
+  color, and the workspace below carries that color and the mode's name.
+- **Sensor Health is a list of rows by group,** with a filter. Open a row for the explanation and the steps. An open row stays
+  open while the page updates.
+
+### Fixed
+
+- **A bulk change could reach alerts you couldn't see.** Alerts stayed selected after a filter, a status change or a new sort order took
+  them out of the list, and the box in the header also took the ones further down. Now only the rows shown are changed. Selecting
+  everything that matches is a separate, counted choice, and if the list changes while a menu or dialog is open, Scouter
+  shows what changed and asks again. The same goes for investigations, for every status, one at a time or several.
+- **A bulk change to more than 5,000 alerts left out the rest and still looked complete.** The console now sends large changes in
+  parts, and the agent refuses a request that is too large instead of cutting it off. An alert shows its new status only when the agent
+  confirms that it was saved. What wasn't confirmed stays selected, and the page says why.
+- **An investigation's note, title or list of alerts that couldn't be saved** is now reported, and isn't kept. It used to turn up later,
+  next to the one you had entered again. A note stays in the box, and sending it again adds it only once.
+- **Saving one note could erase another that you were still writing.** Notes that aren't saved yet now stay in their boxes when the
+  list is drawn again.
+- **Closing an investigation with its alerts could use an old list of alerts.** One that had just been removed was closed as well, and one
+  that had just been added was missed. An edit now counts at once.
+- **An investigation could be closed while its alerts stayed open** because they couldn't be saved. Both now change together, or neither.
+- **Two status changes at the same moment could hide an open alert.** The triage file said open and the alert history said closed. The
+  same could happen when an alert was reopened while Scouter was taking a snapshot, and a snapshot could close an investigation
+  because of a change that then failed. Changes now wait for each other, and a snapshot uses only statuses that were saved.
+- **A reopened alert could be closed again by itself,** as low-signal or because another alert like it was closed. It now stays open.
+- **After a response action, the console shows the new state at once.** An older answer could still say that something was contained, or not.
+- **A slow answer could put an older state back on screen,** such as a host's containment. Only the newest answer counts now, and a
+  request that gets no answer is given up after a minute.
+- **The Closed view could say there were no closed alerts before it had read them.** It now says that it is loading, or that they
+  couldn't be read, and tries again.
+- **Updates that couldn't be checked, and answers with missing numbers, are no longer shown as none or zero** on the Overview.
+- **An earlier hunt could replace the results of a later one,** or show them in the wrong mode.
+- **An alert opened from a link could take the place of one you picked while it loaded.**
+- **Sign-in counts of zero could mean the history was off or unreadable.** The Overview and the Authentications tab now say which, and
+  say from when they count if there were more than 20,000.
+- **Reference links in vulnerability records and advisories** open only if they are web addresses.
+- **The Linux console's threat group graph had no styles for its lines and labels.**
+- **The Linux console didn't know the severity "critical".** A critical alert raised no browser notification, was left out of
+  the node graph and sorted below the others. The minimum-severity slider now goes up to critical too.
+
 ## [1.18.5] — 2026-12-22
 
 A new default port, and detections for the ARTEX attack framework and the AI platforms it goes after.

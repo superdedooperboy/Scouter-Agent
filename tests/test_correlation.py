@@ -196,7 +196,7 @@ class TestCaseLifecycle(unittest.TestCase):
         nodes = self._burst(3) + self._noise(5)
         resurfaced, case = self._snapshot(nodes)
         self.assertEqual(resurfaced, 5)
-        self.assertEqual(case["size"], 3)            # pinned members land on the next pass
+        self.assertEqual(case["size"], 8)            # they count at once, not from the next pass on
         _, case = self._snapshot(nodes)
         self.assertEqual(case["size"], 8)
         self.assertEqual(case["severity"], "high")   # context does not dilute the verdict
@@ -235,7 +235,7 @@ class TestCaseLifecycle(unittest.TestCase):
         for _ in range(4):
             _, case = self._snapshot(nodes)
             seen.append(case.get("size"))
-        self.assertEqual(seen, [3, 8, 8, 8])
+        self.assertEqual(seen, [8, 8, 8, 8])
         self.assertEqual(len(self.store.list()), 1)   # and it stays ONE case, not four
 
 

@@ -5078,8 +5078,8 @@ def overlaid_alerts(alerts, triage=None, suppressions=None):
         if triage:
             eff = triage.effective(a.get("node_id"), a.get("type"), a.get("detail"), techniques_of(a.get("reasons")))
             # With no record of its own, an alert stored as closed stays closed, as in the counters and on the mesh. One
-            # that fires again, or is opened again, is stored as open.
-            if eff.get("status", "open") != "open" or a.get("triage_status") != "closed":
+            # that fires again is stored as open, and one that is opened again has a record that says so.
+            if eff.get("status", "open") != "open" or "ts" in eff or a.get("triage_status") != "closed":
                 a["triage_status"] = eff.get("status", "open")
                 a["triage_substatus"] = eff.get("substatus")
                 a["triage_note"] = eff.get("note")
@@ -20631,11 +20631,18 @@ class SqlDetectionRunner:
 # ---------------------------------------------------------------------------
 
 TRIAGE_STATUSES = ("open", "investigating", "closed")
+# A status change writes the triage file, the history and sometimes an investigation. Whoever makes one holds this from the
+# first write to the last, or two changes at once could leave each store with a different answer.
+STATUS_GATE = threading.RLock()
 TRIAGE_SUBSTATUSES = ("Benign", "Malicious", "False Positive", "Unknown", "Security Testing", "Auto-closed")
 TRIAGE_FILE = os.path.join(HERE, "triage.json")
 
 
 INCIDENTS_FILE = os.path.join(HERE, "incidents.json")     # cases are in incidents.db beside it, see IncidentStore
+
+
+class CaseChanged(Exception):
+    """An investigation holds alerts the caller didn't name. args[0]: the ids of those investigations."""
 
 
 class IncidentStore:
@@ -20652,7 +20659,7 @@ class IncidentStore:
     left alone, so going back to an older version still works."""
 
     BRIEF = ("id", "sig", "status", "severity", "size", "case_no", "created", "last_seen", "members",
-             "manual", "manual_members", "removed_members")
+             "manual", "manual_members", "removed_members", "rid")
     WARM_SECS = 600                # how long a closed case stays whole in memory after its last use
     RETRY_SECS = 300               # how often an older version's file that couldn't be read is tried again
     LIST_EVIDENCE_MAX = 500        # members of closed cases that come with their evidence when all cases are listed
@@ -20661,11 +20668,13 @@ class IncidentStore:
         self.path = path
         self.db_path = os.path.splitext(path)[0] + ".db"
         self.db = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()   # held across a whole status change (set_cases_status)
         self.data = {}          # incident id -> record, or only its brief
         self._briefs = set()    # the ids that are only a brief
         self._used = {}         # closed case held whole -> when it was last needed
         self._dirty = set()     # ids to write at the next save
+        self.unclear = False    # the last save failed, and whether the database has it couldn't be read
+        self._mine = threading.local()   # how the last edit by hand of each thread went, see refused()
         self._gone = set()      # ids to delete at the next save
         self._touched = set()   # ids changed by hand since the last reconcile
         self._stored = {}       # id -> {member: evidence} as it is in the database
@@ -21069,11 +21078,14 @@ class IncidentStore:
         out["member_meta"] = meta
         return out
 
+    @staticmethod
+    def _body(rec):
+        return json.dumps({k: v for k, v in rec.items() if k != "member_meta"}, default=str)
+
     def _write(self, iid, rec, stored):
         """Write one case, and the evidence that differs from what is `stored`. The caller commits."""
         meta = rec.get("member_meta") or {}
-        row = (int(rec.get("status") == "closed"), json.dumps(
-            {k: v for k, v in rec.items() if k != "member_meta"}, default=str), iid)
+        row = (int(rec.get("status") == "closed"), self._body(rec), iid)
         if not self.db.execute("UPDATE cases SET closed=?, body=? WHERE id=?", row).rowcount:
             self.db.execute("INSERT INTO cases(closed, body, id) VALUES(?,?,?)", row)
         if not stored:
@@ -21125,6 +21137,7 @@ class IncidentStore:
         if iid in self._briefs:
             rec = self._read(iid)
             if rec is None:
+                self._mine.unread = self.unread() + 1
                 return None
             self.data[iid] = rec
             self._briefs.discard(iid)
@@ -21139,6 +21152,79 @@ class IncidentStore:
             self._touched.add(iid)
         return rec
 
+    @staticmethod
+    def _copy(rec):
+        """A record to go back to: its own lists and dicts, with the same items in them."""
+        return {k: v.copy() if isinstance(v, (list, dict)) else v for k, v in rec.items()}
+
+    @contextlib.contextmanager
+    def _by_hand(self):
+        """Around an edit made by hand. The edit puts {id: the record before it, or None for a new one} in the dict it is
+        given, and _keep() saves it. Without that, or after any error, the edit is taken back, so it can't turn up later
+        or, if it is made again, twice."""
+        was, number, self._mine.unread = {}, self._next_case, 0
+        self._mine.why = "" if self.db is not None else self.problem or "The investigations can't be saved right now."
+        try:
+            yield was
+        finally:
+            for iid, rec in was.items():
+                self._dirty.add(iid)                   # should the database have it all the same, the next save undoes it there
+                if rec is not None:
+                    self.data[iid] = rec
+                    continue
+                self._next_case = number
+                self.data.pop(iid, None)
+                self._used.pop(iid, None)
+                self._dirty.discard(iid)
+                self._touched.discard(iid)
+                self._gone.add(iid)
+
+    def _keep(self, was):
+        self._mine.why = Unclear("Scouter couldn't confirm whether this was saved.")      # until the save says how it went
+        saved = self._save(force=True)
+        if saved:
+            was.clear()
+            self._mine.why = ""
+        elif not self.unclear:
+            self._mine.why = self.problem
+        return saved
+
+    def refused(self):
+        """Why this thread's last edit by hand wasn't kept: an Unclear if it may have been saved all the same. "" if it was
+        kept, or if there is no such investigation. Unlike `problem`, another request can't change it."""
+        n = self.unread()
+        return getattr(self._mine, "why", "") or ("" if not n else "The investigation can't be read right now." if n == 1
+                                                  else "These investigations can't be read right now.")
+
+    def in_doubt(self):
+        """True if nobody can tell whether this thread's last edit by hand was saved."""
+        return isinstance(self.refused(), Unclear)
+
+    def unread(self):
+        """How many investigations this thread's last edit by hand left as they were because they couldn't be read."""
+        return getattr(self._mine, "unread", 0)
+
+    @staticmethod
+    def _effective(rec):
+        """Its alerts as of now: those of the last snapshot, plus the ones added by hand since, less the ones removed."""
+        gone = set(rec.get("removed_members") or [])
+        return [m for m in dict.fromkeys((rec.get("members") or []) + (rec.get("manual_members") or [])) if m not in gone]
+
+    def is_open(self, iid):
+        with self.lock:
+            return iid in self.data and self.data[iid].get("status") != "closed"
+
+    def members_of(self, iids, expect=None):
+        """The alerts in these investigations. expect: {id: the alerts the reader was shown}. If one has gained an alert
+        since, CaseChanged is raised."""
+        with self.lock:
+            recs = {i: self.data[i] for i in iids if isinstance(i, str) and i in self.data}
+            grown = [i for i, seen in (expect or {}).items()
+                     if i in recs and set(self._effective(recs[i])) - {m for m in seen if isinstance(m, str)}]
+            if grown:
+                raise CaseChanged(grown)
+            return list(dict.fromkeys(m for r in recs.values() for m in self._effective(r)))
+
     def _save(self, force=False):
         """Write what changed. False when it couldn't be written; it stays marked and the next save tries again.
         Reconcile runs every snapshot (~3s), so writes are throttled; case edits (status / notes / membership) force
@@ -21150,19 +21236,27 @@ class IncidentStore:
             return True
         self._last_save = now
         if self._dirty or self._gone:
+            self.unclear, at_commit = False, False
+            known = {i: self._stored.pop(i) for i in self._dirty if i in self._stored}     # without it, all evidence is written
             try:
                 with self.db:
                     for iid in self._gone:
                         self.db.execute("DELETE FROM cases WHERE id=?", (iid,))
                         self.db.execute("DELETE FROM evidence WHERE case_id=?", (iid,))
                     for iid in [i for i in self.data if i in self._dirty]:     # oldest first, as they are read back
-                        self._write(iid, self.data[iid], self._stored.get(iid) or {})
-            except (sqlite3.Error, OSError) as e:
-                self.problem = ("The investigations database can't be written (%s). Changes are kept until Scouter "
-                                "stops and saved when it can write again." % str(e)[:160])
-                return False
+                        self._write(iid, self.data[iid], known.get(iid) or {})
+                    at_commit = True
+            except Exception as e:  # noqa: BLE001 - whatever it is, the caller has to know that nothing was saved
+                saved = self._written() if at_commit else False
+                if not saved:
+                    if not at_commit:
+                        self._stored.update(known)
+                    self.unclear = saved is None
+                    self.problem = ("The investigations database can't be written (%s). Changes made by hand aren't kept until "
+                                    "that is fixed. What Scouter adds by itself is saved then." % str(e)[:160])
+                    return False
             self.problem = ""
-            for iid in self._dirty:
+            for iid in self._dirty & self.data.keys():
                 self._stored[iid] = dict(self.data[iid].get("member_meta") or {})
             self._dirty.clear()
             self._gone.clear()
@@ -21176,6 +21270,25 @@ class IncidentStore:
                 self._stored.pop(iid, None)
                 del self._used[iid]
         return True
+
+    def _written(self):
+        """The commit gave an error. True if the database has the changes all the same, False if it doesn't, None if that
+        can't be told."""
+        try:
+            if self.db.in_transaction:
+                self.db.rollback()
+            if any(self.db.execute("SELECT 1 FROM cases WHERE id=?", (iid,)).fetchone() for iid in self._gone):
+                return False
+            for iid in self._dirty & self.data.keys():
+                row = self.db.execute("SELECT body FROM cases WHERE id=?", (iid,)).fetchone()
+                meta = dict(self.db.execute("SELECT member, body FROM evidence WHERE case_id=?", (iid,)).fetchall())
+                rec = self.data[iid]
+                if (not row or row[0] != self._body(rec)
+                        or meta != {m: json.dumps(v, default=str) for m, v in (rec.get("member_meta") or {}).items()}):
+                    return False
+            return True
+        except Exception:  # noqa: BLE001
+            return None
 
     def _assign_case_no(self, rec):
         if not rec.get("case_no"):
@@ -21234,7 +21347,7 @@ class IncidentStore:
         """A copy safe to hand the UI/API. member_meta rides along: it is the only record of members
         whose node is gone and whose stored alert has aged out, and without it the case reads as a
         list of names with nothing behind them."""
-        o = dict(rec)
+        o = self._copy(rec)
         o["member_meta"] = {k: v for k, v in (rec.get("member_meta") or {}).items()
                             if k in set(rec.get("members") or [])}
         if iid:
@@ -21412,32 +21525,22 @@ class IncidentStore:
             return out, member_to_incident
 
     def set_status(self, iid, status, substatus=None, note=None):
-        with self.lock:
-            if self.db is None:
-                return None
-            rec = self._edit(iid)
-            if not rec:
-                return None
-            self._apply_status(rec, status, substatus, note)
-            if not self._save(force=True):
-                return None
-            return self._public(rec)
+        return (self.set_status_many([iid], status, substatus, note) or [None])[0]
 
     def set_status_many(self, iids, status, substatus=None, note=None):
         """One status change for several investigations: every known id updated under one lock, then a
-        single save. Unknown ids are skipped. Returns the public records that were updated."""
-        with self.lock:
+        single save. Unknown ids are skipped. Returns the public records that were updated, none if it couldn't be saved."""
+        with self.lock, self._by_hand() as was:
             if self.db is None:
                 return []
             out = []
             for iid in dict.fromkeys(i for i in (iids or []) if isinstance(i, str) and i):
                 rec = self._edit(iid)
                 if rec:
+                    was[iid] = self._copy(rec)
                     self._apply_status(rec, status, substatus, note)
                     out.append(self._public(rec))
-            if out and not self._save(force=True):
-                return []
-            return out
+            return out if not out or self._keep(was) else []
 
     def _apply_status(self, rec, status, substatus, note):
         rec["status"] = status if status in TRIAGE_STATUSES else "open"
@@ -21451,19 +21554,29 @@ class IncidentStore:
         lbl = f"Status → {rec['status']}" + (f" ({rec.get('substatus')})" if rec["status"] == "closed" else "")
         self._event(rec, "status", lbl + (f" — {note}" if note else ""))
 
-    def add_members(self, iid, members, title=None):
+    def add_members(self, iid, members, title=None, rid=None):
         """Pin one or more alerts to a case (survives auto-correlation). `members` is a list of
         {id,label,type,severity,techniques} dicts (metadata captured client-side, so historical/closed
-        alerts pin cleanly). iid='new'/unknown creates a manual case. Returns (public_record, iid)."""
-        with self.lock:
+        alerts pin cleanly). iid='new'/unknown creates a manual case; with the rid of one that was
+        made already, that one is returned. Returns (public_record, iid)."""
+        with self.lock, self._by_hand() as was:
             if self.db is None:
                 return None, iid
             rec = None if not iid or iid == "new" else self._edit(iid)
             if rec is None and iid in self.data:
                 return None, iid                       # it can't be read right now
+            if rec:
+                was[iid] = self._copy(rec)
+            rid = str(rid)[:64] if rid else None
+            made = next((i for i, r in self.data.items() if r.get("rid") == rid), None) if rid and rec is None else None
+            if made:
+                return self.get(made) or self._public(self.data[made], made), made
             if rec is None:
                 iid = uuid.uuid4().hex[:12]
+                was[iid] = None
                 rec = self.data[iid] = {"id": iid, "created": int(time.time()), "status": "open", "manual": True}
+                if rid:
+                    rec["rid"] = rid
                 self._assign_case_no(rec)
                 self._event(rec, "created", "Case created manually")
                 self._edit(iid)
@@ -21488,17 +21601,19 @@ class IncidentStore:
             if added:
                 names = ", ".join(str((meta.get(a) or {}).get("label") or a) for a in added)
                 self._event(rec, "member_add", f"Added {len(added)} alert(s): {names}")
-            if not self._save(force=True):
-                return None, iid
-            return self._public(rec, iid), iid
+            rec["members"] = self._effective(rec)
+            rec["size"] = len(rec["members"])
+            out = self._public(rec, iid)
+            return (out if self._keep(was) else None), iid
 
     def remove_members(self, iid, member_ids):
-        with self.lock:
+        with self.lock, self._by_hand() as was:
             if self.db is None:
                 return None
             rec = self._edit(iid)
             if not rec:
                 return None
+            was[iid] = self._copy(rec)
             manual = rec.setdefault("manual_members", [])
             removed = rec.setdefault("removed_members", [])
             meta = rec.get("member_meta") or {}
@@ -21512,37 +21627,42 @@ class IncidentStore:
                 gone.append(str((meta.get(mid) or {}).get("label") or labels.get(mid) or mid))
             if gone:
                 self._event(rec, "member_remove", f"Removed {len(gone)} alert(s): " + ", ".join(gone))
-            if not self._save(force=True):
-                return None
-            return self._public(rec)
+            rec["members"] = self._effective(rec)
+            rec["size"] = len(rec["members"])
+            out = self._public(rec)
+            return out if self._keep(was) else None
 
-    def add_note(self, iid, text):
-        with self.lock:
+    def add_note(self, iid, text, rid=None):
+        """rid: an id the console gives each note, and sends again when it retries. A note with it is added only once."""
+        with self.lock, self._by_hand() as was:
             if self.db is None:
                 return None
             rec = self._edit(iid)
             if not rec or not (text or "").strip():
                 return None
+            rid = str(rid)[:64] if rid else None
+            if rid and any(n.get("rid") == rid for n in rec.get("notes") or []):
+                return self._public(rec)
+            was[iid] = self._copy(rec)
             rec.setdefault("notes", []).append(
-                {"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:4000]})
+                dict({"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:4000]}, **({"rid": rid} if rid else {})))
             rec["notes"] = rec["notes"][-500:]
             self._event(rec, "note", "Case note added")
-            if not self._save(force=True):
-                return None
-            return self._public(rec)
+            out = self._public(rec)
+            return out if self._keep(was) else None
 
     def set_title(self, iid, title):
-        with self.lock:
+        with self.lock, self._by_hand() as was:
             if self.db is None:
                 return None
             rec = self._edit(iid)
             if not rec:
                 return None
+            was[iid] = self._copy(rec)
             rec["title"] = str(title or "")[:120]
             self._event(rec, "title", f"Title set to “{rec['title']}”" if rec["title"] else "Title cleared")
-            if not self._save(force=True):
-                return None
-            return self._public(rec)
+            out = self._public(rec)
+            return out if self._keep(was) else None
 
     def auto_close_resolved(self, member_close_sub):
         """Close any still-open incident whose members are ALL closed. `member_close_sub(node_id)`
@@ -21659,12 +21779,13 @@ def auto_close_low_signal(nodes, triage, sub=AUTO_CLOSE_SUB):
         return 0
     closed = 0
     for n in nodes:
-        if (_is_low_signal(n) and (n.get("triage") or {}).get("status") == "open"
-                and n["id"] not in triage.data):
-            triage.set(n["id"], "closed", substatus=sub, ntype=n.get("type"),
-                       detail=n.get("detail"), techniques=techniques_of(n.get("reasons")))
-            n["triage"] = {"status": "closed", "substatus": sub}
-            closed += 1
+        with STATUS_GATE:
+            if (_is_low_signal(n) and (n.get("triage") or {}).get("status") == "open"
+                    and n["id"] not in triage.data):
+                triage.set(n["id"], "closed", substatus=sub, ntype=n.get("type"),
+                           detail=n.get("detail"), techniques=techniques_of(n.get("reasons")))
+                n["triage"] = {"status": "closed", "substatus": sub}
+                closed += 1
     return closed
 
 
@@ -21676,7 +21797,7 @@ def resurface_low_signal(nodes, triage, incident_store,
     Mutates node ['triage'] + the stores. Returns the count resurfaced."""
     if not (triage and incident_store):
         return 0
-    auto = {nid: rec for nid, rec in triage.data.items()
+    auto = {nid: rec for nid, rec in triage.as_map().items()
             if rec.get("status") == "closed" and rec.get("substatus") == sub}
     if not auto:
         return 0
@@ -21699,8 +21820,11 @@ def resurface_low_signal(nodes, triage, incident_store,
         meta = {"id": nid, "label": (nd or {}).get("label") or nid, "type": (nd or {}).get("type"),
                 "severity": (nd or {}).get("severity"),
                 "techniques": techniques_of((nd or {}).get("reasons")) if nd else []}
-        incident_store.add_members(c["id"], [meta])
-        triage.set(nid, "investigating")
+        with STATUS_GATE:
+            if (triage.data.get(nid) is not rec or not incident_store.is_open(c["id"])
+                    or not incident_store.add_members(c["id"], [meta])[0]):
+                continue                               # its status or the case's changed meanwhile, or it couldn't be saved
+            triage.set(nid, "investigating")
         if nd is not None:
             nd["triage"] = {"status": "investigating"}
         resurfaced += 1
@@ -21957,6 +22081,7 @@ class TriageStore:
         self.path = path
         self.lock = threading.Lock()
         self.data = {}    # node_id -> {status, substatus?, note?, sig?, ts}
+        self._changed = set()  # node ids changed since take_changed()
         self._sig_index = {}   # stable sig -> record (for closed/investigating entries)
         self._load()
 
@@ -21983,8 +22108,9 @@ class TriageStore:
             with open(tmp, "w") as f:
                 json.dump(self.data, f)
             os.replace(tmp, self.path)
-        except OSError:
-            pass
+        except Exception:  # noqa: BLE001 - the file is only replaced once all of it is written
+            return False
+        return True
 
     @staticmethod
     def _sign(rec, ntype, detail, techniques):
@@ -22001,24 +22127,73 @@ class TriageStore:
             rec.pop("app_sig", None)
         return before != (sig, app)
 
+    def _put(self, node_id, status, substatus, note, ntype, detail, techniques):
+        if status == "open":
+            # An alert someone reopened keeps a record. Without one, the next snapshot would take it for an alert nobody
+            # has handled yet, or match it to a closure by signature, and close it again.
+            if node_id in self.data or self.effective(node_id, ntype, detail, techniques).get("status") == "closed":
+                self.data[node_id] = {"status": "open", "ts": int(time.time())}
+            return
+        rec = {"status": status, "ts": int(time.time())}
+        if status == "closed":
+            rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
+            if note:
+                rec["note"] = str(note)[:1000]
+        # Record a silencing signature only for Benign / False-Positive closures.
+        if status == "closed" and rec.get("substatus") in SILENCING_SUBSTATUSES:
+            self._sign(rec, ntype, detail, techniques)
+        self.data[node_id] = rec
+
     def set(self, node_id, status, substatus=None, note=None, ntype=None, detail=None, techniques=None):
         status = status if status in TRIAGE_STATUSES else "open"
         with self.lock:
-            if status == "open":
-                self.data.pop(node_id, None)
-            else:
-                rec = {"status": status, "ts": int(time.time())}
-                if status == "closed":
-                    rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
-                    if note:
-                        rec["note"] = str(note)[:1000]
-                # Record a silencing signature only for Benign / False-Positive closures.
-                if status == "closed" and rec.get("substatus") in SILENCING_SUBSTATUSES:
-                    self._sign(rec, ntype, detail, techniques)
-                self.data[node_id] = rec
+            self._put(node_id, status, substatus, note, ntype, detail, techniques)
+            self._changed.add(node_id)
             self._reindex()
             self._save()
         return self.get(node_id)
+
+    def set_many(self, nodes, status, substatus=None, note=None):
+        """The same change for several alerts, saved once. nodes: (node_id, type, detail, techniques). Returns the records
+        they had, for put_back(), or None when it couldn't be saved. Then none of it is kept."""
+        status = status if status in TRIAGE_STATUSES else "open"
+        with self.lock:
+            was = {node[0]: self.data.get(node[0]) for node in nodes}
+            try:
+                for node in nodes:
+                    self._put(node[0], status, substatus, note, *node[1:])
+            except Exception:  # noqa: BLE001 - an alert it can't handle: the ones before it go back too
+                self._replace(was)
+                return None
+            return was if self._keep(was) else None
+
+    def put_back(self, was):
+        """Undo a set_many(). False when that couldn't be saved; then the change stays, here and in the file."""
+        with self.lock:
+            now = {nid: self.data.get(nid) for nid in was}
+            self._replace(was)
+            return self._keep(now)
+
+    def _replace(self, recs):
+        for nid, rec in recs.items():
+            if rec is None:
+                self.data.pop(nid, None)
+            else:
+                self.data[nid] = rec
+
+    def _keep(self, was):
+        ok = self._save()
+        if not ok:
+            self._replace(was)
+        self._changed.update(was)
+        self._reindex()
+        return ok
+
+    def take_changed(self):
+        """The alerts whose status was set since the last call."""
+        with self.lock:
+            out, self._changed = self._changed, set()
+        return out
 
     def non_closed_ids(self):
         """node_ids the triage store considers still live (investigating, mostly).
@@ -22454,30 +22629,24 @@ class AlertLifecycle:
             self._save()
 
     def on_status(self, nid, status, substatus=None, note=None, auto=False, reason=None):
-        with self.lock:
-            rec = self.data.get(nid) or self._stub(nid)
-            t = now_ms()
-            if status != "open" and rec.get("first_status_ms") is None:
-                rec["first_status_ms"] = t
-            if status == "closed" and rec.get("closed_ms") is None:
-                rec["closed_ms"] = t
-            rec["status"] = status
-            if substatus:
-                rec["substatus"] = substatus   # final disposition, for the metrics flow (Sankey)
-            label = f"Status → {status}" + (f" ({substatus})" if substatus else "")
-            rec["events"].append(self._ev("status", label, reason or note, auto))
-            self.data[nid] = rec
-            self._save()
+        self.on_status_many([nid], status, substatus, note, auto, reason)
 
-    def on_status_many(self, nids, status, substatus=None, note=None):
-        """on_status for a bulk close: one write for all of them."""
-        save, self._save = self._save, lambda: None
-        try:
-            for nid in nids:
-                self.on_status(nid, status, substatus, note)
-        finally:
-            self._save = save
+    def on_status_many(self, nids, status, substatus=None, note=None, auto=False, reason=None):
+        """The same status for several alerts, written once."""
         with self.lock:
+            for nid in nids:
+                rec = self.data.get(nid) or self._stub(nid)
+                t = now_ms()
+                if status != "open" and rec.get("first_status_ms") is None:
+                    rec["first_status_ms"] = t
+                if status == "closed" and rec.get("closed_ms") is None:
+                    rec["closed_ms"] = t
+                rec["status"] = status
+                if substatus:
+                    rec["substatus"] = substatus   # final disposition, for the metrics flow (Sankey)
+                label = f"Status → {status}" + (f" ({substatus})" if substatus else "")
+                rec["events"].append(self._ev("status", label, reason or note, auto))
+                self.data[nid] = rec
             self._save()
 
     def adopt_closures(self, triage):
@@ -23447,6 +23616,9 @@ def _auth_category(src):
         return "remote"           # a remote hostname we can't geolocate -> remote, but unmapped
 
 
+MAX_AUTH_ROWS = 20000      # sign-ins one Authentications answer counts, newest first
+
+
 def build_auth_map(history, geo, extip, days=30):
     """Aggregate recent auth events into map points. Remote logins plot at their source IP's
     location; local logins plot at the device's own external-IP location (when resolved). Points are
@@ -23464,10 +23636,20 @@ def build_auth_map(history, geo, extip, days=30):
            # on the map (e.g. device-only logins with external-IP resolution off). Each carries `pk`,
            # the map-point key it belongs to (empty = unmapped), so a selected point filters the table.
            "events": [], "events_trunc": False,
+           # Whether the totals can be taken at face value: zero means none only when history is on and could be read,
+           # and with more sign-ins than one answer counts they start at counted_since.
+           "history": bool(history) and getattr(history, "enabled", True) is not False,
+           "read_failed": False, "truncated": False, "counted_since": None,
            "totals": {"remote_ok": 0, "remote_fail": 0, "device_ok": 0, "device_fail": 0}}
     if not history:
         return out
     rows = history.recent_auths(days)
+    if rows is None:
+        out["read_failed"] = True
+        return out
+    if len(rows) > MAX_AUTH_ROWS:                # one more than is counted: there are others
+        rows = rows[:MAX_AUTH_ROWS]
+        out["truncated"], out["counted_since"] = True, rows[-1].get("ts") or 0
     dev = out["external_ip"]
     agg = {}
 
@@ -28827,6 +29009,43 @@ class HistoryDB:
             except Exception:  # noqa: BLE001
                 pass
 
+    def set_triage_many(self, node_ids, status, substatus, note=None):
+        """set_triage for several alerts in one transaction. Returns what they had, for put_back_triage(), or None when it
+        couldn't be written. An error means that nobody can tell."""
+        if not self.enabled:
+            return []
+        ids, closed, was, at_commit = list(node_ids), status == "closed", [], False
+        new = (status, substatus if closed else None, note if closed else None)
+        with self.lock:
+            try:
+                with self.conn:
+                    for i in range(0, len(ids), 500):
+                        part = ids[i:i + 500]
+                        was += self.conn.execute("SELECT triage_status, triage_substatus, triage_note, node_id FROM alerts "
+                                                 "WHERE node_id IN (%s)" % ",".join("?" * len(part)), part).fetchall()
+                    self.conn.executemany(
+                        "UPDATE alerts SET triage_status=?, triage_substatus=?, triage_note=? WHERE node_id=?",
+                        [new + (n,) for n in ids])
+                    at_commit = True
+                return was
+            except Exception:  # noqa: BLE001
+                if not at_commit:
+                    return None
+        if self.put_back_triage(was):                  # the commit gave an error, so make sure of it
+            return None
+        raise sqlite3.OperationalError("the alert history can't be written")
+
+    def put_back_triage(self, was):
+        """Undo a set_triage_many(). False when that couldn't be written."""
+        with self.lock:
+            try:
+                with self.conn:
+                    self.conn.executemany(
+                        "UPDATE alerts SET triage_status=?, triage_substatus=?, triage_note=? WHERE node_id=?", was)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+
     def alert_counts(self, open_only=False):
         """Row counts over the WHOLE alerts table, independent of any LIMIT on the rows returned.
 
@@ -28971,7 +29190,8 @@ class HistoryDB:
                 pass
 
     def recent_auths(self, days=30):
-        """Auth events in the last `days`, newest first, for the Authentications map."""
+        """Auth events in the last `days`, newest first, for the Authentications map: up to one more than it counts, so it
+        can tell that there are others. None if they could not be read."""
         if not self.enabled:
             return []
         cutoff = int(time.time()) - int(days) * 86400
@@ -28979,11 +29199,11 @@ class HistoryDB:
             try:
                 cur = self.conn.execute(
                     "SELECT ts, etype, user, source, method, success FROM auth_events "
-                    "WHERE ts >= ? ORDER BY ts DESC LIMIT 20000", (cutoff,))
+                    "WHERE ts >= ? ORDER BY ts DESC LIMIT ?", (cutoff, MAX_AUTH_ROWS + 1))
                 return [{"ts": r[0], "etype": r[1], "user": r[2], "source": r[3],
                          "method": r[4], "success": r[5]} for r in cur.fetchall()]
             except Exception:  # noqa: BLE001
-                return []
+                return None
 
     def record_dns(self, rows):
         """Dedup-upsert DNS queries. rows: (key, qname, qtype, proc_name, exe, pid, source,
@@ -33926,9 +34146,10 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
     # --- triage annotation (per-node status; closed items are excluded from counts) ---
     # effective() falls back to a restart-stable signature, so a closed process that returns with a
     # new pid stays closed instead of silently reopening.
-    for n in nodes:
-        n["triage"] = triage.effective(n["id"], n["type"], n.get("detail"),
-                                        techniques_of(n.get("reasons"))) if triage else {"status": "open"}
+    with STATUS_GATE:                                  # not in the middle of a change, which may still be taken back
+        for n in nodes:
+            n["triage"] = triage.effective(n["id"], n["type"], n.get("detail"),
+                                           techniques_of(n.get("reasons"))) if triage else {"status": "open"}
 
     # Auto-close low-signal (heuristic-only) low/medium noise so it doesn't clutter the queue — it stays
     # under "show closed" and is excluded from correlation below; a matching investigation resurfaces it.
@@ -33974,12 +34195,12 @@ def build_graph(no_sig=False, sig_checker=None, enrich=None, triage=None, downlo
         resurface_low_signal(nodes, triage, incident_store)
         # Auto-close any incident whose members are ALL closed (triaged out one-by-one, via any path,
         # or before incidents existed) so a fully-resolved case doesn't linger as 'open'.
-        node_close_sub = {n["id"]: (n["triage"].get("substatus") or "Unknown")
-                          for n in nodes if n.get("triage", {}).get("status") == "closed"}
-        tmap_closed = {mid: (r.get("substatus") or "Unknown")
-                       for mid, r in (triage.as_map().items() if triage else [])
-                       if r.get("status") == "closed"}
-        incident_store.auto_close_resolved(lambda mid: node_close_sub.get(mid) or tmap_closed.get(mid))
+        def _close_sub(mid):                              # as it is now, not as it was when this snapshot began
+            n = node_by_id.get(mid) or {}
+            r = triage.effective(mid, n.get("type"), n.get("detail"), techniques_of(n.get("reasons"))) if triage else {}
+            return (r.get("substatus") or "Unknown") if r.get("status") == "closed" else None
+        with STATUS_GATE:
+            incident_store.auto_close_resolved(_close_sub)
         # A case that just got worse is the one thing here worth interrupting someone for, and it is
         # also the moment its members' response stops being settled. Announce it, then re-open it.
         for _up in incident_store.take_upgrades():
@@ -34115,8 +34336,11 @@ class SnapshotCache:
         self.ts = 0.0
         self.computing = threading.Lock()
 
+    changes = 0                       # how often invalidate() was called
+
     def invalidate(self):
         with self.lock:
+            self.changes += 1
             self.ts = 0.0   # force the next get() to recompute (e.g. after a triage change)
 
     def resolve_node(self, node_id):
@@ -34157,6 +34381,9 @@ class SnapshotCache:
             with self.lock:
                 if self.data is not None and (now - self.ts) < keep and not force:
                     return self.data
+                changes = self.changes
+            if self.triage:
+                self.triage.take_changed()
             data = build_graph(no_sig=self.no_sig, sig_checker=self.sig,
                                enrich=self.enrich, triage=self.triage, downloads=self.downloads,
                                auth=self.auth, filescan=self.filescan, persist=self.persist,
@@ -34257,10 +34484,16 @@ class SnapshotCache:
                                        and (n.get("score") or 0) > 0])
                 except Exception:  # noqa: BLE001
                     pass
-            with self.lock:
-                self.data, self.ts = data, time.time()
-            if self.history:
-                self.history.record(data)   # throttled internally
+            with STATUS_GATE:
+                # Making this took seconds. A status set meanwhile must not be shown, or stored, as it was before.
+                changed = self.triage.take_changed() if self.triage else ()
+                for n in data["nodes"] if changed else ():
+                    if n["id"] in changed and n["id"] in self.triage.data:      # without a record, nothing came of it
+                        n["triage"] = dict(self.triage.get(n["id"]))
+                with self.lock:
+                    self.data, self.ts = data, time.time() if self.changes == changes else 0.0
+                if self.history:
+                    self.history.record(data)   # throttled internally
             return data
 
 
@@ -36525,6 +36758,79 @@ def _recover_hash(history, path):
             if sha and _IOC_HEX.match(str(sha)):
                 return str(sha)
     return None
+
+
+MAX_BULK = 5000        # alerts or investigations in one bulk request; one with more is refused before anything is written
+
+
+class Unclear(str):
+    """An error after which nobody can tell whether the change was saved."""
+
+
+def refusal(err, **more):
+    """The answer to a change that failed. uncertain: it may have been saved all the same."""
+    return dict({"ok": False, "error": err}, **({"uncertain": True} if isinstance(err, Unclear) else {}), **more)
+
+
+def triage_many(cache, ids, status, substatus=None, note=None, resolve=True, then=None):
+    """The same triage change for several alerts: in the triage store and in the history, or in neither. `then` is one more
+    step that belongs to it; when it returns an error, the alerts go back to what they were.
+    Returns (error, nodes). The error is "" when all of it was saved."""
+    nodes = [(i,) + (tuple(cache.resolve_node(i)) if resolve else (None, None, None)) for i in ids]
+    with STATUS_GATE:
+        was = cache.triage.set_many(nodes, status, substatus, note)
+        if was is None:
+            return "The agent couldn't save the change to these alerts. Nothing was changed.", nodes
+        rows = None
+        try:
+            rows = cache.history.set_triage_many(ids, status, substatus, note) if cache.history else []
+            err = "The agent couldn't update the saved copy of these alerts." if rows is None else then() if then else ""
+        except Exception as e:  # noqa: BLE001
+            err = "The agent couldn't finish the change (%s)." % type(e).__name__
+            if rows is None:
+                err = Unclear(err)
+        if err:
+            back = not rows or cache.history.put_back_triage(rows)
+            back = cache.triage.put_back(was) and back and not isinstance(err, Unclear)
+            return (err + " Nothing was changed." if back else
+                    Unclear(err + " Their status may have changed all the same: Check them before you try again.")), nodes
+        if cache.lifecycle:
+            try:
+                cache.lifecycle.on_status_many(ids, status, substatus, note)
+            except Exception as e:  # noqa: BLE001 - times for the metrics; the change itself is saved
+                print("  ⚠ alert lifecycle: %s" % type(e).__name__)
+    return "", nodes
+
+
+def set_cases_status(cache, ids, status, substatus=None, note=None, cascade=False, expect=None):
+    """One status change for several investigations and, with cascade, for the alerts in them: all of it or nothing.
+    Returns (error, records). CaseChanged is raised, and nothing changed, when an investigation has gained an alert that
+    isn't in expect[id]. Its lock is held throughout, so none can join or leave halfway."""
+    store = cache.incidents
+    with STATUS_GATE, store.lock:
+        members, unread = store.members_of(ids, expect), 0
+        if cascade and store.db is not None:           # a case that can't be read now keeps its alerts as they are
+            known = [i for i in dict.fromkeys(i for i in ids if isinstance(i, str)) if i in store.data]
+            ids = [i for i in known if store._whole(i)]
+            members, unread = store.members_of(ids), len(known) - len(ids)
+        if not (cascade and members and cache.triage and store.db is not None):
+            recs = store.set_status_many(ids, status, substatus, note)
+            store._mine.unread += unread
+            return "", recs
+        recs = []
+
+        def save():
+            try:
+                recs.extend(store.set_status_many(ids, status, substatus, note))
+                err = "" if recs else store.refused() or "The agent couldn't save the investigation."
+            except Exception as e:  # noqa: BLE001
+                err = "The agent couldn't finish the change (%s)." % type(e).__name__
+            if err and store.in_doubt():
+                return Unclear("Scouter couldn't confirm whether these alerts and their investigation were saved.")
+            return err
+        err, _ = triage_many(cache, members, status, substatus, note, then=save)
+        store._mine.unread = unread
+        return err, recs
 
 
 def autohunt_on_validated(cache, node_id, ntype, detail, label="", by="analyst"):
@@ -40161,11 +40467,12 @@ class Responder:
         if self.lifecycle:
             self.lifecycle.on_action(node_id, action_id, result, auto=auto, reason=reason)
         # any action on a still-default alert escalates it to Investigating
-        if self.triage and self.triage.get(node_id).get("status") == "open":
-            self.triage.set(node_id, "investigating")
-            if self.lifecycle:
-                self.lifecycle.on_status(node_id, "investigating", auto=auto,
-                                         reason="auto-set on first response action")
+        with STATUS_GATE:
+            if self.triage and self.triage.get(node_id).get("status") == "open":
+                self.triage.set(node_id, "investigating")
+                if self.lifecycle:
+                    self.lifecycle.on_status(node_id, "investigating", auto=auto,
+                                             reason="auto-set on first response action")
 
     def _dispatch(self, action_id, spec, target):
         handler = {"process": self._act_process, "network": self._act_network,
@@ -41890,10 +42197,10 @@ def make_handler(cache):
                 self.wfile.write(piece if small else unpack.decompress(piece))
 
         def _case_refused(self):
-            """Answer a case change that wasn't kept because the investigations can't be saved. False otherwise."""
-            why = getattr(cache.incidents, "problem", "") if cache.incidents else ""
+            """Answer a case change that wasn't kept because the investigations can't be saved or read. False otherwise."""
+            why = cache.incidents.refused() if cache.incidents else ""
             if why:
-                self._send_json({"ok": False, "error": why}, status=503)
+                self._send_json(refusal(why), status=503)
             return bool(why)
 
         def _ioc_status(self):
@@ -42604,20 +42911,14 @@ def make_handler(cache):
                 if not iid or status not in TRIAGE_STATUSES or not cache.incidents:
                     self._send_json({"ok": False, "error": "bad id/status"}, status=400)
                 else:
-                    rec = cache.incidents.set_status(iid, status, substatus, note)
-                    if rec and cascade and cache.triage:
-                        # optionally apply the case decision to every member alert
-                        for mid in rec.get("members", []):
-                            mt, md, mtech = cache.resolve_node(mid)
-                            cache.triage.set(mid, status, substatus, note, ntype=mt, detail=md, techniques=mtech)
-                            if cache.history:
-                                cache.history.set_triage(mid, status, substatus, note)
-                            if cache.lifecycle:
-                                cache.lifecycle.on_status(mid, status, substatus, note)
+                    err, recs = set_cases_status(cache, [iid], status, substatus, note, cascade)
+                    rec = recs[0] if recs else None
                     cache.invalidate()
-                    if rec or not self._case_refused():
-                        self._send_json({"ok": bool(rec), "incident": rec} if rec
-                                        else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
+                    if err or rec or not self._case_refused():
+                        self._send_json(refusal(err) if err
+                                        else {"ok": True, "incident": rec} if rec
+                                        else {"ok": False, "error": "no such incident"},
+                                        status=500 if err else 200 if rec else 404)
             elif u.path == "/api/extip":
                 # Opt-in: resolve this host's external IP (one outbound request) for the device
                 # layer of the Authentications map. Off by default; a deliberate operator choice.
@@ -42736,7 +43037,8 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "unknown op"}, status=400)
             elif u.path == "/api/incidents-bulk":
                 # One status change for several investigations. Body: {ids:[...], status, substatus?, note?,
-                # cascade?}. `cascade` applies the decision to every member alert, as /api/incidents does.
+                # cascade?, expect?}. `cascade` applies the decision to every member alert, as /api/incidents does.
+                # `expect` is {id: [alerts the reader was shown]}: if one has gained an alert, nothing is changed.
                 length = int(self.headers.get("Content-Length") or 0)
                 raw_b = self.rfile.read(length).decode("utf-8", "replace") if length else ""
                 try:
@@ -42747,27 +43049,32 @@ def make_handler(cache):
                     payload = {}
                 ids = payload.get("ids")
                 status = payload.get("status") or ""
-                if status not in TRIAGE_STATUSES or not isinstance(ids, list) or not cache.incidents:
+                expect = payload.get("expect") or {}
+                if (status not in TRIAGE_STATUSES or not isinstance(ids, list) or not cache.incidents
+                        or not isinstance(expect, dict) or not all(isinstance(x, list) for x in expect.values())):
                     self._send_json({"ok": False, "error": "bad ids/status"}, status=400)
+                elif len(set(map(str, ids))) > MAX_BULK:
+                    self._send_json({"ok": False, "error": "too many investigations in one request", "limit": MAX_BULK}, status=413)
                 else:
                     substatus = payload.get("substatus") if isinstance(payload.get("substatus"), str) else None
                     note = str(payload.get("note"))[:1000] if payload.get("note") else None
-                    recs = cache.incidents.set_status_many(ids[:5000], status, substatus, note)
-                    if payload.get("cascade") and cache.triage:
-                        for mid in dict.fromkeys(m for r in recs for m in (r.get("members") or [])):
-                            mt, md, mtech = cache.resolve_node(mid)
-                            cache.triage.set(mid, status, substatus, note, ntype=mt, detail=md, techniques=mtech)
-                            if cache.history:
-                                cache.history.set_triage(mid, status, substatus, note)
-                            if cache.lifecycle:
-                                cache.lifecycle.on_status(mid, status, substatus, note)
+                    err, grown = "", []
+                    try:
+                        err, recs = set_cases_status(cache, ids, status, substatus, note, payload.get("cascade"), expect)
+                    except CaseChanged as e:
+                        recs, grown = [], e.args[0]
                     cache.invalidate()
-                    if recs or not self._case_refused():
+                    if grown:
+                        self._send_json({"ok": False, "error": "an investigation gained alerts", "changed": grown}, status=409)
+                    elif err:
+                        self._send_json(refusal(err, count=0), status=500)
+                    elif recs or not self._case_refused():
                         self._send_json({"ok": True, "count": len(recs),
-                                         "missing": max(0, len(set(ids[:5000])) - len(recs))})
+                                         "missing": max(0, len({i for i in ids if isinstance(i, str)}) - len(recs)),
+                                         "unread": cache.incidents.unread()})       # so many of the missing are still there
             elif u.path == "/api/incident-members":
                 # Manually pin/unpin alerts to a case (survives auto-correlation). Body:
-                #   {op:"add", id:"<iid>"|"new", members:[{id,label,type,severity,techniques}], title?}
+                #   {op:"add", id:"<iid>"|"new", members:[{id,label,type,severity,techniques}], title?, rid?}
                 #   {op:"remove", id:"<iid>", ids:[node_id,...]}
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
@@ -42781,7 +43088,7 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "bad op"}, status=400)
                 elif op == "add":
                     rec, new_iid = cache.incidents.add_members(iid, payload.get("members") or [],
-                                                               title=payload.get("title"))
+                                                               title=payload.get("title"), rid=payload.get("rid"))
                     cache.invalidate()
                     if rec or not self._case_refused():
                         self._send_json({"ok": True, "id": new_iid, "incident": rec} if rec
@@ -42794,7 +43101,7 @@ def make_handler(cache):
                                         else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
             elif u.path == "/api/incident-note":
                 # Append a case note (freeform investigation log) + record it in the activity log.
-                # Body: {id:"<iid>", text:"..."}  — or {id, title:"..."} to (re)name the case.
+                # Body: {id:"<iid>", text:"...", rid?: the same id when it is sent again}  — or {id, title:"..."} to (re)name the case.
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
                 try:
@@ -42811,7 +43118,7 @@ def make_handler(cache):
                         self._send_json({"ok": bool(rec), "incident": rec} if rec
                                         else {"ok": False, "error": "no such incident"}, status=200 if rec else 404)
                 else:
-                    rec = cache.incidents.add_note(iid, payload.get("text") or "")
+                    rec = cache.incidents.add_note(iid, payload.get("text") or "", payload.get("rid"))
                     cache.invalidate()
                     if rec or not self._case_refused():
                         self._send_json({"ok": bool(rec), "incident": rec} if rec
@@ -42826,19 +43133,15 @@ def make_handler(cache):
                 if not node_id or status not in TRIAGE_STATUSES or not cache.triage:
                     self._send_json({"ok": False, "error": "bad id/status"}, status=400)
                 else:
-                    nt, nd, ntech = cache.resolve_node(node_id)
-                    rec = cache.triage.set(node_id, status, substatus, note, ntype=nt, detail=nd, techniques=ntech)
-                    if cache.history:
-                        cache.history.set_triage(node_id, status, substatus, note)  # also update stored/historical alerts
-                    if cache.lifecycle:
-                        cache.lifecycle.on_status(node_id, status, substatus, note)  # TTI / TTC + audit
+                    err, ((_, nt, nd, _),) = triage_many(cache, [node_id], status, substatus, note)
                     cache.invalidate()    # reflect immediately on the next snapshot
                     hunts = []
-                    if status == "closed" and substatus == "Malicious":
+                    if not err and status == "closed" and substatus == "Malicious":
                         # Validated: its indicators are now questions about the whole machine.
                         hunts = autohunt_on_validated(cache, node_id, nt, nd,
                                                       by=("mesh" if getattr(self, "_mesh_write", False) else "analyst"))
-                    self._send_json({"ok": True, "triage": rec, "auto_hunts": hunts})
+                    self._send_json(refusal(err) if err else
+                                    {"ok": True, "triage": cache.triage.get(node_id), "auto_hunts": hunts}, status=500 if err else 200)
             elif u.path == "/api/vulns":
                 # Record an operator remediation decision against a finding: patched / mitigated /
                 # accepted / false_positive (or open to clear). 'patched' auto-verifies on the next scan.
@@ -42951,24 +43254,24 @@ def make_handler(cache):
                 note = payload.get("note")
                 if status not in TRIAGE_STATUSES or not isinstance(ids, list) or not cache.triage:
                     self._send_json({"ok": False, "error": "bad ids/status"}, status=400)
+                elif len(set(map(str, ids))) > MAX_BULK:
+                    self._send_json({"ok": False, "error": "too many alerts in one request", "limit": MAX_BULK}, status=413)
                 else:
+                    ids = list(dict.fromkeys(i for i in ids if i and isinstance(i, str)))
+                    err, nodes = triage_many(cache, ids, status, substatus, note)
                     validated = 0
-                    for nid in ids[:5000]:
-                        if nid:
-                            bt, bd, btech = cache.resolve_node(nid)
-                            cache.triage.set(nid, status, substatus, note, ntype=bt, detail=bd, techniques=btech)
-                            if cache.history:
-                                cache.history.set_triage(nid, status, substatus, note)
-                            # Bulk-closing as Malicious hunts each one, but only for the first few:
-                            # a 500-alert bulk close should not turn into 3,000 queries.
-                            if status == "closed" and substatus == "Malicious" and validated < 10:
-                                if autohunt_on_validated(cache, nid, bt, bd,
-                                                         by=("mesh" if getattr(self, "_mesh_write", False) else "analyst")):
-                                    validated += 1
-                    if cache.lifecycle:
-                        cache.lifecycle.on_status_many([i for i in ids[:5000] if i], status, substatus, note)
+                    # Bulk-closing as Malicious hunts each one, but only for the first few:
+                    # a 500-alert bulk close should not turn into 3,000 queries.
+                    if not err and status == "closed" and substatus == "Malicious":
+                        for nid, bt, bd, _ in nodes:
+                            if validated >= 10:
+                                break
+                            if autohunt_on_validated(cache, nid, bt, bd,
+                                                     by=("mesh" if getattr(self, "_mesh_write", False) else "analyst")):
+                                validated += 1
                     cache.invalidate()
-                    self._send_json({"ok": True, "count": len(ids), "hunted": validated})
+                    self._send_json(refusal(err, count=0) if err
+                                    else {"ok": True, "count": len(ids), "hunted": validated}, status=500 if err else 200)
             elif u.path == "/api/notify":
                 length = int(self.headers.get("Content-Length") or 0)
                 body_raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
@@ -43517,6 +43820,8 @@ def make_handler(cache):
                     res = r.unisolate_host()
                 else:
                     res = {"ok": False, "error": "unknown op"}
+                if r and op != "case-plan":
+                    res = dict(res, status=r.status())       # after the action, also when only part of it worked
                 if res.get("ok"):
                     cache.invalidate()
                 self._send_json(res, status=200 if res.get("ok") else 400)

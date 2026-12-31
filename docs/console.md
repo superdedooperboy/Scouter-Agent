@@ -13,10 +13,12 @@ after 15 minutes without one. **Sign out** is in the header. → [The details](i
 ## Tab groups
 
 The console's tabs sit in groups. Pick a group in the top row and its tabs open in a row underneath;
-each group remembers the tab you last used and shows the total of its tabs' badges.
+each group remembers the tab you last used and shows the total of its tabs' badges. The console opens on
+**Overview**.
 
 | Group | Tabs |
 |---|---|
+| Overview | Single tab, the home page |
 | Detection & Response | Alerts, Investigations, Event Timeline, Process Tree, Authentications, Node Graph |
 | DE&TH (Detection Engineering & Threat Hunting) | Hunt, Detections, Response Actions, ATT&CK Coverage |
 | Exposure Management | Vulnerabilities, AI Surface, PQC Coverage |
@@ -27,8 +29,37 @@ Search (⌘K) jumps to any tab, alert or node. "Go to" finds tabs by their curre
 old ones (Response, ATT&CK, Sensors, Threat Groups).
 
 **On a phone** (up to 600 px wide, or a landscape phone) the console switches to its own layout: a
-bottom tab bar, alerts as cards with a severity stripe, details as full-screen sheets, larger touch
+bottom tab bar (**Home** is the Overview), alerts as cards with a severity stripe, details as full-screen sheets, larger touch
 targets and pinch-to-zoom on the graphs.
+
+## Overview
+
+One page that says how this host is doing. Every tile opens the tab behind it. A tile tells "none" from "not known": It says so when
+something is off, still loading or couldn't be read.
+
+| Tile | What it shows |
+|---|---|
+| Active alerts by first seen | Alerts still open or being investigated, by when they were first seen: The last 24 hours, 7 days or 30 days |
+| Sensor health | How many sensors are healthy, and how many need a look |
+| Active alerts | The six most severe, by the severity shown in the alerts table, then by score. Click one to open it on the Alerts tab. **Review queue** opens every active alert |
+| Investigations | Open investigations. Click one to open it expanded |
+| Host protection | Firewall, disk encryption, automatic login, remote access, and what the system offers: System Integrity Protection, Gatekeeper and Full Disk Access on a Mac, AppArmor, Secure Boot and Dirty Wrap on Linux |
+| Vulnerabilities | Known vulnerabilities in installed software by severity, the ones known to be exploited, and updates waiting |
+| Sign-ins, last 7 days | Successful and failed sign-ins, from the network and on this computer, and the latest four |
+| Techniques in active alerts | The ATT&CK techniques the active alerts show most |
+| AI and quantum readiness | AI agents, MCP servers, identities, and findings from AI Surface and PQC Coverage |
+| Response and decoys | Posture, automatic response, active containments, decoys and threat feeds |
+
+Alerts, sensors and response follow the live snapshot. Vulnerabilities, sign-ins and investigations are read when you open
+the page and every five minutes while it stays open. If one of them can't be read, its tile keeps the last numbers, says when
+they were read, and tries again after a minute. Sign-in counts cover up to 20,000 sign-ins. With more than that, the tile
+and the Authentications tab say from when they count. Opening the page doesn't start a scan or contact anything outside the host
+that you haven't turned on.
+
+## Sensor health
+
+Every telemetry source as a row, in groups, with its state: Healthy, Limited, Degraded, Blind or Off. Open a row for what it
+covers and what to do about it. **Filter sensors** narrows the list by name.
 
 ## Using the visualizer
 
@@ -60,19 +91,29 @@ technique or group, or running a scoped Hunt query for a history hit.
   process, and Hide routine puts the flagged-only filter back. A separate 🔑 Authentication
   section at the top lists login sessions + flagged auth events (info sessions appear only with
   *Show all*). Click any row to inspect it.
-- Alerts tab — a sortable table of everything flagged, with a Generated (UTC) timestamp,
-  the top reasons and their MITRE tags. Click a row to open its full detail in the right-hand
-  panel (it stays on the Alerts tab); when the alert was raised by a detection rule, the panel's
+- Alerts tab — a sortable table of everything flagged, with a First seen (UTC) timestamp,
+  and the evidence that raised it: The command and what started it, the address, the file or the account, then the reason in
+  words. ATT&CK techniques are in the details panel. Closed alerts show the reason; open one for its
+  evidence. Click a row to open its full detail in the right-hand panel (it stays on the Alerts tab). The row above the table picks which alerts you see, with a count for each:
+  Active (open and investigating), Open, Investigating, Closed and, on a Mac, Suppressed. The severity shown is the alert's own, or
+  the higher one that a vulnerability in the running software raises it to (the table then shows the original beside it). The counts
+  and the severity buttons on the left go by the severity shown. When the alert was raised by a detection rule, the panel's
   Matched detections section shows each rule's explanation / methodology inline — so an
   analyst gets the *why* at triage time without leaving the alert (this travels with the alert, so
   it's there for historical/inactive ones too). Each row (and the details panel) has a triage control:
+  - Several at once — tick rows to change them together. Only rows you can see are changed: An alert that leaves the view, through a
+    filter, a new sort order or a status change, is unselected, and the page says which. The box in the header selects the rows shown.
+    **Select all N matching alerts** is a separate choice and takes in the ones further down. If the list changes while a menu
+    or dialog is open, nothing is sent until you confirm again. Investigations work the same way.
+  - Open again — an alert that you reopen stays open. Scouter doesn't close it again as low-signal, or because it matches
+    another alert that was closed.
   - Investigating — keeps the alert active but marks it as being worked. *Any action taken on a
     still-default (open) alert auto-promotes it to Investigating*, so the status never lags the work.
   - Close with a sub-status — Benign / Malicious / False Positive / Unknown / Security Testing.
     Closing opens a small dialog to capture a note/reasoning (why you closed it); the note is saved
     with the alert and shown in the detail panel (and on hover in the table). Closing removes the
     item from the Alerts queue, the graph, the severity counts, and notifications — but the
-    Tree keeps it untouched. Tick Show closed to review closed alerts (and re-open one by
+    Tree keeps it untouched. Pick **Closed** above the table to review closed alerts (and re-open one by
     setting it back to *Investigating*).
     The page loads a closed alert's evidence when you open it, so a history of 100,000 alerts stays light.
   - Per-alert action audit log. Each alert detail has a collapsible Action audit log
@@ -88,9 +129,14 @@ technique or group, or running a scoped Hunt query for a history hit.
     (keeping the peak severity/reasons) and in `triage.json`, so it survives restarts.
   - Bulk triage. Tick the row checkboxes (or the header select-all) and use the
     "Set selected to…" menu to change status across all selected alerts at once (a bulk close
-    captures one shared note). VirusTotal verdicts are cached to `vt-cache.json`, so a
+    captures one shared note). Picking another view clears the selection, so a bulk change only reaches alerts you can see.
+    Large changes are sent in parts of up to 5,000 alerts. An alert counts as changed, and leaves the selection, only when
+    the agent confirms that it saved the change. If something fails, the page says how many alerts are not confirmed and keeps them selected.
+    The Closed view says when the closed alerts are still loading, couldn't be read, or were last read some time ago.
+    VirusTotal verdicts are cached to `vt-cache.json`, so a
     re-launch re-flags things like a malicious download at the same severity it had before.
-- Hunt tab — run threat hunts against the historical database (see
+- Hunt tab — two buttons choose **SQL** (the recorded history) or **Velociraptor** (this machine, live).
+  In SQL mode, run threat hunts against the historical database (see
   [Hunting & DFIR](hunting-and-dfir.md#history--threat-hunting)):
   canned queries (flagged processes, outbound connections, parent→child, listening ports,
   cron/launchd jobs, find an IP/host/hash) plus a read-only SQL box (⌘/Ctrl+Enter to run).
@@ -113,7 +159,7 @@ technique or group, or running a scoped Hunt query for a history hit.
 - Incidents tab — related alerts correlated into cases (see [Incident correlation](#incident-correlation-cases)).
   The tab badge shows how many multi-alert incidents are live; each card expands to its members,
   ATT&CK techniques, and shared indicators, with one-click case triage (Investigating / Close ·
-  Malicious·Benign·FP, optionally cascaded to every member alert). A correlated alert also shows a
+  Malicious·Benign·FP; the box next to it also applies the change to every member alert). A correlated alert also shows a
   🔗 part of an N-alert incident chip in its detail panel.
 - Sensors tab — telemetry-coverage health for every collector at a glance, so you know your
   blind spots before they cost you an alert. Each source (real-time ESF, persistence, TCC, remote
@@ -237,11 +283,19 @@ member overlap, so it keeps a stable id — and its shared status / substatus / 
 come and go. The Incidents tab lists them (highest-severity, largest first) with a live tab badge
 counting the multi-alert cases; each card shows its members (click to inspect), the union of ATT&CK
 techniques, and the shared indicators. Case triage is one click — *Investigating*, or *Close* with a
-sub-status — and can optionally cascade to every member alert at once. A correlated alert also shows
+sub-status. The box next to it, on by default, applies any of these changes to every member alert at once. If an investigation
+has gained alerts since its card was drawn, nothing is changed: Scouter shows what is new and asks again, and the
+agent itself refuses the change if one joins at the last moment. An alert you add or remove counts at once. The
+investigation and its alerts change together: If any part can't be saved, nothing is changed and you can try again. In
+the rare case that Scouter can't tell whether a change was saved, it says so and asks you to check. Saving the same note
+again doesn't add it twice. A
+case note you are still writing stays in its box while the list updates, until you save it or reload the page. A
+correlated alert also shows
 a 🔗 part of an N-alert incident chip in its own detail panel. Disable with `--no-incidents`.
 
 If the investigations database can't be used, Sensor Health shows Investigation correlation as a blind spot with the
-reason, and changes to investigations are refused until it works again. A case that can't be read is left in the
+reason, and changes to investigations are refused until it works again. A refused change is not kept, so it can't turn up
+later, and a note that you send again is added only once. A case that can't be read is left in the
 database as it is and listed on the Investigations tab. Up to 1.18.3, cases were in `incidents.json`. Scouter takes
 them over at the first start and again after an older version ran: it compares each case with its copy from the last
 import, adds new notes and activity, and logs any change both versions made to the same field. A case the older

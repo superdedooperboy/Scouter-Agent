@@ -234,7 +234,7 @@ context, noisy as a queue. Scouter auto-triages them:
 
 - A **low-signal** alert — low or medium severity with **no detection rule behind it** — is
   automatically closed as `Auto-closed`. It's still recorded and still searchable; it just doesn't
-  sit in the open queue. Flip **Show closed** to see them.
+  sit in the open queue. Pick **Closed** on the Alerts tab to see them.
 - Anything a rule fired on is **never** auto-closed — built-in *and* custom detections
   always stay in the open queue, as does anything high or critical.
 - It only ever touches alerts you have never triaged, so it can't override your decisions, and the
@@ -300,8 +300,8 @@ authority). Suppression is never silent: the original severity is preserved (`ba
 node stays visible in the Tree with a 🔕 banner, and every suppression carries a reason + hit count, so
 it's fully auditable. Rules persist to `suppressions.json` (hot-reloaded, gitignored, per-machine).
 
-To review or undo what you've silenced, flip "Show suppressed" in the Alerts toolbar (parallel
-to "Show closed"): it lists the suppressed items at their original severity, and each row has an
+To review or undo what you've silenced on a Mac, pick **Suppressed** on the Alerts tab, next to
+**Closed**: It lists the suppressed items at their original severity, and each row has an
 Un-suppress button that deletes the matching rule so those alerts fire again. Suppressed items are
 excluded from the active severity counts, so they never inflate your queue.
 

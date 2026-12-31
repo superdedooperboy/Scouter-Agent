@@ -235,7 +235,7 @@ the hour. Setuid programs are looked for up to three folders deep in `/usr/bin`,
 - **What it can't see:** The check runs after the fact, so it doesn't stop the exploit. It needs root. It covers ext2,
   ext3, ext4, xfs and btrfs. Files that are compressed, encrypted or stored inline, and disks that journal file data,
   can't be read directly. Those files, files over 64 MB, and files on network or other filesystems are counted as
-  "can't be compared" on the Sensor Health card, never as clean. So is a folder with more than 40,000 files, which isn't
+  "can't be compared" in its Sensor Health row, never as clean. So is a folder with more than 40,000 files, which isn't
   searched to the end, a file or folder that returns an error, and a file with an open finding that can't be followed up. With any such gap the sensor reports partial coverage, here and on a managing server. Files inside containers aren't compared. An attacker who is already root can restore the
   memory or stop the agent.
 
@@ -265,7 +265,7 @@ Shirudo the collector stays silent, and nothing is added to the sensor list.
 
 What you get:
 
-- **A Sensor Health card and details panel.** These show Shirudo's verdict, whether the LSM is
+- **A Sensor Health row and details panel.** These show Shirudo's verdict, whether the LSM is
   attached, the TPM chain and keyring checks, non-zero refusal counters, loaded upatches and a log of
   recent changes.
 - **Findings.** Each verdict other than `ok` becomes a finding: `tampered` is critical, `lsm-off` is

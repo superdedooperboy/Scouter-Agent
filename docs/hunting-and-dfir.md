@@ -140,7 +140,10 @@ and read the rows right here, or spin up the full standalone Velociraptor GUI fo
 
 ### VQL from the Hunt tab (no GUI needed)
 
-Flip the Hunt tab from **History · SQL** to **🦖 Velociraptor · VQL** and you get a VQL console
+Two large buttons at the top of the Hunt tab choose the kind of hunt: **SQL** searches the history
+Scouter has recorded, **Velociraptor** queries this machine live. The one in use is filled, and the
+workspace below carries its color and its name. Results always belong to the query you ran last:
+A slower, earlier one can't replace them, and changing the mode clears them. Choose **Velociraptor** and you get a VQL console
 without leaving Scouter: a row of canned queries, a query box, and **▶ Run VQL on This Mac**. The
 query runs *headlessly* — `velociraptor query`, no server and no separate GUI — on the machine in
 front of you, and the rows come back inline in Scouter's own results table, the same place a SQL hunt
@@ -155,8 +158,8 @@ for you; you read it and click Run. Because VQL can execute programs, this path 
 ### The full Velociraptor GUI
 
 For a deeper session, Scouter can also spin up a local, standalone Velociraptor instance and hand you
-straight into its own web GUI. It lives in the same Hunt tab, as a chip at the end of the canned-query
-row.
+straight into its own web GUI. It lives in the same Hunt tab, as a chip at the top right
+of the page.
 
 Zero-setup path: if no `velociraptor` binary is found, the Hunt-tab chip reads ⬇ Get
 Velociraptor. Click it (you'll get a confirm), and Scouter downloads the official binary for your
@@ -233,7 +236,7 @@ read the `LICENSE` in the exact release you ship and Rapid7's current Velocirapt
 ## Compromise assessment
 
 A one-time, read-only sweep for what an attacker leaves behind *before anyone was watching*. It
-lives in the Hunt tab, in the **Velociraptor · VQL** view, and runs through Velociraptor on this host
+lives in the Hunt tab, in **Velociraptor** mode, and runs through Velociraptor on this host
 only. No fleet or server is needed.
 
 What it looks for:

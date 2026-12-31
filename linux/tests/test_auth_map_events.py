@@ -11,6 +11,7 @@ Pure stdlib. Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -98,6 +99,47 @@ class AuthMapEvents(unittest.TestCase):
         out = agent.build_auth_map(FakeHist([]), FakeGeo(), FakeExtIP({"enabled": False}), days=30)
         self.assertEqual(out["events"], [])
         self.assertFalse(out["events_trunc"])
+
+    def test_zero_is_told_apart_from_not_known(self):
+        """The Overview shows these totals, so "none" must never stand for "off", "unreadable" or "too many to count"."""
+        def build(h):
+            return agent.build_auth_map(h, FakeGeo(), FakeExtIP({"enabled": False}), days=30)
+
+        def said(h):
+            out = build(h)
+            return out["history"], out["read_failed"], out["truncated"], out["counted_since"]
+        self.assertEqual(said(FakeHist(ROWS)), (True, False, False, None))
+        self.assertEqual(said(None), (False, False, False, None))
+        off = FakeHist([])
+        off.enabled = False
+        self.assertEqual(said(off), (False, False, False, None))
+        self.assertEqual(said(FakeHist(None)), (True, True, False, None))
+        limit, agent.MAX_AUTH_ROWS = agent.MAX_AUTH_ROWS, 3
+        try:
+            self.assertEqual(said(FakeHist(ROWS[:3])), (True, False, False, None))       # exactly as many as it counts
+            self.assertEqual(said(FakeHist(ROWS[:4])), (True, False, True, ROWS[2]["ts"]))
+            self.assertEqual(sum(build(FakeHist(ROWS[:4]))["totals"].values()), 3)
+        finally:
+            agent.MAX_AUTH_ROWS = limit
+
+    def test_the_database_says_when_it_could_not_be_read(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "h.db")
+            h = agent.HistoryDB(path=path)
+            self.addCleanup(h.conn.close)
+            self.assertEqual(h.path, path)
+            self.assertTrue(os.path.samefile(h.conn.execute("PRAGMA database_list").fetchone()[2], path))
+            now = int(time.time())
+            h.conn.executemany("INSERT INTO auth_events(id,ts,etype,user,source,method,success) VALUES(?,?,?,?,?,?,?)",
+                               [("e%d" % i, now - i, "login", "u", "console", "login", 1) for i in range(5)])
+            limit, agent.MAX_AUTH_ROWS = agent.MAX_AUTH_ROWS, 3
+            try:
+                self.assertEqual([r["ts"] for r in h.recent_auths(7)], [now, now - 1, now - 2, now - 3])
+            finally:
+                agent.MAX_AUTH_ROWS = limit
+            h.conn.execute("DROP TABLE auth_events")
+            self.assertIsNone(h.recent_auths(7))
 
 
 if __name__ == "__main__":

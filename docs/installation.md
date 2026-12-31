@@ -99,7 +99,7 @@ boxes to tick, **Turn On Full Disk Access** and your password. Choose **Bypass S
 - **Scouter tells you when it lacks the grant.** macOS has no call that says whether an app holds Full Disk Access,
   so every five minutes the agent tries the places only Full Disk Access opens: the privacy database and each
   user's Mail, Safari and Messages. (Desktop, Documents and Downloads say nothing: Without any grant the service
-  could still list them.) Sensor Health has a **Full Disk Access** card (whole disk or not granted) and, when it's
+  could still list them.) Sensor Health has a **Full Disk Access** row (whole disk or not granted) and, when it's
   not granted, the steps for your macOS version, including the Files & Folders case.
 - **Each user's privacy database moved.** On macOS 27 the per-user `TCC.db` is no longer in
   `~/Library/Application Support/com.apple.TCC/`, even with Full Disk Access. Grants recorded per user (camera,

@@ -35,6 +35,9 @@ class ConsoleHome(unittest.TestCase):
     def setUpClass(cls):
         cls.page = read(HTML)
 
+    # node stops when nobody handles an error in a promise. jsc goes on without a word, so it has to be asked.
+    UNHANDLED = "if(typeof setUnhandledRejectionCallback==='function') setUnhandledRejectionCallback((p,e)=>print('unhandled: '+e));\n"
+
     def js(self, code):
         engine = JSC if os.path.exists(JSC) else shutil.which("node")
         if not engine:
@@ -42,9 +45,10 @@ class ConsoleHome(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "t.js")
             with open(path, "w", encoding="utf-8") as f:
-                f.write(code)
+                f.write(self.UNHANDLED + code)
             p = subprocess.run([engine, path], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("unhandled: ", p.stdout)
         return json.loads(p.stdout)
 
     def test_the_console_opens_on_overview(self):
@@ -191,7 +195,7 @@ var els={}, el=id=>els[id]||(els[id]={id,style:{},dataset:{},innerHTML:'',textCo
 var document={getElementById:el,querySelectorAll:()=>[],activeElement:null,hidden:false}, setTimeout=()=>0;
 var SEVS=['info','low','medium','high','critical'], SEV_COLOR={}, R=new Map(), elById=new Map(), raw={meta:{},nodes:[]}, histAlerts=[], histIndex=new Map();
 var currentTab='alerts', sortKey='score', sortDir=-1, showClosed=false, showSuppressed=false, alertOpenId=null, alertShowN=100, sevFilter=null, selId=null;
-var alertsReadAt=1, alertsFailed=false, alertsFullAt=1, alertsFullFailed=false, alertsFullTry=0, alertsSaid='', triageSending=0, answer=null, toasts=[], alertsAgain=false, closePending=null, incPickIds=[], incPickBulk=false, lastIncidents=[], lastIncShownIds=[], incNote='', closeChecking=false;
+var alertsReadAt=1, alertsFailed=false, alertsFullAt=1, alertsFullFailed=false, alertsFullTry=0, alertsSaid='', triageSending=0, answer=null, toasts=[], incDrafts={}, alertsAgain=false, closePending=null, incPickIds=[], incPickBulk=false, lastIncidents=[], lastIncShownIds=[], incNote='', closeChecking=false;
 var N=(id,sev,score,x)=>Object.assign({id,sev,score,type:'process',label:id,reasons:[],triage:{status:'open'}},x||{}), rows=[], sent=[], held=[], hold=false, cases=[];
 var alertItems=()=>rows, alertEvidence=()=>[], evidenceCell=()=>'', triageBadge=()=>'', triageSelectHTML=()=>'', suppressBadgeHTML=()=>'', timeAgo=()=>'', fmtUTC=()=>'';
 var sevChip=s=>'['+s+']', nop=()=>{}, fetchHistAlerts=nop, updateSevButtons=nop, applyFilters=()=>renderAlerts(), rebuildView=nop, renderTree=nop, updateScouter=nop, renderDetail=nop, highlightNeighbors=nop;

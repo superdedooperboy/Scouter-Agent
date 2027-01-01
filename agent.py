@@ -38407,7 +38407,7 @@ class MeshReporter:
         self._cmd_inflight = collections.OrderedDict()   # id -> {action,target,ts}: started, outcome unrecorded
         self._cmd_extra = {}                               # id -> structured outcome extras (update evidence)
         self._line, self._line_at = {"id": os.urandom(8).hex(), "mesh": ""}, float("-inf")     # see _order_of
-        self._order_seen = collections.OrderedDict()       # what a job concerns -> number of the newest one begun in this line
+        self._order_seen = collections.OrderedDict()       # what a job concerns -> number of the last one begun in this line
         self._order_done = collections.OrderedDict()       # what a job concerns -> the id of the newest one we did
         self._turns = collections.defaultdict(threading.RLock)   # what a job concerns -> one at a time
         self._unfinished = []                              # (what it concerns, event): changes that outlived the wait for their answer
@@ -38830,20 +38830,17 @@ class MeshReporter:
 
     # Jobs that can undo each other take effect in the order they were made on the mesh. The mesh hands a job out again
     # when it has seen no result, and two threads here take jobs, so an older one can turn up after a newer one is done.
-    # "order" on a job says where it stands: [a number that only goes up, what the job concerns, our line].
     #
-    # A line is the time in which those numbers can be compared. We start one with a random name whenever this agent starts
-    # or finds that the mesh has, and say its name whenever we ask for jobs. The mesh hands out nothing that we may have to
-    # put in order until we have named a line for its own present run. So a job with another line's name was sent before
-    # something started again, whatever its number is, and we leave it. This needs no file on either side, so no lost or
-    # restored file and no clock can make an old job look new.
+    # We write down the id of the newest job of each kind that we began, and say it whenever we ask for jobs. Every job says
+    # what it was made "after": the ids of the jobs of its kinds that the mesh knew of then. If the newest one we began is
+    # among them, the job is newer still. If not, nobody can tell, and the job isn't done. This needs no clock and no count,
+    # so no mesh that was put back to an earlier moment, with its file or as a whole running machine, can make an old job
+    # look new.
     #
-    # One thing is left: a job that was made before our line began can still be sent in it, such as a command from the file
-    # the mesh keeps, which may be an older copy. What we did in earlier lines may be newer. So we write down the id of the
-    # newest job of each kind that we did, and say it with our line. And such a job says what it was made "after": the ids
-    # of the jobs of its kinds that the mesh knew of then. If the newest one we did is among them, the job is newer still.
-    # If not, nobody can tell, and the job isn't done. That needs no clock, and no memory of earlier mesh runs. A job
-    # without "after" was made after we named this line, so it is newer than all we did before.
+    # "order" on a job is [a number, what the job concerns, our line]. The number is the place of the job among those that
+    # come with it. A line is the time between two starts of either side: we make up a name for it when this agent starts or
+    # finds that the mesh has, and the mesh hands out nothing of this sort until it is named for its own present run. A job
+    # with another line's name was sent before that, so we leave it without an answer. If it is still wanted, it comes again.
     ORDER_KEPT, OLD_LINE = 64, "sent before this agent or the mesh last started"
     LATE = "not done: it arrived after a newer one had already been carried out on this host"
     UNSURE = ("not done: this host has since carried out something of the same kind that may be newer. Send it again if it is "
@@ -38899,12 +38896,10 @@ class MeshReporter:
         with self._cmd_lock:
             if o[2] != self._line["id"]:
                 return self.OLD_LINE
-            if any(o[0] <= self._order_seen.get(c, 0) for c in o[1]):
-                return self.LATE
-            if "after" in job:
-                after = job["after"] if isinstance(job["after"], list) else []
-                if any(self._order_done.get(c, job.get("id")) not in after + [job.get("id")] for c in o[1]):
-                    return self.UNSURE
+            after = job["after"] if isinstance(job.get("after"), list) else []
+            for c in o[1]:
+                if c in self._order_done and self._order_done[c] not in after:
+                    return self.LATE if o[0] <= self._order_seen.get(c, 0) else self.UNSURE
             for d, v in ((self._order_seen, o[0]), (self._order_done, job.get("id"))):
                 for c in o[1]:
                     d[c] = v

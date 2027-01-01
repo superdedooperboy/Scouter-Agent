@@ -71,8 +71,9 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
   "isolate" could cut a host off after the isolation was lifted. Now a repeated job is only answered again, and one that arrives
   after a newer one is left alone, also when one was a command and the other a change. What was sent before the agent or the
   server last started is never carried out late. The server sends it again, in the right order, if it is still wanted. If the
-  server was restored from a backup, a command in it runs only if it is clear that this host hasn't done something newer of the same
-  kind. Otherwise the server shows it as not done and says why, and you can send it again. Older agents get one change at a time
+  server was put back to an earlier moment, with its file or as a whole running machine, nothing from back then can undo
+  something newer: a job runs only if it is clear that this host hasn't done something newer of the same kind. Otherwise the
+  server shows it as not done and says why, and you can send it again. Older agents get one change at a time
   from an updated server.
 - **A bulk change could reach alerts you couldn't see.** Alerts stayed selected after a filter, a status change or a new sort order took
   them out of the list, and the box in the header also took the ones further down. Now only the rows shown are changed. Selecting

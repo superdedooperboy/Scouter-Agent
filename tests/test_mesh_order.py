@@ -42,7 +42,7 @@ class Host(test_bulk_changes.Agent):
         self.cache.responder = mock.Mock()
         self.cache.responder._accepts_remote.return_value = True
         self.cache.responder.execute_remote.side_effect = lambda action, target, **k: self.did.append(action) or {"ok": True, "result": action}
-        self.did, self.n, self.answers = [], 0, []
+        self.did, self.n, self.answers, self.made = [], 0, [], {}
         self.m = self.started()
 
     def started(self):
@@ -53,8 +53,14 @@ class Host(test_bulk_changes.Agent):
 
     def job(self, path, body=None, order=True, n=None, concerns=("change",)):
         self.n = n or self.n + 1
+        after = self.after("hunt-%d" % self.n)
         return {"id": "hunt-%d" % self.n, "kind": "apipost", "sql": "", "params": {"path": path, **({"body": body} if body is not None else {})},
-                **({"order": [self.n, list(concerns), self.m._line["id"]]} if order else {})}
+                **({"order": [self.n, list(concerns), self.m._line["id"]], "after": after} if order else {})}
+
+    def after(self, new):
+        """The jobs that were made here with a lower number, as a Mesh says it with the next one."""
+        self.made[new] = self.n
+        return [i for i, n in self.made.items() if n < self.n]
 
     def respond(self, op, *concerns, **body):
         return self.job("/api/respond", {"op": op, **body}, concerns=concerns)
@@ -64,7 +70,8 @@ class Host(test_bulk_changes.Agent):
 
     def command(self, action, concerns="isolation", n=None):
         self.n = n or self.n + 1
-        return {"id": "cmd-%d" % self.n, "action": action, "target": {}, **({"order": [self.n, [concerns], self.m._line["id"]]} if concerns else {})}
+        after = self.after("cmd-%d" % self.n)
+        return {"id": "cmd-%d" % self.n, "action": action, "target": {}, **({"order": [self.n, [concerns], self.m._line["id"]], "after": after} if concerns else {})}
 
     def hand(self, *jobs, m=None):
         """Hand these over, as they come off the wire. What was answered: nothing for a job that is left alone."""
@@ -141,7 +148,7 @@ class Changes(Host):
             self.assertTrue(self.is_open("a"))
             again = {**late[0], "order": [4, ["change"], m._line["id"]]}                  # the Mesh still wants it, in the order it knows
             self.assertIn("arrived after a newer one", self.hand({**again, "id": "x"})[0]["error"])
-            self.assertTrue(self.hand({**again, "id": "y%d" % id(m), "order": [6] + again["order"][1:]})[0]["ok"])
+            self.assertTrue(self.hand({**again, "id": "y%d" % id(m), "order": [6] + again["order"][1:], "after": list(self.made)})[0]["ok"])
             self.assertFalse(self.is_open("a"))
 
     def join(self, run, m=None):
@@ -192,9 +199,26 @@ class Changes(Host):
         first, second = {**self.command("isolate", n=6), "after": ["cmd-5"]}, {**self.command("unisolate", n=7), "after": ["cmd-5", "cmd-6"]}
         self.assertEqual([x[1] for x in self.order(second, first)], [True, True])
         self.assertEqual(self.did[-2:], ["isolate", "unisolate"])
-        for late, why in (({**self.command("isolate", n=6), "id": "x", "after": ["cmd-7"]}, agent.MeshReporter.LATE), ({**self.command("isolate", n=8), "after": ["cmd-6"]}, agent.MeshReporter.UNSURE)):
+        for late, why in (({**self.command("isolate", n=6), "id": "x", "after": ["cmd-5"]}, agent.MeshReporter.LATE), ({**self.command("isolate", n=8), "after": ["cmd-6"]}, agent.MeshReporter.UNSURE)):
             (_, ok, _, error), = self.order(late)
             self.assertEqual((ok, error), (False, why))
+
+    def test_a_number_proves_nothing(self):
+        """The mesh's whole machine was put back to an earlier moment, with its run, our line and its clock. So a job that it had
+        sent before that can have a higher number than the newer ones, and the newer ones a lower one than we have seen."""
+        self.join("r1")
+        self.order(self.command("unisolate", n=5))
+        held = {**self.command("isolate", n=90), "after": ["cmd-5"]}
+        self.order({**self.command("isolate", n=10), "after": ["cmd-5"]}, {**self.command("unisolate", n=11), "after": ["cmd-5", "cmd-10"]})
+        self.assertEqual(self.did[-2:], ["isolate", "unisolate"])
+        no = dict(held)
+        del no["after"]
+        for job in (held, {**no, "id": "no list"}, {**no, "id": "none", "after": None}):
+            (_, ok, _, error), = self.order(job)
+            self.assertEqual((ok, error), (False, agent.MeshReporter.UNSURE))
+        self.order({**self.command("isolate", n=80), "after": ["cmd-11"]})
+        (_, ok, _, _), = self.order({**self.command("unisolate", n=12), "after": ["cmd-11", "cmd-80"]})       # its clock went back after it
+        self.assertEqual((ok, self.did[-2:]), (True, ["isolate", "unisolate"]))
 
     def test_an_answer_to_a_question_from_an_earlier_line_changes_nothing(self):
         """By both of the ways that answers come in. Its job is left, and so is our line."""
@@ -274,7 +298,7 @@ class Changes(Host):
             t1.start()
             self.assertTrue(begun.wait(20))
             self.m._line_join({"mesh_run": "another run"}, self.m._line_says())
-            t2 = threading.Thread(target=self.m._process_jobs, args=({"hunts": [self.triage_job("open", "a", n=1)]},), daemon=True)
+            t2 = threading.Thread(target=self.m._process_jobs, args=({"hunts": [{**self.triage_job("open", "a", n=1), "after": [running["id"], waiting["id"]]}]},), daemon=True)
             t2.start()
             go.set()
             t1.join(20), t2.join(20)

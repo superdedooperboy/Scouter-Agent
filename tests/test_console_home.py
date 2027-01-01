@@ -164,6 +164,16 @@ print_(r); })();""")
         """The part of the page that asks the agent for a change and reads its answer."""
         return self.page[self.page.index("// ---- changes the agent has to confirm ----"):self.page.index("// True once the agent has saved it.")]
 
+    def part(self, start, end):
+        """The page's own lines from one comment to the next."""
+        return self.page[self.page.index(start):self.page.index(end)]
+
+    def limits(self):
+        return self.part("// The same limits as the agent's", "// The id that a note or a new investigation is sent with.")
+
+    def order(self):
+        return self.part("// Changes to an investigation reach the agent in the order", "// The same limits as the agent's")
+
     def sources(self):
         return self.PRINT + "const OV_EVERY=300000;\n" + function(self.page, "within") + re.search(r"^const ovNums=[^\n]*\nconst OV_SOURCES=\[.*?\]\];\nlet ovSrc=[^\n]*\n", self.page, re.S | re.M).group(0) \
             + "".join(function(self.page, f) for f in ("ovLoad", "ovDue"))
@@ -299,7 +309,7 @@ var list=[], held=[], hold=false, sent=[], currentTab='incidents', fetchHistAler
 var incDrafts={}, incCaret=null;
 var showTab=t=>{ currentTab=t; if(t==='incidents') openIncidents(); }, C=(i,x)=>Object.assign({id:'c'+i,case_no:i,status:'open',members:['m'+i]},x||{}), up=n=>Array.from({length:n},(_,i)=>C(i+1));
 var fetch=()=>{ const v={json:()=>({enabled:true,incidents:list})}; return hold?new Promise((ok,no)=>held.push({ok:l=>ok({json:()=>({enabled:true,incidents:l})}),no})):Promise.resolve(v); };
-""" + "".join(function(self.page, f) for f in ("esc", "jsq", "plural", "pageHead", "incBulkBarHTML", "incKeepDrafts", "incPutCaret", "renderIncidents", "openIncidents", "ovOpenCase", "incRecheck", "applyIncBulk"))
+""" + self.order() + "".join(function(self.page, f) for f in ("esc", "jsq", "plural", "pageHead", "incBulkBarHTML", "incKeepDrafts", "incPutCaret", "renderIncidents", "openIncidents", "ovOpenCase", "incRecheck", "applyIncBulk"))
                       + "(async()=>{ const out={};\n" + script + "\nprint_(out); })().catch(e=>print_({error:String(e&&e.stack||e)}));")
         self.assertNotIn("error", out)
         return out
@@ -510,7 +520,7 @@ var box={ querySelectorAll:()=>[], set innerHTML(h){ html=h; if(/Loading/.test(h
 var document={activeElement:null,getElementById:id=>id==='incidents'?box:boxes[id]||null}, ta=id=>document.getElementById('incnote_'+id);
 var list=()=>({json:()=>({enabled:true,incidents:cases.map(id=>({id,size:0,status:'open',notes:(notes[id]||[]).map(text=>({text,ts:1}))}))})});
 var fetch=(u,o)=>{ if(u.includes('incident-note')) return new Promise(r=>{ const b=JSON.parse(o.body); wait=ok=>{ if(ok) (notes[b.id]=notes[b.id]||[]).push(b.text); r({json:()=>ok?{ok}:{ok,error:'the disk is full'}}); }; }); return down?Promise.reject(1):Promise.resolve(list()); };
-""" + re.search(r"^const incDrafts=.*$", self.page, re.M).group(0).split(" let ")[0] + "\nvar incCaret=null;\n" + let.replace("let ", "var ") + "".join(function(self.page, n) for n in names) + """
+""" + re.search(r"^const incDrafts=.*$", self.page, re.M).group(0).split(" let ")[0] + "\nvar incCaret=null;\n" + self.limits() + let.replace("let ", "var ") + "".join(function(self.page, n) for n in names) + """
 var count=t=>html.split(t).length-1;
 (async()=>{ const out={}; renderIncidents(); await tick(); out.first=wiped;
 const old=ta('k'); old.value='first'; ta('l').value='another <b> "draft" & more'; incAddNote('k'); old.value='typed meanwhile'; old.focus(); old.setSelectionRange(3,5); wait(true); await tick();
@@ -559,6 +569,171 @@ start(); fetch=()=>Promise.reject(1); incAlone.clear(); await triageIncChange('k
         self.assertEqual([out["dialog"], out["other"]], [[True, False], ["other"]])
         self.assertIn("nothing was changed", out["offline"])
         self.assertNotIn("apply closure to", self.page)            # the box covers every status, and says so
+
+    def choices(self, script):
+        """The page's own code for changing investigations, over an agent that answers only when the test says so.
+        reads and writes are the requests waiting for an answer, sent is what reached the agent, and now is what it has."""
+        out = self.js(self.PRINT + self.WAIT + """
+var els={}, el=id=>els[id]||(els[id]={id,style:{display:'none'},value:'',focus(){},setSelectionRange(){}}), document={getElementById:el}, setTimeout=()=>{};
+var incSel=new Set(), incBulkCascade=true, currentTab='incidents', incNote='', toasts=[], refreshNow=()=>{}, renderIncidents=()=>{ drawn++; }, drawn=0, toastShow=(t,x)=>toasts.push(x), aiLoggedAnalysis=()=>'';
+var closePending=null, closeChecking=false, raw={meta:{}}, R=new Map(), histIndex=new Map(), renderAlerts=()=>{}, pruneAlertSel=()=>{}, triageSet=async()=>true, triageSetMany=async()=>true, bulkCheck=ids=>({text:'',keep:ids});
+var K=(id,...m)=>({id,case_no:id,status:'open',members:m}), now={k:K('k','a'),m:K('m','b'),u:K('u','c')}, copy=()=>JSON.parse(JSON.stringify(Object.values(now)));
+var lastIncidents=copy(), lastIncShownIds=['k','m','u'], reads=[], writes=[], sent=[], bodies=[];
+var fetch=(u,o)=>{ if(!o||o.method!=='POST') return new Promise((ok,no)=>{ const seen=copy(); reads.push({ai:/ai-analysis/.test(u),ok:()=>ok({json:()=>({incidents:seen})}),no}); });
+  const b=JSON.parse(o.body); bodies.push(b); sent.push(b.ids.join()+' '+b.status+(b.note?' '+b.note:''));
+  return new Promise((ok,no)=>writes.push({ok:()=>{ const grown=b.ids.filter(i=>b.expect[i]&&now[i].members.some(x=>!b.expect[i].includes(x))); if(!grown.length) for(const i of b.ids) if(now[i]) now[i].status=b.status;
+    ok({json:()=>grown.length?{ok:false,changed:grown}:{ok:true,count:b.ids.length}}); },say:d=>ok({json:()=>d}),no})); };
+""" + self.sending() + "var " + re.search(r"^const (incAlone=new Set\(\);)", self.page, re.M).group(1) + "\n"
+                      + "".join(function(self.page, f) for f in ("esc", "plural", "incRecheck", "applyIncBulk", "setIncidentsStatus", "triageIncChange", "openCloseModal", "closeModalCancel",
+                                                                "closeNotice", "closeDone", "closeModalConfirm") + (("incidentsFullyClosedBy", "memberClosed") if "function incidentsFullyClosedBy(" in self.page else ()))
+                      + """
+var pick=(id,v)=>{ triageIncChange(id,v); return tick(); }, bulk=(ids,v)=>{ incSel=new Set(ids); applyIncBulk(v); return tick(); }, read=async i=>{ reads.splice(i||0,1)[0].ok(); await tick(); }, wrote=async()=>{ writes.shift().ok(); await tick(); };
+var confirm_=(note)=>{ el('closeNote').value=note; closeModalConfirm(); return tick(); }, dialog=()=>[el('closeModal').style.display,el('closeNote').value,el('closeChanged').textContent];
+(async()=>{ const out={};
+""" + script + """
+out.left=[reads.length,writes.length,incBusy.size]; print_(out); })().catch(e=>print_({error:String(e&&e.stack||e)}));""")
+        self.assertNotIn("error", out)
+        self.assertEqual(out.pop("left"), [0, 0, 0])               # nothing was asked for and then forgotten
+        return out
+
+    def test_the_last_status_chosen_is_the_one_that_stays(self):
+        out = self.choices("await pick('k','investigating'); await pick('k','open'); await read(1); await wrote(); await read(); out.end=[sent,now.k.status,incNote];")
+        self.assertEqual(out["end"], [["k open"], "open", ""])                        # the earlier check came back last
+        out = self.choices("await pick('k','investigating'); await pick('k','open'); await read(); out.early=sent.length; await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual((out["early"], out["end"]), (0, [["k open"], "open"]))
+        out = self.choices("await pick('k','investigating'); await pick('k','open'); reads.splice(0,1)[0].no(1); await tick(); out.note=incNote; await read(); await wrote(); out.end=[sent,incNote];")
+        self.assertEqual((out["note"], out["end"]), ("", [["k open"], ""]))           # the earlier one failed, but it isn't wanted any more
+
+        for first, then in (("pick('k'", "pick('k'"), ("bulk(['k','m']", "bulk(['k','m']")):
+            out = self.choices("now.k.members.push('n'); await %s,'investigating'); now.k.members.pop(); await %s,'open'); await read(); out.note=[incNote,sent.length]; await read(); await wrote(); out.end=[sent.length,now.k.status];" % (first, then))
+            self.assertEqual((out["note"], out["end"]), (["", 0], [1, "open"]))       # what the earlier check found is no longer of interest
+        out = self.choices("await bulk(['k','m'],'investigating'); await bulk(['k','m'],'open'); reads.shift().no(1); await tick(); out.said=toasts.slice(); await read(); await wrote(); out.end=sent;")
+        self.assertEqual(out, {"said": [], "end": ["k,m open"]})
+
+    def test_a_change_on_its_way_is_answered_before_the_next_is_checked_and_sent(self):
+        out = self.choices("""await pick('k','investigating'); await read(); await pick('k','open'); out.waits=[sent.length,reads.length];
+await pick('u','investigating'); await read(); out.others=sent.slice(); await wrote(); out.asked=reads.length; await read(); await wrote(); await wrote(); out.end=[sent,now.k.status,now.u.status];""")
+        self.assertEqual((out["waits"], out["others"], out["asked"]), ([1, 0], ["k investigating", "u investigating"], 1))
+        self.assertEqual(out["end"], [["k investigating", "u investigating", "k open"], "open", "investigating"])
+        out = self.choices("""await pick('k','investigating'); await read(); await pick('k','open'); await wrote(); now.k.members.push('new'); reads=[]; await pick('k','open'); await read(); out.end=[sent,incNote];""")
+        self.assertEqual(out["end"][0], ["k investigating"])                          # an alert joined meanwhile, so the reader is asked again
+        self.assertIn("#k (+1). Nothing was changed.", out["end"][1])
+        out = self.choices("await pick('k','investigating'); await read(); await pick('k','open'); writes.shift().no(1); await tick(); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual(out["end"], [["k investigating", "k open"], "open"])         # no answer to the first one
+
+    def test_a_bulk_change_and_a_single_one_keep_their_order(self):
+        out = self.choices("await bulk(['k','m'],'investigating'); await pick('k','open'); await read(); await read(); await wrote(); await wrote(); out.end=[sent,now.k.status,now.m.status,incNote];")
+        self.assertEqual(out["end"], [["m investigating", "k open"], "open", "investigating", ""])
+        out = self.choices("await pick('k','investigating'); await bulk(['k','m'],'open'); await read(1); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual(out["end"], [["k,m open"], "open"])
+        out = self.choices("await bulk(['k','m'],'investigating'); await read(); await pick('k','open'); out.waits=[sent.length,reads.length]; await wrote(); await read(); await wrote(); out.end=[sent,now.k.status,now.m.status];")
+        self.assertEqual((out["waits"], out["end"]), ([1, 0], [["k,m investigating", "k open"], "open", "investigating"]))
+        out = self.choices("await pick('k','investigating'); await read(); await bulk(['k','m'],'open'); out.waits=[sent.length,reads.length]; await wrote(); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual((out["waits"], out["end"]), ([1, 0], [["k investigating", "k,m open"], "open"]))
+        out = self.choices("""const many=Array.from({length:5002},(_,i)=>'n'+i); lastIncidents=many.map(i=>K(i)); now=Object.fromEntries(lastIncidents.map(c=>[c.id,c])); lastIncShownIds=many; await bulk(many,'investigating'); await read();
+out.first=bodies[0].ids.length; await pick('n5001','open'); await wrote(); out.second=bodies.slice(1).map(b=>[b.ids,b.status]); await read(); await wrote(); await wrote(); out.end=[now.n5000.status,now.n5001.status,bodies.length,incNote];""")
+        self.assertEqual((out["first"], out["second"]), (5000, [[["n5000"], "investigating"]]))         # chosen while the first part was on its way
+        self.assertEqual(out["end"], ["investigating", "open", 3, ""])
+        out = self.choices("""const many=Array.from({length:5003},(_,i)=>'n'+i); lastIncidents=many.map(i=>K(i)); now=Object.fromEntries(lastIncidents.map(c=>[c.id,c])); lastIncShownIds=many; await bulk(many,'investigating'); await read();
+await pick('n5001','open'); writes.shift().say({ok:false,error:'the disk is full'}); await tick(); out.said=incNote; await read(); await wrote();""")
+        self.assertEqual(out["said"], "The disk is full. 2 investigations were not sent.")
+
+    def test_a_single_change_that_is_saved_first_leaves_the_rest_of_a_bulk_one(self):
+        start = "await bulk(['k','m'],'investigating'); await pick('k','%s'); %s await read(1); await wrote(); %s await read(); if(writes.length) await wrote(); out.end=[sent,now.k.status,now.m.status,incNote];"
+        self.assertEqual(self.choices(start % ("open", "", "out.kept=[...incSel];") + " out.kept2=[...incSel];"),
+                         {"kept": ["m"], "end": [["k open", "m investigating"], "open", "investigating", ""], "kept2": []})
+        # What became of #k since is no business of the bulk change: closed and out of the list, or with an alert more.
+        for since in ("now.k.status='closed'; lastIncidents=copy().filter(c=>c.id!=='k'); lastIncShownIds=['m','u'];", "lastIncidents=copy(); now.k.members.push('new');"):
+            out = self.choices("await bulk(['k','m'],'investigating'); await pick('k','open'); await read(1); await wrote(); reads.length=0; " + since + " await bulk(['k','m'],'investigating'); await pick('k','open'); "
+                               "reads.splice(1,1); incSel.delete('k'); await read(); await wrote(); out.end=[sent.slice(1),now.m.status,incNote];")
+            self.assertEqual(out["end"], [["m investigating"], "investigating", ""], since)
+        # The reader still has the last word on the others, and on a new one.
+        for then, left in (("incSel.delete('m');", []), ("incSel.add('u');", ["m", "u"]), ("incSel.clear();", [])):
+            out = self.choices(start % ("open", "", then) + " out.kept=[...incSel];")
+            self.assertEqual((out["end"], out["kept"]), ([["k open"], "open", "open", "The selection changed. Nothing was changed. Check what is still selected and choose again."], left), then)
+        out = self.choices("now.m.members.push('new'); " + start % ("open", "", ""))         # and an alert that joined #m still stops it
+        self.assertEqual(out["end"][:3], [["k open"], "open", "open"])
+        self.assertIn("#m (+1). Nothing was changed.", out["end"][3])
+
+    def test_a_confirmed_closure_keeps_its_place_too(self):
+        out = self.choices("await pick('k','investigating'); await pick('k','closed:Benign'); await confirm_('why'); await read(1); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual(out["end"], [["k closed why"], "closed"])
+        out = self.choices("await pick('k','investigating'); await read(); await pick('k','closed:Benign'); await confirm_('why'); out.waits=[sent.length,reads.length]; await wrote(); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual((out["waits"], out["end"]), ([1, 0], [["k investigating", "k closed why"], "closed"]))
+        out = self.choices("""await pick('k','investigating'); await pick('k','closed:Benign'); await confirm_('why'); await read(); await read(); out.between=[sent.slice(),reads.length]; await wrote(); await read(); await wrote(); out.end=[sent,now.k.status];""")
+        self.assertEqual((out["between"], out["end"]), ([["k investigating"], 0], [["k investigating", "k closed why"], "closed"]))      # it went out during the check: checked again
+        out = self.choices("await pick('k','closed:Benign'); await confirm_('why'); await read(); await pick('k','open'); await wrote(); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual(out["end"], [["k closed why", "k open"], "open"])
+        out = self.choices("await pick('k','investigating'); await pick('k','closed:Benign'); closeModalCancel(); await read(); await wrote(); out.end=[sent,now.k.status];")
+        self.assertEqual(out["end"], [["k investigating"], "investigating"])          # cancelled, so the choice before it stands
+        out = self.choices("await bulk(['k','m'],'closed:Benign'); await confirm_('why'); await pick('k','open'); await read(); await read(); await wrote(); await wrote(); out.end=[sent.sort(),now.k.status,now.m.status];")
+        self.assertEqual(out["end"], [["k open", "m closed why"], "open", "closed"])
+        if "function incidentsFullyClosedBy(" in self.page:           # closing the last open alert closes its investigation
+            out = self.choices("""raw.meta={incidents:{incidents:[now.k]}}; let saved; triageSet=()=>new Promise(r=>{ saved=r; }); openCloseModal({id:'a'},'Benign'); await confirm_('why'); await pick('k','investigating'); saved(true); await tick();
+await read(); await wrote(); out.end=[sent,now.k.status];""")
+            self.assertEqual(out["end"], [["k investigating"], "investigating"])
+            out = self.choices("""raw.meta={incidents:{incidents:[now.k]}}; await pick('k','investigating'); await read(); openCloseModal({id:'a'},'Benign'); await confirm_('why'); out.waits=sent.length; await wrote(); await wrote(); out.end=[sent,now.k.status];""")
+            self.assertEqual((out["waits"], out["end"]), (1, [["k investigating", "k closed why"], "closed"]))
+
+    def test_an_older_check_does_not_replace_a_newer_list(self):
+        out = self.choices("""now.k.members.push('y'); await pick('k','investigating'); now.u.members.push('x'); await pick('u','open'); await read(1); out.newer=lastIncidents[2].members; await read(); out.kept=lastIncidents[2].members; out.sent=sent;""")
+        self.assertEqual(out, {"newer": ["c", "x"], "kept": ["c", "x"], "sent": []})
+        out = self.choices("await pick('k','closed:Benign'); const n=drawn; closeModalCancel(); out.redrawn=drawn-n;")
+        self.assertEqual(out["redrawn"], 1)                        # so the menu says what the investigation really is
+        out = self.choices("for(const [k,t] of [['inc',{inc:'k'}],['incs',{incs:['k','m']}],['id',{id:'z'}],['ids',{ids:['y','z']}]]){ openCloseModal(t,'Benign'); out[k]=el('closeModalBtn').textContent; closeModalCancel(); } reads=[];")
+        self.assertEqual(out, {"inc": "Close investigation", "incs": "Close investigations", "id": "Close alert", "ids": "Close alerts"})
+
+    def test_a_text_that_is_too_long_is_not_sent_and_stays(self):
+        self.assertEqual(self.js(self.PRINT + self.limits() + "print_([tooLong('note','x'.repeat(4000)),tooLong('note','😀'.repeat(4000)),tooLong('note','x'.repeat(4001)),tooLong('title',null),"
+                                 "textRoom('note',''),textRoom('note',' x\\ny '),textRoom('closing note','é'.repeat(1234)),withCommas(1234567)]);"),
+                         ["", "", "The note is 4,001 characters long. The limit is 4,000.", "", "Up to 4,000 characters", "3 of 4,000 characters",
+                          "The closing note is 1,234 characters long. The limit is 1,000.", "1,234,567"])
+        long = "'n'.repeat(3990)+'\\nfinal disposition'"
+        out = self.queue("""const ta=el('incnote_k'); ta.id='incnote_k'; ta.value=%s; sent=[]; toasts=[]; incAddNote('k'); await tick(); out.note=[sent.length,ta.value===%s,toasts.slice(),el('incnote_k_room').textContent,/over/.test(el('incnote_k_room').className)];
+ta.value='n'.repeat(4000); incAddNote('k'); await tick(); out.fits=[sent.length,sent[0][1].text.length,ta.value,el('incnote_k_room').textContent];
+const asked=[]; prompt=(q,v)=>{ asked.push([q,v.length]); return asked.length===1?'t'.repeat(121):asked.length===2?'t'.repeat(120):null; }; sent=[]; incSetTitle('k'); await tick(); out.title=[asked.slice(),sent.map(s=>s[1].title.length)];
+prompt=(q,v)=>asked.push(1)&&asked.length>4?null:'t'.repeat(121); sent=[]; incSetTitle('k'); await tick(); out.dropped=sent.length;
+incPickIds=['A']; incPickBulk=false; el('incPickSel').value='new'; el('incPickTitle').value='t'.repeat(121); incPickConfirm(); await tick(); out.pick=[sent.length,el('incPickNote').textContent,el('incPickTitle').value.length,incPickIds.length];
+el('incPickSel').value='k'; incPickConfirm(); await tick(); out.existing=sent.length;""" % (long, long))
+        said = "The note is 4,008 characters long. The limit is 4,000."
+        self.assertEqual(out["note"], [0, True, [said + " It was not saved. It is still in the box."], said, True])
+        self.assertEqual(out["fits"], [1, 4000, "", "Up to 4,000 characters"])
+        self.assertEqual(out["title"], [[["Case title:", 0], ["The title is 121 characters long. The limit is 120. Case title:", 121]], [120]])
+        self.assertEqual(out["dropped"], 0)
+        self.assertEqual(out["pick"], [0, "The title is 121 characters long. The limit is 120. Nothing was added yet. Shorten it and add again.", 121, 1])
+        self.assertEqual(out["existing"], 1)                       # a title only goes with a new one
+        said = "The closing note is 1,001 characters long. The limit is 1,000."
+        for ask in ("await pick('k','closed:Benign');", "await bulk(['k','m'],'closed:Benign');", "openCloseModal({id:'a'},'Benign');", "openCloseModal({ids:['a','b']},'Benign');"):
+            out = self.choices("let n=0; triageSet=triageSetMany=async()=>{ n++; return true; }; " + ask + " await confirm_('x'.repeat(1001)); reads=reads.filter(r=>!r.ai); out.end=[sent.length,reads.length,n]; out.dialog=dialog(); closeModalCancel();")
+            self.assertEqual((out["end"], out["dialog"]), ([0, 0, 0], ["flex", "x" * 1001, said + " Nothing was closed. Shorten it and confirm again."]), ask)
+        out = self.choices("""await pick('k','closed:Benign'); await confirm_('😀'.repeat(1000)); await read(); out.sent=[...bodies[0].note].length;
+writes.shift().say({ok:false,field:'closing note',limit:9,error:'The closing note is 1,000 characters long. The limit is 9.'}); await tick(); out.dialog=dialog(); out.sub=closePending.sub; closeModalCancel();""")
+        self.assertEqual(out, {"sent": 1000, "sub": "Benign", "dialog": ["flex", "😀" * 1000, "The closing note is 1,000 characters long. The limit is 9. Shorten it and confirm again."]})
+
+    def test_a_long_note_on_a_vulnerability_is_not_sent(self):
+        out = self.js(self.PRINT + self.limits() + """var sent=[], toasts=[], box={value:'x'.repeat(1001)}, document={getElementById:()=>box}, renderVulns=()=>{}, toastShow=(t,x)=>toasts.push(x), fetch=u=>{ sent.push(u.length); return {then:()=>({then:()=>({catch(){}})})}; };
+""" + function(self.page, "vulnRemediate") + "vulnRemediate('s','patched'); const no=[sent.length,box.value.length]; box.value='x'.repeat(1000); vulnRemediate('s','patched'); print_([no,sent.length,toasts]);")
+        self.assertEqual(out, [[0, 1001], 1, ["The vulnerability note is 1,001 characters long. The limit is 1,000. Nothing was changed. It is still in the box."]])
+
+    def test_a_case_whose_severity_was_raised_can_be_drawn(self):
+        names = ("incidentCard", "esc", "jsq", "cap", "plural", "triageIncSelectHTML", "stateTag", "sentence") + (("escAttr",) if "function escAttr(" in self.page else ())
+        out = self.js(self.PRINT + """
+var SEV_COLOR={}, incAlone=new Set(), incSel=new Set(), incOpenSet=new Set(), casePlanHTML=()=>'', sevChip=()=>'', stateTag=()=>'';
+""" + re.search(r"^const incDrafts=.*$", self.page, re.M).group(0).split(" let ")[0] + "\n" + self.limits() + "".join(function(self.page, n) for n in names if n != "stateTag") + """
+const c={id:'k',size:2,status:'open',events:[{kind:'severity',ts:1,detail:'medium to "high" <b>'}]}; const h=incidentCard(c); c.events=[]; print_([/title="medium to &quot;high&quot; &lt;b&gt;">. escalated/.test(h), /escalated/.test(incidentCard(c))]);""")
+        self.assertEqual(out, [True, False])
+
+    def test_a_long_ai_analysis_says_that_it_was_cut(self):
+        script = "for(const n of [1000,1001]){ text='😀'.repeat(n); openCloseModal({id:'a'},'Benign'); await tick(); out[n]=[[...el('closeNote').value].length,el('closeNote').value.endsWith('…'),el('closeModalSub').textContent,el('closeNote_room').textContent]; closeModalCancel(); }"
+        fetched = "function aiLoggedAnalysis(" not in self.page
+        out = self.choices("let text=''; " + ("fetch=async()=>({json:()=>({analysis:{text}})}); " if fetched else "aiLoggedAnalysis=()=>text; ") + script)
+        self.assertEqual(out["1000"][:2] + out["1001"][:2], [1000, False, 1000, True])
+        self.assertIn("pre-filled with the AI analysis (edit before closing)", out["1000"][2])
+        self.assertIn("pre-filled with the start of the AI analysis, which is too long for a note (edit before closing)", out["1001"][2])
+        self.assertEqual(out["1001"][3], "1,000 of 1,000 characters")
+        if fetched:                                                # it comes later: not into the dialog of another alert
+            out = self.choices("let give; fetch=()=>new Promise(r=>{ give=give||(t=>r({json:()=>({analysis:{text:t}})})); }); openCloseModal({id:'a'},'Benign'); closeModalCancel(); openCloseModal({id:'b'},'Benign'); give('about a'); await tick(); out.b=el('closeNote').value;")
+            self.assertEqual(out["b"], "")
 
     def test_a_time_limit_starts_when_the_request_is_sent(self):
         i = self.page.index("function go(){", self.page.index("  window.fetch = function(input, init){"))

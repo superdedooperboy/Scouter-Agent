@@ -986,6 +986,7 @@ if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)
   .casenotes{display:flex;flex-direction:column;gap:5px;max-height:220px;overflow:auto}
   .casenote{border-left:2px solid var(--accent2);padding:2px 0 2px 8px;font-size:12px}
   .casenote .audts{display:block;font-size:9px;color:var(--muted);font-family:ui-monospace,monospace}
+  .textroom{margin-top:4px;font-size:11px} .textroom.over{color:var(--sev-high);font-weight:600}
   .incnotein{flex:1;min-height:34px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:12px;font-family:inherit;resize:vertical}  .loadmore{display:flex;gap:10px;align-items:center;justify-content:center;padding:12px}
 
 /* Theme structure tokens. */
@@ -2009,7 +2010,7 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
           <div id="incPickNote" class="changed" role="alert" style="display:none"></div>
           <label class="hint">Investigation</label>
           <select id="incPickSel" class="trsel" style="width:100%;margin:4px 0 10px" onchange="incPickOnSelChange()"></select>
-          <div id="incPickTitleWrap"><label class="hint">Title (optional)</label>
+          <div id="incPickTitleWrap"><label class="hint" for="incPickTitle">Title (optional, up to 120 characters)</label>
             <input id="incPickTitle" type="text" placeholder="e.g. suspicious cron beacon" style="width:100%;box-sizing:border-box;margin:4px 0 6px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:12px"></div>
           <div style="display:flex;gap:6px;margin-top:8px"><button class="btn pri" onclick="incPickConfirm()">Add</button><button class="btn" onclick="closeIncPick()">Cancel</button></div>
         </div>
@@ -2023,7 +2024,8 @@ html.phone table.pcard>tbody>tr>td:empty{display:none}
           <div id="closeIncWarn" style="display:none;margin-bottom:10px;padding:8px 10px;border:1px solid var(--sev-high);border-radius:6px;background:rgba(248,81,73,.10);color:var(--txt);font-size:12px;line-height:1.45"></div>
           <div id="closeChanged" class="changed" role="alert" style="display:none"></div>
           <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px">Reason / notes — captured with the closure (⌘/Ctrl-Enter to confirm)</label>
-          <textarea id="closeNote" spellcheck="false" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'&&!event.repeat)closeModalConfirm()" placeholder="Why is this being closed?  e.g. confirmed benign — Zoom auto-updater, Developer-ID signed" style="width:100%;box-sizing:border-box;min-height:84px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:12px;font-family:inherit;resize:vertical"></textarea>
+          <textarea id="closeNote" spellcheck="false" aria-describedby="closeNote_room" oninput="textRoomShow(this,'closing note')" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'&&!event.repeat)closeModalConfirm()" placeholder="Why is this being closed?  e.g. confirmed benign — Zoom auto-updater, Developer-ID signed" style="width:100%;box-sizing:border-box;min-height:84px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:12px;font-family:inherit;resize:vertical"></textarea>
+          <div class="hint textroom" id="closeNote_room"></div>
           <div style="display:flex;gap:6px;margin-top:10px"><button class="btn pri" id="closeModalBtn" onclick="closeModalConfirm()">Close Alert</button><button class="btn" onclick="closeModalCancel()">Cancel</button></div>
         </div>
       </div>
@@ -2305,6 +2307,23 @@ function bulkParts(ids,size){
   if(part.length) out.push(part);
   return out;
 }
+// Changes to an investigation reach the agent in the order they were made. Each change has a number. It is only sent while no
+// later one covers the investigation (incLast), and not before the one already on its way was answered (incBusy).
+let incTurn=0, incReads=0; const incLast=new Map(), incBusy=new Map();
+function incClaim(ids,n){ return ids.filter(id=>(incLast.get(id)||0)<=n && !!incLast.set(id,n)); }
+const incOnWay=ids=>ids.some(id=>incBusy.has(id));
+async function incAnswered(ids){ while(incOnWay(ids)) await Promise.all(ids.map(id=>incBusy.get(id))); }
+// The same limits as the agent's, counted the same way: an emoji is one character. A longer text is not sent, and stays where
+// it was typed.
+const TEXT_MAX={title:120,'closing note':1000,note:4000,'vulnerability note':1000};
+const textLen=s=>[...(s||'')].length, withCommas=n=>String(n).replace(/\B(?=(\d{3})+$)/g,',');
+function tooLong(field,s){ const n=textLen(s), max=TEXT_MAX[field]; return n>max?`The ${field} is ${withCommas(n)} characters long. The limit is ${withCommas(max)}.`:''; }
+const noteStart=t=>tooLong('closing note',t)?[...t].slice(0,TEXT_MAX['closing note']-1).join('')+'…':t;
+function textRoom(field,s){ const t=(s||'').trim(), max=TEXT_MAX[field]; return tooLong(field,t)||(t?`${withCommas(textLen(t))} of ${withCommas(max)} characters`:`Up to ${withCommas(max)} characters`); }
+function textRoomShow(box,field){       // the line under the box: how much is used, or that it is too long
+  const e=document.getElementById(box.id+'_room'); if(!e) return;
+  const over=!!tooLong(field,box.value.trim()); e.textContent=textRoom(field,box.value); e.className='hint textroom'+(over?' over':''); box.ariaInvalid=String(over);
+}
 // The id that a note or a new investigation is sent with. It stays the same until the agent confirms it, so trying again
 // can't add it twice.
 const sendIds={};
@@ -2378,8 +2397,8 @@ function openCloseModal(target, sub){
   let subTxt='Closing '+n+' as “'+sub+'”';
   // Pre-fill the note with any AI analysis already logged for this alert (single-alert closes only).
   const nodeId = target.id || (target.ids && target.ids.length===1 ? target.ids[0] : null);
-  const ai = aiLoggedAnalysis(nodeId);
-  document.getElementById('closeModalSub').textContent = ai ? subTxt+' · pre-filled with the AI analysis (edit before closing)' : subTxt;
+  const all = aiLoggedAnalysis(nodeId), ai = noteStart(all), cut = ai!==all;
+  document.getElementById('closeModalSub').textContent = ai ? subTxt+' · pre-filled with '+(cut?'the start of the AI analysis, which is too long for a note':'the AI analysis')+' (edit before closing)' : subTxt;
   const cb=document.getElementById('closeModalBtn');
   if(cb) cb.textContent = affected.length ? (ids.length>1?'Close alerts + investigation':'Close alert + investigation')
                         : (target.incs ? (target.incs.length===1?'Close investigation':'Close investigations')
@@ -2395,7 +2414,7 @@ function openCloseModal(target, sub){
       warn.style.display='';
     } else warn.style.display='none';
   }
-  const ta=document.getElementById('closeNote'); ta.value=ai||'';
+  const ta=document.getElementById('closeNote'); ta.value=ai||''; textRoomShow(ta,'closing note');
   document.getElementById('closeModal').style.display='flex';
   setTimeout(()=>{ ta.focus(); if(ai) ta.setSelectionRange(ta.value.length,ta.value.length); },50);
 }
@@ -2406,7 +2425,8 @@ let closeChecking=false;
 async function closeModalConfirm(){
   const p=closePending; if(!p){ closeDone(); return; }
   if(closeChecking) return;
-  const ta=document.getElementById('closeNote'), note=ta.value.trim();
+  const ta=document.getElementById('closeNote'), note=ta.value.trim(), n=++incTurn;
+  if(tooLong('closing note',note)){ closeNotice(tooLong('closing note',note)+' Nothing was closed. Shorten it and confirm again.'); ta.focus(); return; }
   // What the dialog describes may have changed while it was open. If so, say what changed and wait for a second yes.
   let changed='', left=1;
   if(p.ids){ const c=bulkCheck(p.ids); changed=c.text; p.ids=c.keep; left=c.keep.length; }
@@ -2416,29 +2436,30 @@ async function closeModalConfirm(){
   }
   if(p.incs||p.inc){
     closeChecking=true;
-    try{ const c=await incRecheck(p.incs||[p.inc], p.cascade, !p.incs); changed=c.text; p.expect=c.expect; if(p.incs) p.incs=c.keep; left=c.keep.length; }
+    try{ const t=p.incs||[p.inc]; let c; do{ await incAnswered(t); c=await incRecheck(t, p.cascade, !p.incs); }while(incOnWay(t));      // an earlier change went out meanwhile
+      changed=c.text; p.expect=c.expect; if(p.incs) p.incs=c.keep; left=c.keep.length; }
     catch(e){ changed='The agent did not answer, so nothing was closed. Try again.'; }
     finally{ closeChecking=false; }
     if(closePending!==p) return;                       // cancelled, or another dialog was opened, while it checked
   }
   if(changed && !left){ closeDone(); if(p.ids){ pruneAlertSel(); alertNote=changed+' Nothing was closed.'; if(currentTab==='alerts') renderAlerts(); } else { incNote=changed+' Nothing was closed.'; if(currentTab==='incidents') renderIncidents(); } return; }
   if(changed){
-    const typed=ta.value; openCloseModal(p, p.sub); ta.value=typed;
+    const typed=ta.value; openCloseModal(p, p.sub); ta.value=typed; textRoomShow(ta,'closing note');
     closeNotice(changed+(/Try again/.test(changed)?'':' Nothing was closed yet. Check the numbers above and confirm again.')); return;
   }
   closeDone();
   if(p.incs||p.inc){
-    const r=await setIncidentsStatus(p.incs||[p.inc],'closed',p.sub,note,p.cascade,p.expect);
-    if(r.grown && !closePending && currentTab==='incidents' && (p.inc||p.incs.some(id=>incSel.has(id)))){            // keep the reader's note for the second yes
-      openCloseModal(p.incs?{incs:p.incs.filter(id=>incSel.has(id)),cascade:p.cascade}:{inc:p.inc,cascade:p.cascade},p.sub); ta.value=note;
-      closeNotice('An investigation gained alerts just before it was closed, so it was left as it is. Check it in the list, then confirm again.');
+    const r=await setIncidentsStatus(p.incs||[p.inc],'closed',p.sub,note,p.cascade,p.expect,n);
+    if((r.grown||r.over) && !closePending && currentTab==='incidents' && (p.inc||p.incs.some(id=>incSel.has(id)))){            // keep the reader's note for the second yes
+      openCloseModal(p.incs?{incs:p.incs.filter(id=>incSel.has(id)),cascade:p.cascade}:{inc:p.inc,cascade:p.cascade},p.sub); ta.value=note; textRoomShow(ta,'closing note');
+      closeNotice(r.over?sentence(r.over)+' Shorten it and confirm again.':'An investigation gained alerts just before it was closed, so it was left as it is. Check it in the list, then confirm again.');
     }
     return;
   }
   const seen={}; for(const c of ((raw.meta||{}).incidents||{}).incidents||[]) if((p.incidents||[]).includes(c.id)) seen[c.id]=c.members||[];
   const saved=await (p.ids?triageSetMany(p.ids,'closed',p.sub,note):triageSet(p.id,'closed',p.sub,note));
   // close any investigation the user just closed out entirely (its alerts are closed, so no cascade)
-  if(saved && p.incidents && p.incidents.length) setIncidentsStatus(p.incidents,'closed',p.sub,note,false,seen);
+  if(saved && p.incidents && p.incidents.length) setIncidentsStatus(p.incidents,'closed',p.sub,note,false,seen,n);
 }
 
 function rebuildView(){
@@ -5189,6 +5210,7 @@ function vIsActive(f){ var r=f.remediation; if(!r) return true; return r.status=
 function vulnRemediate(sig,status){
   var note=''; var el=document.getElementById('vulnNote'); if(el) note=(el.value||'').trim();
   var url='/api/vulns?sig='+encodeURIComponent(sig)+'&status='+encodeURIComponent(status);
+  if(tooLong('vulnerability note',note)){ toastShow('Vulnerabilities',tooLong('vulnerability note',note)+' Nothing was changed. It is still in the box.','info',null); return; }
   if(note) url+='&note='+encodeURIComponent(note);
   fetch(url,{method:'POST'}).then(r=>r.json()).then(function(){ setTimeout(renderVulns,250); }).catch(()=>{});
 }
@@ -7535,16 +7557,18 @@ function loadMoreIncidents(){ incShowN+=100; renderIncidents(); }
 // ---- bulk investigation actions (select several → one status change; mirrors the alerts bulk bar) ----
 let incSeq=0, incNote='';
 // Asks the agent whether these investigations are still what the list shows. With cascade, their alerts are closed or
-// reopened too, so an alert that joined a case since the list was loaded counts as a change.
-async function incRecheck(ids,cascade,one){
-  const d=await fetch('/api/incidents?compact=1').then(r=>r.json()); if(!d||!Array.isArray(d.incidents)) throw new Error('no list');
-  const now=new Map(d.incidents.map(c=>[c.id,c])), was=new Map((lastIncidents||[]).map(c=>[c.id,c]));
+// reopened too, so an alert that joined a case since the list was loaded counts as a change. own: which of them the change
+// still covers by the time the answer is here. What became of the others is up to the choice that took them over.
+async function incRecheck(ids,cascade,one,own){
+  const read=++incReads, was=new Map((lastIncidents||[]).map(c=>[c.id,c])), d=await fetch('/api/incidents?compact=1').then(r=>r.json()); if(!d||!Array.isArray(d.incidents)) throw new Error('no list');
+  const now=new Map(d.incidents.map(c=>[c.id,c]));
   const name=id=>'#'+(((now.get(id)||was.get(id)||{}).case_no)||'?');
   const list=a=>a.slice(0,5).join(', ')+(a.length>5?' and '+(a.length-5)+' more':'');
+  if(own) ids=ids.filter(own);
   const gone=ids.filter(id=>{ const c=now.get(id), w=was.get(id); return !c || (!one && !lastIncShownIds.includes(id)) || (c.status==='closed' && !(w&&w.status==='closed')); });
   const keep=ids.filter(id=>!gone.includes(id));
   const more=!cascade?[]:keep.map(id=>[id,((now.get(id)||{}).members||[]).filter(m=>!((was.get(id)||{}).members||[]).includes(m)).length]).filter(x=>x[1] && was.has(x[0]));
-  if(gone.length||more.length) lastIncidents=d.incidents;                 // the next yes is about what is described here
+  if((gone.length||more.length) && read===incReads) lastIncidents=d.incidents;                 // the next yes is about what is described here
   const expect={}; if(cascade) for(const id of keep) expect[id]=(now.get(id)||{}).members||[];
   return {keep, expect, text:[gone.length?plural(gone.length,'investigation')+(gone.length===1?' was':' were')+' closed or removed since this list was loaded: '+list(gone.map(name))+'.':'',
     more.length?plural(more.length,'investigation')+' gained alerts since this list was loaded: '+list(more.map(x=>name(x[0])+' (+'+x[1]+')'))+'.':''].filter(Boolean).join(' ')};
@@ -7553,10 +7577,11 @@ async function applyIncBulk(val){
   if(!val || !incSel.size) return;
   const ids=[...incSel], cascade=incBulkCascade;
   if(val.indexOf('closed:')===0){ openCloseModal({incs:ids, cascade}, val.slice(7)); return; }   // closing -> capture a note
-  let c; try{ c=await incRecheck(ids,cascade); }catch(e){ toastShow('Investigations','The agent did not answer, so nothing was changed.','info',null); return; }
-  if(currentTab!=='incidents') return;
-  if(c.text || ids.length!==incSel.size || ids.some(id=>!incSel.has(id))){ incNote=(c.text||'The selection changed.')+' Nothing was changed.'+(c.keep.length?' Check what is still selected and choose again.':''); renderIncidents(); return; }
-  setIncidentsStatus(ids, val, null, null, cascade, c.expect);
+  const n=++incTurn, had=new Set(ids), own=id=>incLast.get(id)===n, mine=()=>ids.some(own); incClaim(ids,n); if(incOnWay(ids)) await incAnswered(ids);
+  let c; try{ c=await incRecheck(ids,cascade,false,own); }catch(e){ if(mine()) toastShow('Investigations','The agent did not answer, so nothing was changed.','info',null); return; }
+  if(currentTab!=='incidents' || !mine()) return;
+  if(c.text || ids.some(id=>own(id) && !incSel.has(id)) || [...incSel].some(id=>!had.has(id))){ incNote=(c.text||'The selection changed.')+' Nothing was changed.'+(c.keep.length?' Check what is still selected and choose again.':''); renderIncidents(); return; }
+  setIncidentsStatus(ids, val, null, null, cascade, c.expect, n);
 }
 let incSel=new Set(), incBulkCascade=true, lastIncShownIds=[];
 function incSelToggle(id,on){ if(on) incSel.add(id); else incSel.delete(id); incSelRefresh(); }
@@ -7586,27 +7611,35 @@ function incBulkBarHTML(){
     · <span class="va" onclick="incSelClear()">Clear Selection</span></div>`;
 }
 // expect: {id: the alerts the reader was shown}. The agent changes nothing if an investigation has gained one since, so an
-// alert that joins at the last moment can't be changed unseen. Returns {ok, grown: true when that is why it was refused}.
-async function setIncidentsStatus(ids,status,substatus,note,cascade,expect){
-  const exp=expect||{}, done=[], num=id=>'#'+(((lastIncidents||[]).find(c=>c.id===id)||{}).case_no||'?'); let why='', grown=false, short=false, some=0, unsent=0;     // short: a request changed only some of its own
-  for(const part of bulkParts(ids,id=>id.length+8+(exp[id]||[]).reduce((n,m)=>n+m.length*2+4,0))){
+// alert that joins at the last moment can't be changed unseen. turn: the number of the change. Investigations with a later one
+// are left out. Returns {ok, grown: true when that is why it was refused, over: the reason if the note is too long}.
+async function setIncidentsStatus(ids,status,substatus,note,cascade,expect,turn){
+  const n=turn||++incTurn, mine=id=>incLast.get(id)===n; ids=incClaim(ids,n); let over='';
+  const exp=expect||{}, done=[], num=id=>'#'+(((lastIncidents||[]).find(c=>c.id===id)||{}).case_no||'?'); let why='', grown=false, short=false, some=0, unsent=0, all=0;     // short: a request changed only some of its own
+  const parts=bulkParts(ids,id=>id.length+8+(exp[id]||[]).reduce((n,m)=>n+m.length*2+4,0));
+  for(let i=0;i<parts.length;i++){
+    if(incOnWay(parts[i])) await incAnswered(parts[i]);
+    const part=parts[i].filter(mine); if(!part.length) continue;
     const e={}; for(const id of part) if(exp[id]) e[id]=exp[id];
-    const d=await askAgent('/api/incidents-bulk',{ids:part,status,substatus:substatus||undefined,note:note||undefined,cascade:!!cascade,expect:e});
+    const sent=askAgent('/api/incidents-bulk',{ids:part,status,substatus:substatus||undefined,note:note||undefined,cascade:!!cascade,expect:e});
+    for(const id of part) incBusy.set(id,sent);
+    const d=await sent; for(const id of part) incBusy.delete(id);
+    if(d.ok && d.count===part.length){ const own=new Set(part); for(const c of lastIncidents||[]) if(own.has(c.id)) c.status=status; }      // our own change is no news to the next one
     if(d.ok && d.count===part.length){ done.push(...part); continue; }
-    grown=!!(d.changed&&d.changed.length); short=!!d.ok; if(short) some=Number(d.count)||0; unsent=ids.length-done.length-part.length;
+    grown=!!(d.changed&&d.changed.length); short=!!d.ok; if(short) some=Number(d.count)||0; unsent=parts.slice(i+1).flat().filter(mine).length; all=done.length+part.length+unsent; if(d.field) over=d.error;
     const unread=Math.min(Number(d.unread)||0,part.length-some), gone=part.length-some-unread;
     why=grown?`${d.changed.slice(0,5).map(num).join(', ')}${d.changed.length>5?' and '+(d.changed.length-5)+' more':''} gained alerts just before the change was saved.`
       :short?[gone&&`${gone} no longer exist${gone===1?'s':''}.`,unread&&`${unread} can't be read right now.`].filter(Boolean).join(' '):sentence(d.error);
     break;
   }
-  for(const id of done) incSel.delete(id);
+  for(const id of done) if(mine(id)) incSel.delete(id);        // a later change may still need its selection
   if(why){
-    const left=ids.length-done.length, total=(done.length||short)&&`${plural(done.length+some,'investigation')} of ${ids.length} changed.`;
+    const left=all-done.length, total=(done.length||short)&&`${plural(done.length+some,'investigation')} of ${all} changed.`;
     const text=[...(short?[total,why]:[why,total]), grown?`${left===1?'It was':'The '+left+' left were'} not changed. Check and choose again.`:unsent>0&&`${plural(unsent,'investigation')} ${unsent===1?'was':'were'} not sent.`].filter(Boolean).join(' ');
     if(currentTab==='incidents') incNote=text; else toastShow('Investigations',text,'info',null);
   }
   refreshNow(); renderIncidents();
-  return {ok:!why, grown};
+  return {ok:!why, grown, over};
 }
 let incPickIds=[], lastIncidents=[];
 function techOf(reasons){ return [...new Set((reasons||[]).map(r=>r&&r.mitre).filter(Boolean))]; }
@@ -7648,6 +7681,7 @@ function closeIncPick(){ document.getElementById('incPickModal').style.display='
 function incPickConfirm(){
   if(incPickChanged()) return;
   const iid=document.getElementById('incPickSel').value, title=document.getElementById('incPickTitle').value.trim();
+  if(iid==='new' && tooLong('title',title)){ incPickNotice(tooLong('title',title)+' Nothing was added yet. Shorten it and add again.'); return; }
   const members=incPickIds.map(alertMetaFor).filter(Boolean);
   const rid=iid==='new'?sendId('case',JSON.stringify([title,incPickIds])):undefined;
   askAgent('/api/incident-members',{op:'add', id:iid, members, title:(iid==='new'&&title)?title:undefined, rid}).then(res=>{
@@ -7676,17 +7710,20 @@ function removeFromIncident(ids,bulk){
 function refreshAfterIncident(){ fetchHistAlerts(); if(currentTab==='incidents') renderIncidents(); else if(currentTab==='alerts') renderAlerts(); }
 function incAddNote(iid){
   const ta=document.getElementById('incnote_'+iid); if(!ta) return; const text=ta.value.trim(); if(!text) return;
+  if(tooLong('note',text)){ textRoomShow(ta,'note'); toastShow('Investigations',tooLong('note',text)+' It was not saved. It is still in the box.','info',null); return; }
   const key='note:'+iid, rid=sendId(key,text);
   askAgent('/api/incident-note',{id:iid,text,rid}).then(d=>{     // a note that wasn't saved stays in the box
     if(!d.ok){ toastShow('Investigations',sentence(d.error)+(d.lost?' Your note is still in the box. If you save it again, it will not be added twice.':' Your note was not saved. It is still in the box.'),'info',null); return; }
     if((sendIds[key]||{}).rid===rid) delete sendIds[key];
     const box=document.getElementById('incnote_'+iid);        // only this note: something new may be in the box by now
-    if(box && box.value.trim()===text) box.value='';
+    if(box && box.value.trim()===text){ box.value=''; textRoomShow(box,'note'); }
     if((incDrafts[iid]||'').trim()===text) delete incDrafts[iid];
     renderIncidents(); });
 }
 function incSetTitle(iid){
-  const c=(lastIncidents||[]).find(x=>x.id===iid); const t=prompt('Case title:', (c&&c.title)||''); if(t===null) return;
+  const c=(lastIncidents||[]).find(x=>x.id===iid); let t=prompt('Case title:', (c&&c.title)||'');
+  while(t!==null && tooLong('title',t)) t=prompt(tooLong('title',t)+' Case title:', t);      // with what was typed
+  if(t===null) return;
   askAgent('/api/incident-note',{id:iid,title:t}).then(d=>{ if(!d.ok) incNote=sentence(d.error)+(d.lost?' Check the title below.':' The title was not changed.'); renderIncidents(); });
 }
 function incRemoveMember(iid,mid){
@@ -7805,9 +7842,10 @@ function incidentCard(c){
       <div class="incrow"><span class="inck">case&nbsp;notes</span><div style="flex:1">
         <div class="casenotes">${notes}</div>
         <div style="display:flex;gap:6px;margin-top:6px">
-          <textarea id="incnote_${c.id}" class="incnotein" placeholder="Add a note\u2026  (\u2318/Ctrl-Enter)" onclick="event.stopPropagation()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();incAddNote(${jsq(c.id)});}">${esc(incDrafts[c.id]||'')}</textarea>
+          <textarea id="incnote_${c.id}" class="incnotein" aria-describedby="incnote_${c.id}_room" oninput="textRoomShow(this,'note')" placeholder="Add a note\u2026  (\u2318/Ctrl-Enter)" onclick="event.stopPropagation()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();incAddNote(${jsq(c.id)});}">${esc(incDrafts[c.id]||'')}</textarea>
           <button class="btn" onclick="event.stopPropagation();incAddNote(${jsq(c.id)})">Add Note</button>
         </div>
+        <div class="hint textroom${tooLong('note',(incDrafts[c.id]||'').trim())?' over':''}" id="incnote_${c.id}_room">${esc(textRoom('note',incDrafts[c.id]))}</div>
       </div></div>
       ${st!=='closed'?`<div class="incrow"><span class="inck">respond</span><div style="flex:1" id="caseplan_${esc(c.id)}">${casePlanHTML(c.id)}</div></div>`:''}
       <div class="incrow"><span class="inck">activity</span><div style="flex:1"><details class="auditbox"><summary>Activity (${(c.events||[]).length})</summary><div class="auditlist">${ev}</div></details></div></div>
@@ -7828,10 +7866,12 @@ const incAlone=new Set();               // investigations whose box is off: the 
 async function triageIncChange(id,val){
   const cascade=!incAlone.has(id);
   if(val.indexOf('closed:')===0){ openCloseModal({inc:id, cascade}, val.slice(7)); return; }  // closing -> capture a note
+  const n=++incTurn, mine=()=>incLast.get(id)===n; incClaim([id],n); if(incOnWay([id])) await incAnswered([id]);
   let c; try{ c=await incRecheck([id],cascade,true); }
-  catch(e){ incNote='The agent did not answer, so nothing was changed.'; if(currentTab==='incidents') renderIncidents(); return; }
+  catch(e){ if(!mine()) return; incNote='The agent did not answer, so nothing was changed.'; if(currentTab==='incidents') renderIncidents(); return; }
+  if(!mine()) return;                                 // another choice was made since
   if(c.text){ incNote=c.text+' Nothing was changed.'+(c.keep.length?' Check it and choose again.':''); if(currentTab==='incidents') renderIncidents(); return; }
-  setIncidentsStatus([id],val,null,null,cascade,c.expect);
+  setIncidentsStatus([id],val,null,null,cascade,c.expect,n);
 }
 // ---- ATT&CK coverage matrix (+ threat-group overlay) ----
 let attackData=null, atkById={}, atkSubsOf={}, atkGroup='', atkSel='', atkMacOnly=true;

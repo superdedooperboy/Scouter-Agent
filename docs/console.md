@@ -288,7 +288,8 @@ has gained alerts since its card was drawn, nothing is changed: Scouter shows wh
 agent itself refuses the change if one joins at the last moment. An alert you add or remove counts at once. The
 investigation and its alerts change together: If any part can't be saved, nothing is changed and you can try again. In
 the rare case that Scouter can't tell whether a change was saved, it says so and asks you to check. Saving the same note
-again doesn't add it twice. A
+again doesn't add it twice. If you choose another status before the first is saved, the last one stays. A title holds
+120 characters, a closing note 1,000 and a case note 4,000: A longer one is refused, not cut, and stays where you typed it. A
 case note you are still writing stays in its box while the list updates, until you save it or reload the page. A
 correlated alert also shows
 a 🔗 part of an N-alert incident chip in its own detail panel. Disable with `--no-incidents`.

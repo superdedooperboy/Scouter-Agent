@@ -54,6 +54,10 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
 
 ### Fixed
 
+- **A change or command from your managing server takes effect once, and in the order it was made.** The server sends a job again
+  when it sees no answer. So a "close" that got lost on the way could close an alert again after you had reopened it, and a lost
+  "isolate" could cut a host off after the isolation was lifted. Now a repeated job is only answered again, and one that arrives
+  after a newer one is refused. This also holds after a restart. Older agents get one change at a time from an updated server.
 - **A bulk change could reach alerts you couldn't see.** Alerts stayed selected after a filter, a status change or a new sort order took
   them out of the list, and the box in the header also took the ones further down. Now only the rows shown are changed. Selecting
   everything that matches is a separate, counted choice, and if the list changes while a menu or dialog is open, Scouter
@@ -65,6 +69,16 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
   next to the one you had entered again. A note stays in the box, and sending it again adds it only once.
 - **Saving one note could erase another that you were still writing.** Notes that aren't saved yet now stay in their boxes when the
   list is drawn again.
+- **A note added while Scouter closed its investigation could be lost,** although the console said it was saved. Scouter closes an
+  investigation by itself once all of its alerts are closed. That and your note now wait for each other.
+- **An earlier status choice could replace a later one.** If the agent answered slowly, choosing Investigating and then Open could
+  end as Investigating. The last choice now stays, for one investigation, several, or one you close.
+- **Linux: the Investigations page could fail to load.** Once an investigation on the list had been raised to a higher severity, the page
+  only said "Could not load investigations". The Mac console was not affected.
+- **Long notes and titles were cut without a word.** A title holds 120 characters, a closing note 1,000 and a case note 4,000. The
+  console now shows the limit and the count. A longer text is refused before anything is changed, and stays in its box. The note on a
+  vulnerability (1,000) is checked too. A long AI analysis is still filled in when you close an alert, and the dialog says when only its
+  start fits.
 - **Closing an investigation with its alerts could use an old list of alerts.** One that had just been removed was closed as well, and one
   that had just been added was missed. An edit now counts at once.
 - **An investigation could be closed while its alerts stayed open** because they couldn't be saved. Both now change together, or neither.

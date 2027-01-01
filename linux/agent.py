@@ -2701,9 +2701,10 @@ class ConsoleServer6(ConsoleServer):
         self.server_name, self.server_port = "localhost", self.server_address[1]
 
 
-def console_inside(server, method, path, headers=None, body=None, timeout=20, most=64 * 1024 * 1024):
+def console_inside(server, method, path, headers=None, body=None, timeout=20, most=64 * 1024 * 1024, ended=None):
     """Ask this agent's own console from inside the agent: (HTTP status, at most `most` + 1 bytes). It runs the same
-    handler over a private pair of sockets, so no other program can take its place, see it or be in the way."""
+    handler over a private pair of sockets, so no other program can take its place, see it or be in the way.
+    `ended`: an event to set once the handler is through, which can be after this gave up waiting for it."""
     ours, theirs = socket.socketpair()
 
     def serve():
@@ -2713,6 +2714,8 @@ def console_inside(server, method, path, headers=None, body=None, timeout=20, mo
             server.handle_error(theirs, ("127.0.0.1", 0))
         finally:
             theirs.close()
+            if ended is not None:
+                ended.set()
     try:
         ours.settimeout(timeout)
         threading.Thread(target=serve, daemon=True).start()
@@ -6376,7 +6379,7 @@ class VulnRemediationStore:
                 rec = None
             else:
                 rec = {"status": status, "ts": int(time.time()),
-                       "note": (str(note)[:1000] if note else None),
+                       "note": (str(note)[:TEXT_MAX["vulnerability note"]] if note else None),
                        "by": (str(by)[:120] if by else None)}
                 self.data[sig] = rec
             self._save()
@@ -21180,7 +21183,7 @@ class TriageStore:
         if status == "closed":
             rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
             if note:
-                rec["note"] = str(note)[:1000]
+                rec["note"] = str(note)[:TEXT_MAX["closing note"]]
         # Record a silencing signature only for Benign / False-Positive closures.
         if status == "closed" and rec.get("substatus") in SILENCING_SUBSTATUSES:
             self._sign(rec, ntype, detail, techniques)
@@ -30427,6 +30430,11 @@ def correlate_incidents(alerts, node_by_id, edges, proc_parent):
     return incidents
 
 
+# What a title, a closing note and a case note may hold, in characters (an emoji is one). The console has the same numbers.
+# A longer one is refused, see too_long().
+TEXT_MAX = {"title": 120, "closing note": 1000, "note": 4000, "vulnerability note": 1000}
+
+
 class CaseChanged(Exception):
     """An investigation holds alerts the caller didn't name. args[0]: the ids of those investigations."""
 
@@ -31333,7 +31341,7 @@ class IncidentStore:
         if rec["status"] == "closed":
             rec["substatus"] = substatus if substatus in TRIAGE_SUBSTATUSES else "Unknown"
             if note:
-                rec["note"] = str(note)[:1000]
+                rec["note"] = str(note)[:TEXT_MAX["closing note"]]
         else:
             rec["last_seen"] = int(time.time())      # or the next reconcile would drop a case reopened after a week
         rec["ts"] = int(time.time())
@@ -31367,7 +31375,7 @@ class IncidentStore:
                 self._event(rec, "created", "Case created manually")
                 self._edit(iid)
             if title is not None:
-                rec["title"] = str(title)[:120]
+                rec["title"] = str(title)[:TEXT_MAX["title"]]
             manual = rec.setdefault("manual_members", [])
             removed = rec.setdefault("removed_members", [])
             meta = rec.setdefault("member_meta", {})
@@ -31431,7 +31439,7 @@ class IncidentStore:
                 return self._public(rec)
             was[iid] = self._copy(rec)
             rec.setdefault("notes", []).append(
-                dict({"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:4000]}, **({"rid": rid} if rid else {})))
+                dict({"ts": int(time.time()), "iso": iso_utc_ms(), "text": str(text)[:TEXT_MAX["note"]]}, **({"rid": rid} if rid else {})))
             rec["notes"] = rec["notes"][-500:]
             self._event(rec, "note", "Case note added")
             out = self._public(rec)
@@ -31445,7 +31453,7 @@ class IncidentStore:
             if not rec:
                 return None
             was[iid] = self._copy(rec)
-            rec["title"] = str(title or "")[:120]
+            rec["title"] = str(title or "")[:TEXT_MAX["title"]]
             self._event(rec, "title", f"Title set to “{rec['title']}”" if rec["title"] else "Title cleared")
             out = self._public(rec)
             return out if self._keep(was) else None
@@ -31479,8 +31487,8 @@ class IncidentStore:
                 self._dirty.add(iid)
                 self._used[iid] = time.time()
                 changed = True
-        if changed:
-            self._save(force=True)
+            if changed:
+                self._save(force=True)     # under the lock: a note added between the write and the end of the save would be lost
         return changed
 
     @staticmethod
@@ -40377,6 +40385,8 @@ def make_handler(cache):
                 cascade = (qs.get("cascade") or [""])[0] == "1"
                 if not iid or status not in TRIAGE_STATUSES or not cache.incidents:
                     self._send_json({"ok": False, "error": "bad id/status"}, status=400)
+                elif too_long("closing note", note):
+                    self._send_json(too_long("closing note", note), status=400)
                 else:
                     err, recs = set_cases_status(cache, [iid], status, substatus, note, cascade)
                     rec = recs[0] if recs else None
@@ -40522,9 +40532,11 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "bad ids/status"}, status=400)
                 elif len(set(map(str, ids))) > MAX_BULK:
                     self._send_json({"ok": False, "error": "too many investigations in one request", "limit": MAX_BULK}, status=413)
+                elif too_long("closing note", payload.get("note")):
+                    self._send_json(too_long("closing note", payload.get("note")), status=400)
                 else:
                     substatus = payload.get("substatus") if isinstance(payload.get("substatus"), str) else None
-                    note = str(payload.get("note"))[:1000] if payload.get("note") else None
+                    note = str(payload.get("note")) if payload.get("note") else None
                     err, grown = "", []
                     try:
                         err, recs = set_cases_status(cache, ids, status, substatus, note, payload.get("cascade"), expect)
@@ -40553,6 +40565,8 @@ def make_handler(cache):
                 iid = payload.get("id") or "new"
                 if not cache.incidents or op not in ("add", "remove"):
                     self._send_json({"ok": False, "error": "bad op"}, status=400)
+                elif op == "add" and too_long("title", payload.get("title")):
+                    self._send_json(too_long("title", payload.get("title")), status=400)
                 elif op == "add":
                     rec, new_iid = cache.incidents.add_members(iid, payload.get("members") or [],
                                                                title=payload.get("title"), rid=payload.get("rid"))
@@ -40578,6 +40592,8 @@ def make_handler(cache):
                 iid = payload.get("id") or ""
                 if not cache.incidents:
                     self._send_json({"ok": False, "error": "incidents disabled"}, status=400)
+                elif too_long("note", payload.get("text")) or too_long("title", payload.get("title")):
+                    self._send_json(too_long("note", payload.get("text")) or too_long("title", payload.get("title")), status=400)
                 elif "title" in payload and "text" not in payload:
                     rec = cache.incidents.set_title(iid, payload.get("title") or "")
                     cache.invalidate()
@@ -40599,6 +40615,8 @@ def make_handler(cache):
                 note = (qs.get("note") or [None])[0]
                 if not node_id or status not in TRIAGE_STATUSES or not cache.triage:
                     self._send_json({"ok": False, "error": "bad id/status"}, status=400)
+                elif too_long("closing note", note):
+                    self._send_json(too_long("closing note", note), status=400)
                 else:
                     err, ((_, nt, nd, _),) = triage_many(cache, [node_id], status, substatus, note)
                     cache.invalidate()    # reflect immediately on the next snapshot
@@ -40620,6 +40638,8 @@ def make_handler(cache):
                 vs = getattr(cache, "vulns", None)
                 if not vs:
                     self._send_json({"ok": False, "error": "vulnerability scanning disabled"}, status=400)
+                elif too_long("vulnerability note", note):
+                    self._send_json(too_long("vulnerability note", note), status=400)
                 else:
                     self._send_json(vs.set_remediation(sig, status, note=note, by=by))
             elif u.path == "/api/mcp-supply-chain":
@@ -40723,6 +40743,8 @@ def make_handler(cache):
                     self._send_json({"ok": False, "error": "bad ids/status"}, status=400)
                 elif len(set(map(str, ids))) > MAX_BULK:
                     self._send_json({"ok": False, "error": "too many alerts in one request", "limit": MAX_BULK}, status=413)
+                elif too_long("closing note", note):
+                    self._send_json(too_long("closing note", note), status=400)
                 else:
                     ids = list(dict.fromkeys(i for i in ids if i and isinstance(i, str)))
                     err, nodes = triage_many(cache, ids, status, substatus, note)
@@ -41614,6 +41636,13 @@ def _recover_hash(history, path):
             if sha and _IOC_HEX.match(str(sha)):
                 return str(sha)
     return None
+
+
+def too_long(field, text):
+    """The answer to a request with a note or title that doesn't fit, or None. It is refused before anything is changed."""
+    n, limit = len(str(text or "")), TEXT_MAX[field]
+    return None if n <= limit else {"ok": False, "field": field, "limit": limit, "length": n,
+                                    "error": f"The {field} is {n:,} characters long. The limit is {limit:,}."}
 
 
 MAX_BULK = 5000        # alerts or investigations in one bulk request; one with more is refused before anything is written
@@ -43049,6 +43078,9 @@ class MeshReporter:
         self._cmd_outcomes = collections.OrderedDict()
         self._cmd_inflight = collections.OrderedDict()   # id -> {action,target,ts}: started, outcome unrecorded
         self._cmd_extra = {}                               # id -> structured outcome extras (update evidence)
+        self._order_seen = collections.OrderedDict()       # what a job concerns -> number of the newest one begun
+        self._turns = collections.defaultdict(threading.RLock)   # what a job concerns -> one at a time
+        self._unfinished = None                            # set while a change outlives the wait for its answer
         self._cmd_ledger_file = os.path.join(                # beside the mesh settings (tests isolate it)
             os.path.dirname(os.path.abspath(self.settings_file)), MESH_CMD_LEDGER_NAME)
         self._load_cmd_ledger()
@@ -43249,7 +43281,7 @@ class MeshReporter:
                 time.sleep(5)
 
     def _poll_once(self):
-        body = json.dumps({"host_id": self.host_id}).encode("utf-8")
+        body = json.dumps({"host_id": self.host_id, "ordered": 1}).encode("utf-8")
         req = urllib.request.Request(
             self.url + "/api/poll", data=body, method="POST",
             headers=self._mesh_headers())
@@ -43445,9 +43477,76 @@ class MeshReporter:
 
     def _process_jobs(self, jobs):
         for cmd in (jobs or {}).get("commands") or []:
-            self._run_command(cmd)                   # reversible containment (opt-in enforced downstream)
+            with self._turn(cmd):
+                self._run_command(cmd)               # reversible containment (opt-in enforced downstream)
         for hunt in (jobs or {}).get("hunts") or []:
             self._run_hunt(hunt)                     # federated hunt — always answers, read-only
+
+    # Jobs that can undo each other take effect in the order they were made on the mesh. The mesh hands a job out again
+    # when it has seen no result, and two threads here take jobs, so an older one can turn up after a newer one is done.
+    # "order" on a job says where it stands: [the mesh's run, a number that only goes up, what the job concerns].
+    ORDER_KEPT = 64
+
+    @staticmethod
+    def _order_of(job):
+        o = (job or {}).get("order")
+        ok = isinstance(o, list) and len(o) == 3 and type(o[1]) is int and all(isinstance(x, str) and len(x) <= 64 for x in o[::2])
+        return o if ok else None
+
+    def _turn(self, job, concerns=None):
+        """Held while the job runs, so that the other thread can't overtake it with a newer one."""
+        o = self._order_of(job)
+        concerns = o[2] if o else concerns
+        if concerns is None:
+            return contextlib.nullcontext()
+        with self._cmd_lock:
+            return self._turns[concerns]
+
+    def _too_late(self, job):
+        """Why a job that hasn't run here must not run any more, or None: it is now the newest of its kind, which the
+        next save of the ledger records."""
+        o = self._order_of(job)
+        if o is None:
+            return None
+        key = o[0] + " " + o[2]
+        with self._cmd_lock:
+            if o[1] <= self._order_seen.get(key, 0):
+                return "not done: it arrived after a newer one had already been carried out on this host"
+            self._order_seen[key] = o[1]
+            self._order_seen.move_to_end(key)
+            while len(self._order_seen) > self.ORDER_KEPT:
+                self._order_seen.popitem(last=False)
+        return None
+
+    def _run_change(self, job):
+        """Make one change the mesh sent, once: a job that was handed out again gets the answer of the first time."""
+        cid = (job or {}).get("id")
+        params = (job or {}).get("params") or {}
+        with self._turn(job, "change"):
+            claim, prior = self._cmd_reserve(cid)
+            if claim == "done":
+                ok, _, error = prior
+                return {"ok": ok, "columns": [], "rows": [], "error": error, "view": self._cmd_extra.get(cid)}
+            if claim == "interrupted":
+                res = {"ok": False, "error": "the agent restarted while it was making this change, so it isn't known "
+                                             "whether it was made"}
+            else:
+                before, late = self._unfinished, self._too_late(job)
+                if late:
+                    res = {"ok": False, "error": late}
+                elif before is not None and not before.wait(20):
+                    res = {"ok": False, "error": "not done: an earlier change is still being made on this host"}
+                elif cid is not None and not self._cmd_begin(cid, "apipost", {"path": str(params.get("path") or "").split("?", 1)[0]}):
+                    res = {"ok": False, "error": "could not durably record this change before making it (check disk space "
+                                                 "/ permissions on the agent directory) — not done"}
+                else:
+                    self._unfinished = None
+                    res = self._run_apipost(params)
+            view = res.get("view")
+            if isinstance(view, dict) and len(json.dumps(view)) > 2000:       # enough to say how it went
+                view = {k: v for k, v in view.items() if v is None or isinstance(v, (bool, int, float)) or isinstance(v, str) and len(v) <= 300}
+            self._remember_cmd(cid, bool(res.get("ok")), None, res.get("error"), extra=view if isinstance(view, dict) else None)
+            return res
 
     def _payload(self, full=False):
         data = self.cache.get()
@@ -43553,7 +43652,7 @@ class MeshReporter:
         alerts = alerts[: (self.FEED_ALERTS_MAX if full else self.TOP_ALERTS)]
         iso = meta.get("isolation") or {}
         return {
-            "host_id": self.host_id,
+            "host_id": self.host_id, "ordered": 1,
             "hostname": self.host_label or meta.get("hostname") or socket.gethostname(),
             "ts": time.time(),
             "agent": "linux-scouter",
@@ -44018,6 +44117,11 @@ class MeshReporter:
         if _claim == "interrupted":
             self._reconcile_interrupted(cid, _prior)    # reconcile against endpoint state — never re-run blindly
             return
+        late = self._too_late(cmd)
+        if late:
+            self._report_result(cid, False, None, late)
+            self.counts["cmd_err"] = self.counts.get("cmd_err", 0) + 1
+            return
         resp = getattr(self.cache, "responder", None)
         action = (cmd or {}).get("action")
         target = (cmd or {}).get("target")
@@ -44125,6 +44229,9 @@ class MeshReporter:
                 self._cmd_inflight[e["id"]] = {"action": e.get("action"),
                                               "target": e.get("target") if isinstance(e.get("target"), dict) else {},
                                               "ts": e.get("ts")}
+        for e in (data.get("order") or [])[-self.ORDER_KEPT:]:
+            if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and type(e[1]) is int:
+                self._order_seen[e[0]] = e[1]
 
     def _save_cmd_ledger_locked(self):
         """Persist completed outcomes atomically (temp + fsync + os.replace). Holds self._cmd_lock."""
@@ -44138,7 +44245,7 @@ class MeshReporter:
             fd, tmp = tempfile.mkstemp(prefix=".cmdledger-",
                                        dir=os.path.dirname(self._cmd_ledger_file) or ".")
             with os.fdopen(fd, "w") as f:
-                json.dump({"outcomes": out, "inflight": infl}, f)
+                json.dump({"outcomes": out, "inflight": infl, "order": [list(x) for x in self._order_seen.items()]}, f)
                 f.flush()
                 _fsync_file(f.fileno())
             os.replace(tmp, self._cmd_ledger_file)
@@ -44174,7 +44281,7 @@ class MeshReporter:
             led[command_id] = _CMD_RUNNING
             led.move_to_end(command_id)
             while len(led) > MESH_CMD_LEDGER_MAX:
-                led.popitem(last=False)
+                self._cmd_extra.pop(led.popitem(last=False)[0], None)
             return ("go", None)
 
     def _remember_cmd(self, command_id, ok, result, error, extra=None):
@@ -44417,7 +44524,7 @@ class MeshReporter:
             # REMOTE MANAGEMENT relay: drive ONE whitelisted local POST endpoint over loopback (triage,
             # incident status, config). Gated by _accepts_remote(): a mesh a host reports to is its
             # authority (the connection is the consent); the --no-response lock still blocks it.
-            res = self._run_apipost((hunt or {}).get("params") or {})
+            res = self._run_change(hunt)
             self.counts["cmd_ok" if res.get("ok") else "cmd_err"] += 1
             if hid:
                 self._report_hunt_result(hid, res, self.HUNT_ROW_CAP)
@@ -44444,7 +44551,7 @@ class MeshReporter:
         if hid:
             self._report_hunt_result(hid, res, cap)
 
-    def _ask_console(self, method, path, data=None):
+    def _ask_console(self, method, path, data=None, ended=None):
         """(HTTP status, body) of this agent's own console, with the relay's token. Never over the network: a local
         program can fill the console's port, and must not be able to keep the mesh from acting on this host."""
         server = getattr(self.cache, "http_server", None)
@@ -44452,7 +44559,7 @@ class MeshReporter:
             raise OSError("the console isn't ready yet")
         return console_inside(server, method, self.fleet.local_path(path), {
             "Content-Type": "application/json", "X-Scouter-Token": getattr(self.cache, "mesh_write_token", "") or ""},
-            data, most=self.VIEW_MAX_BYTES)
+            data, most=self.VIEW_MAX_BYTES, ended=ended)
 
     def _run_apiget(self, params):
         """Fetch ONE whitelisted read-only GET endpoint from THIS agent's own console, inside the agent,
@@ -44493,8 +44600,9 @@ class MeshReporter:
             return {"ok": False, "error": f"endpoint not permitted for remote management: {base}"}
         body = self.fleet.local(params.get("body"))
         data = json.dumps(body).encode("utf-8") if body is not None else b""
+        ended = threading.Event()
         try:
-            status, raw = self._ask_console("POST", path, data)
+            status, raw = self._ask_console("POST", path, data, ended)
             if not 200 <= status < 300:
                 self._audit_apipost(base, False)
                 why = ""
@@ -44507,6 +44615,11 @@ class MeshReporter:
             out = json.loads(raw.decode("utf-8", "replace")) if raw else {"ok": True}
             self._audit_apipost(base, bool(out.get("ok", True)))
             return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": self.fleet.relay(base, out)}
+        except socket.timeout:
+            self._audit_apipost(base, False)
+            self._unfinished = ended                 # the next change waits for it
+            return {"ok": False, "error": "the host hasn't finished this change after 20 seconds, so it isn't known "
+                                          "whether it was made"}
         except Exception as e:  # noqa: BLE001
             self._audit_apipost(base, False)
             return {"ok": False, "error": f"could not reach local endpoint: {str(e)[:120]}"}

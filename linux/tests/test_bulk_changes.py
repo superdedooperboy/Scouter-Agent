@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
@@ -385,6 +386,54 @@ class AtTheSameTime(Agent):
             cache.get()
             self.assertEqual(self.cases.get(iid)["status"], status)
         self.assertEqual(self.cases.get(iid)["substatus"], "Benign")
+
+    def test_note_survives_overlapping_auto_close(self):
+        cache = self.snapshots()
+        cache.get()
+        iid, = self.cases.data
+        for mid in "AB":
+            self.assertEqual(self.post("/api/triage?id=%s&status=closed&substatus=Benign" % mid)[0], 200)
+        cache.ts = 0
+        store = self.cases
+        written, resume, finished = (threading.Event() for _ in range(3))
+        write, keep, close = store._write, store._keep, store.auto_close_resolved
+
+        def after_write(key, rec, stored):
+            write(key, rec, stored)
+            if key == iid and rec["status"] == "closed" and not written.is_set():
+                written.set()
+                self.assertTrue(resume.wait(5))
+
+        def before_keep(was):
+            resume.set()
+            self.assertTrue(finished.wait(5))
+            return keep(was)
+
+        def closing(check):
+            try:
+                return close(check)
+            finally:
+                finished.set()
+
+        with mock.patch.object(store, "_write", after_write), mock.patch.object(store, "_keep", before_keep), \
+                mock.patch.object(store, "auto_close_resolved", closing), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(cache.get)
+            try:
+                self.assertTrue(written.wait(5))
+                if store.lock.acquire(blocking=False):
+                    store.lock.release()  # The note can enter before auto-close finishes.
+                else:
+                    resume.set()          # Serialized correctly. Let the writer finish.
+                status, reply = self.post("/api/incident-note", {"id": iid, "text": "closing observation", "rid": "r"})
+                self.assertEqual((status, reply["ok"]), (200, True))
+            finally:
+                resume.set()
+            future.result(timeout=5)
+        fresh = agent.IncidentStore(path=store.path)
+        self.addCleanup(fresh.db.close)
+        saved = fresh.get(iid)
+        self.assertEqual(saved["status"], "closed")
+        self.assertEqual([n["text"] for n in saved.get("notes", [])], ["closing observation"])
 
     def test_a_low_signal_alert_does_not_join_a_case_that_was_just_closed(self):
         self.alerts(["low"])
@@ -883,6 +932,82 @@ class AllOrNothing(Agent):
                 with self.subTest(edit=name, problem=problem):
                     st, d = self.post(path, body)
                     self.assertEqual((st, d["ok"], d["error"]), (503, False, problem or "The investigations can't be saved right now."))
+
+
+class TooLong(Agent):
+    """A text over the limit is refused, before anything is changed. It is never cut."""
+    TEXTS = ("x", "é", "\U0001f600", "x\n", "e\u0301")
+
+    def disk(self, iid):
+        again = agent.IncidentStore(path=self.cases.path)
+        try:
+            return again.get(iid)
+        finally:
+            again.db.close()
+
+    def of(self, unit, n):
+        return (unit * n)[:n]
+
+    def refused(self, got, field, n):
+        limit = agent.TEXT_MAX[field]
+        self.assertEqual(got, (400, {"ok": False, "field": field, "limit": limit, "length": n, "error": "The %s is %s characters long. The limit is %s." % (field, format(n, ","), format(limit, ","))}))
+
+    def test_notes_and_titles(self):
+        for unit in self.TEXTS:
+            for field, key in (("note", "text"), ("title", "title")):
+                limit, iid = agent.TEXT_MAX[field], self.case("a")
+                fits, over = self.of(unit, limit), self.of(unit, limit + 1)
+                with self.subTest(field=field, unit=unit):
+                    before = self.cases.get(iid), self.disk(iid)
+                    self.refused(self.post("/api/incident-note", {"id": iid, key: over, "rid": "r"}), field, limit + 1)
+                    self.assertEqual((self.cases.get(iid), self.disk(iid)), before)
+                    self.assertEqual(self.post("/api/incident-note", {"id": iid, key: fits, "rid": "r"})[0], 200)       # the same id is still good
+                    got = self.disk(iid)
+                    self.assertEqual(got["notes"][-1]["text"] if key == "text" else got["title"], fits)
+        many = len(self.cases.data)
+        ask = {"op": "add", "id": "new", "members": [{"id": "z"}], "title": "t" * 121, "rid": "n"}
+        self.refused(self.post("/api/incident-members", ask), "title", 121)
+        self.assertEqual(len(self.cases.data), many)
+        self.assertEqual(self.post("/api/incident-members", dict(ask, title="t" * 120))[1]["incident"]["title"], "t" * 120)
+
+    def test_a_refused_closure_leaves_the_case_and_its_alerts(self):
+        q = lambda path, note: self.post(path + "&status=closed&substatus=Benign&note=" + urllib.parse.quote(note))
+        limit = agent.TEXT_MAX["closing note"]
+        for n, unit in enumerate(self.TEXTS):
+            a, b = self.alerts(["a%d" % n, "b%d" % n])
+            iid = self.case(a, b)
+            fits, over = self.of(unit, limit), self.of(unit, limit + 1)
+            body = {"status": "closed", "substatus": "Benign"}
+            ways = {"bulk": lambda t: self.post(CASES, dict(body, ids=[iid], cascade=True, note=t)), "one": lambda t: q("/api/incidents?cascade=1&id=" + iid, t),
+                    "alert": lambda t: q("/api/triage?id=" + a, t), "alerts": lambda t: self.post(BULK, dict(body, ids=[a, b], note=t))}
+            self.cases._save(force=True)
+            before = self.cases.get(iid), self.disk(iid)
+            for way, send in ways.items():
+                with self.subTest(way=way, unit=unit):
+                    self.refused(send(over), "closing note", limit + 1)
+                    self.assertEqual((self.cases.get(iid), self.disk(iid)), before)
+                    for got in self.saved("closed"):
+                        self.assertFalse(got & {a, b})
+            for way, send in ways.items():
+                with self.subTest(way=way, unit=unit, fits=True):
+                    self.assertEqual(send(fits)[0], 200)
+                    self.assertEqual(self.triage.get(a)["note"], fits)
+                    self.assertEqual(self.history.conn.execute("SELECT triage_note FROM alerts WHERE node_id=?", (a,)).fetchone()[0], fits)
+                    if way in ("bulk", "one"):
+                        self.assertEqual(self.disk(iid)["note"], fits)
+
+    def test_a_vulnerability_note(self):
+        vulns = self.cache.vulns = mock.Mock(set_remediation=mock.Mock(return_value={"ok": True}))
+        self.refused(self.post("/api/vulns?sig=s&status=patched&note=" + "x" * 1001), "vulnerability note", 1001)
+        vulns.set_remediation.assert_not_called()
+        self.assertEqual(self.post("/api/vulns?sig=s&status=patched&note=" + "x" * 1000)[0], 200)
+
+    def test_the_console_has_the_same_limits_and_counts_the_same(self):
+        page = test_console_home.ConsoleHome("test_the_console_opens_on_overview")
+        page.setUpClass()
+        texts = [u * 7 for u in self.TEXTS] + ["", "\U0001f468\u200d\U0001f469\u200d\U0001f467"]
+        out = page.js(page.PRINT + page.limits() + "print_([TEXT_MAX,%s.map(textLen),TEXT_MAX&&tooLong('title','t'.repeat(1234))]);" % json.dumps(texts))
+        self.assertEqual(out, [agent.TEXT_MAX, [len(t) for t in texts], agent.too_long("title", "t" * 1234)["error"]])
 
 
 class Retry(Agent):

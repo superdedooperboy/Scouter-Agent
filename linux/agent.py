@@ -23089,6 +23089,8 @@ PQC_STATUS = ("pq-default", "pq-capable", "pre-standard", "classical", "unknown"
 # code: a pqc-catalog.json next to the agent (written by a later release or a Mesh push) overrides it.
 # `basis` says how each row was established (primary source, secondary report, or checked locally);
 # fact check 2026-12-05, deadlines 2026-12-31, see docs/design/pqc-readiness.md §9.
+# The published dates can't be changed by that file: see pqc_catalog(). `source` on a deadline says whose
+# date it is: "published" (the default), "scouter" (this program's own planning date) or "local" (that file's).
 PQC_CATALOG = {
     "version": "2026-12-31",
     "stacks": [
@@ -23151,9 +23153,13 @@ PQC_CATALOG = {
         # NIST's algorithm transition schedule, csrc.nist.gov/projects/crypto-transitions/timelines, published
         # 2026-12-30. It replaces the dates in IR 8547 and SP 800-131A.
         {"id": "nist-legacy", "date": "2026-12-30", "scope": "NIST standards",
-         "label": "DSA, RSA under 2048 bits and old Diffie-Hellman groups disallowed (NIST)", "basis": "primary"},
+         "label": "Already disallowed when NIST published this schedule: DSA, RSA under 2048 bits, SHA-1 signatures "
+                  "and old Diffie-Hellman groups", "basis": "primary"},
         {"id": "nist-small-curves", "date": "2027-12-31", "scope": "NIST standards",
          "label": "Curves under 384 bits (P-256, Ed25519) disallowed after 2027 (NIST)", "basis": "primary"},
+        {"id": "scouter-curves", "date": "2027-12-31", "scope": "Scouter planning date", "source": "scouter",
+         "label": "Curves that NIST's schedule doesn't list (X25519, brainpool, secp256k1) or that couldn't be read: "
+                  "Scouter plans for them like curves under 384 bits", "basis": "scouter"},
         {"id": "nist-deprecated", "date": "2028-12-31", "scope": "NIST standards",
          "label": "All quantum-vulnerable public-key crypto, RSA and P-384 included, deprecated after 2028 (NIST)",
          "basis": "primary"},
@@ -23165,6 +23171,77 @@ PQC_CATALOG = {
          "label": "High-risk systems and critical infrastructure migrated (EU roadmap)", "basis": "secondary"},
     ],
 }
+# Dates Scouter shipped earlier that have been replaced since. A pqc-catalog.json that still has one is out of date.
+PQC_REPLACED_DATES = {"nist-deprecated": ("2030-12-31",), "nist-disallowed": ("2035-12-31",),
+                      "ncsc-priority": ("2031-12-31",)}
+
+
+def _pqc_date(v):
+    """`v` when it is a real YYYY-MM-DD date, else None."""
+    try:
+        return v if isinstance(v, str) and time.strftime("%Y-%m-%d", time.strptime(v, "%Y-%m-%d")) == v else None
+    except ValueError:
+        return None
+
+
+PQC_LOCAL_TARGETS = 50
+
+
+def pqc_catalog(cat=None):
+    """The catalog in effect: the built-in one, with what `cat` (the contents of pqc-catalog.json) may change.
+    Everything that shows or uses a date reads it from here, so the pages, findings and exports agree.
+
+    stacks     the file's rows, and the built-in rows for every stack it doesn't cover
+    deadlines  every published date as built in. A different date in the file for one of them is a LOCAL target:
+               kept as a row of its own (source "local", `for` names the published one), never in its place.
+               Rows with other ids are local too. A published date that has been replaced since is dropped
+    notes      what in the file was left out or is out of date, in words, for the pages"""
+    if cat is None or cat is PQC_CATALOG:
+        return PQC_CATALOG
+    if isinstance(cat, dict) and cat.get("effective") is True:
+        return cat
+    cat = cat if isinstance(cat, dict) else {}
+    notes, local, skipped = [], [], 0
+    rows = [s for s in cat.get("stacks") or [] if isinstance(s, dict) and isinstance(s.get("stack"), str)
+            and isinstance(s.get("status"), str)
+            and all(s.get(k) is None or pqc_version_key(str(s[k])) for k in ("min", "max"))] \
+        if isinstance(cat.get("stacks"), list) else []
+    have = {s["stack"] for s in rows}
+    rows = rows + [s for s in PQC_CATALOG["stacks"] if s["stack"] not in have]
+    published = {d["id"]: d for d in PQC_CATALOG["deadlines"]}
+    given = cat.get("deadlines") if isinstance(cat.get("deadlines"), list) else []
+    for d in given[:200]:
+        did = d.get("id") if isinstance(d, dict) else None
+        date = _pqc_date(d.get("date")) if isinstance(d, dict) else None
+        if not isinstance(did, str) or not 0 < len(did) <= 100 or not date:
+            skipped += 1
+            continue
+        pub, label = published.get(did), str(d.get("label") or did)[:200]
+        if pub and date == pub["date"]:
+            continue
+        if pub and date in PQC_REPLACED_DATES.get(did, ()):
+            notes.append("pqc-catalog.json has an earlier published date for %s (%s), which has been replaced by %s."
+                         % (did, date, pub["date"]))
+        elif pub:
+            local.append({"id": "local:" + did, "for": did, "date": date, "source": "local", "basis": "local",
+                          "scope": "Set in pqc-catalog.json", "label": "Local target for: " + pub["label"]})
+        else:
+            local.append({"id": "local:" + did, "date": date, "source": "local", "basis": "local",
+                          "scope": "Set in pqc-catalog.json", "label": label})
+    if skipped:
+        notes.append("%d deadlines in pqc-catalog.json were left out (no id, an id over 100 characters, or no valid date)."
+                     % skipped)
+    if len(local) > PQC_LOCAL_TARGETS:
+        notes.append("Scouter uses the first %d local targets in pqc-catalog.json. %d more were left out."
+                     % (PQC_LOCAL_TARGETS, len(local) - PQC_LOCAL_TARGETS))
+    if len(given) > 200:
+        notes.append("Scouter reads the first 200 deadlines in pqc-catalog.json. %d more weren't read." % (len(given) - 200))
+    ver = cat.get("version")
+    if _pqc_date(ver) and ver < PQC_CATALOG["version"]:
+        notes.append("pqc-catalog.json is from %s, older than the catalog this version of Scouter comes with (%s)."
+                     % (ver, PQC_CATALOG["version"]))
+    return dict(cat, version=ver or PQC_CATALOG["version"], stacks=rows, notes=notes,
+                deadlines=[dict(d) for d in PQC_CATALOG["deadlines"]] + local[:PQC_LOCAL_TARGETS], effective=True)
 
 
 def pqc_version_key(v):
@@ -23177,7 +23254,7 @@ def pqc_classify_stack(stack, version, catalog=None):
     row when the stack or version isn't covered. min is inclusive, max exclusive."""
     vk = pqc_version_key(version)
     if vk:
-        for row in (catalog or PQC_CATALOG).get("stacks", []):
+        for row in pqc_catalog(catalog)["stacks"]:
             if row.get("stack") != stack:
                 continue
             lo, hi = row.get("min"), row.get("max")
@@ -23512,12 +23589,16 @@ def pqc_nist_group(name, bits=None, curve=None):
     (certificates, SSH, TLS, IKE):
       legacy         disallowed already: DSA, RSA under 2048 bits, P-192, Diffie-Hellman under 2048 bits and
                      its FIPS 186-type groups (IKE 22, 23 and 24)
-      early-curve    retired first: every elliptic curve but P-384, P-521 and Ed448. NIST lists the ones under
-                     384 bits; curves it never listed for this use (X25519, brainpool) are treated the same
+      early-curve    retired first, the curves under 384 bits that NIST lists: P-224, P-256, Ed25519, K-233,
+                     B-233, K-283, B-283
+      binary-curve   the larger binary curves, K-409, B-409, K-571 and B-571: deprecated already, and
+                     disallowed with everything else
       classical      quantum-vulnerable, retired later: RSA, P-384, P-521, Ed448, larger Diffie-Hellman groups
+      unlisted       an elliptic curve that isn't on NIST's schedule (X25519, X448, brainpool, secp256k1), or a
+                     curve that couldn't be read. NIST says nothing about it; Scouter has a planning date of its own
       pq             ML-KEM, ML-DSA or SLH-DSA, alone or in a hybrid (NIST allows a classical half in one)
       pq-unapproved  post-quantum, but not a NIST standard: NTRU Prime (sntrup761), the Kyber draft
-    None for anything else: never guess."""
+    A signature made with SHA-1 (or MD5) is "legacy" whatever the key. None for anything else: never guess."""
     low = re.sub(r"[_ ]+", "-", ("%s %s" % (name or "", curve or "")).strip().lower())
     if not low or re.fullmatch(r"[\d.]+", low):           # an OID nobody has a name for
         return None
@@ -23525,7 +23606,7 @@ def pqc_nist_group(name, bits=None, curve=None):
         return "pq"
     if re.search(r"kyber|sntrup|ntru", low):
         return "pq-unapproved"
-    if re.search(r"(?:^|-)ds[as]\b", low):
+    if re.search(r"(?:^|-)ds[as]\b", low) or re.search(r"^(?:sha1|md5)-?with|-with-(?:sha-?1|md5)$", low):
         return "legacy"
     if "rsa" in low:
         m = re.search(r"rsa(?:-pss)?-(\d{3,5})\b", low)
@@ -23541,19 +23622,28 @@ def pqc_nist_group(name, bits=None, curve=None):
         return "classical"
     if "ed448" in low:
         return "classical"
+    if "ed25519" in low:
+        return "early-curve"
     if re.search(r"brainpool|\dbp$|secp256k1|25519|448", low):
-        return "early-curve"
-    m = re.search(r"p-?(\d{3})(?!\d)", low)                # P-256, nistp256, ecp256, secp256r1
+        return "unlisted"
+    m = re.search(r"(?:^|-)[kb]-(\d{3})$", low) or re.search(r"sect(\d{3})[kr]\d", low)
+    if m and "sect163r1" not in low:
+        return {"163": "legacy", "233": "early-curve", "283": "early-curve", "409": "binary-curve",
+                "571": "binary-curve"}.get(m.group(1), "unlisted")
+    if low.startswith("sect"):
+        return "unlisted"
+    m = re.search(r"(?:p|prime)-?(\d{3})(?!\d)(?!k\d)", low)      # P-256, nistp256, ecp256, secp256r1, prime256v1
     if m:
-        return {"192": "legacy", "384": "classical", "521": "classical"}.get(m.group(1), "early-curve")
-    if low == "ec" or low.startswith("ec-unknown"):       # P-384 and P-521 would have been recognized
-        return "early-curve"
-    return None
+        return {"192": "legacy", "224": "early-curve", "256": "early-curve", "384": "classical",
+                "521": "classical"}.get(m.group(1), "unlisted")
+    return "unlisted" if re.match(r"ec(?:-|$)", low) else None      # an EC key on a curve nobody has a name for
 
 
 def pqc_nist_status(group, catalog=None, today=None):
-    """What NIST says about a group on a day: {"status"} and, when it is due to change, {"next", "date"}
-    (the last day of the present status). {} for a group that isn't on the schedule."""
+    """What NIST says about NEW use of a group (signing, establishing keys) on a day: {"status"} and, when it is
+    due to change, {"next", "date", "id"} (the last day of the present status, and the deadline's id). Checking
+    an old signature or recomputing an old key stays allowed afterwards ("legacy use"). {} for a group that
+    isn't on the schedule. Always NIST's own dates: a catalog file can't change them."""
     if group in ("pq", "pq-unapproved"):
         return {"status": "approved" if group == "pq" else "not-approved"}
     if group not in PQC_NIST_STEPS:
@@ -23561,21 +23651,36 @@ def pqc_nist_status(group, catalog=None, today=None):
     today = today or time.strftime("%Y-%m-%d")
     status, steps = PQC_NIST_STEPS[group]
     for did, after in steps:
-        date = _pqc_deadline(catalog, did)["date"]
+        date = next(d["date"] for d in PQC_CATALOG["deadlines"] if d["id"] == did)
         if today <= date:
-            return {"status": status, "next": after, "date": date}
+            return {"status": status, "next": after, "date": date, "id": did}
         status = after
     return {"status": status}
 
 
+def pqc_plan(group, catalog=None, today=None):
+    """The deadline to work toward for a group on a day, as _pqc_deadline() gives it: the next change on NIST's
+    schedule, the one that already disallowed it, or Scouter's own date for a curve NIST doesn't list. None for
+    post-quantum methods and anything unknown."""
+    if group == "unlisted":
+        return _pqc_deadline(catalog, "scouter-curves")
+    if group not in PQC_NIST_STEPS:
+        return None
+    steps = PQC_NIST_STEPS[group][1]
+    return _pqc_deadline(catalog, pqc_nist_status(group, catalog, today).get("id")
+                         or (steps[-1][0] if steps else "nist-legacy"))
+
+
 def pqc_cert_schedule(cert, catalog=None, today=None):
-    """Where a certificate's key stands on NIST's schedule. `past_date` is the date it outlives: the end of
-    its curve for an early curve, the start of the deprecation for RSA, P-384 and P-521."""
+    """Where a certificate's key stands. `nist_status` is NIST's own, and None for a curve it doesn't list.
+    `past_date` is the date the certificate outlives (the next change for its key, see pqc_plan) and
+    `past_source` whose date that is: "published", "scouter" or "local"."""
     group = pqc_nist_group(cert.get("key_alg"), cert.get("key_bits"), cert.get("curve"))
-    dl = _pqc_deadline(catalog, PQC_NIST_DEADLINE[group]) if group in PQC_NIST_DEADLINE else None
+    dl = pqc_plan(group, catalog, today)
     past = bool(dl and (cert.get("not_after") or "") > dl["date"])
     return {"nist_group": group, "nist_status": pqc_nist_status(group, catalog, today).get("status"),
-            "past_deprecation": past, "past_date": dl["date"] if past else None}
+            "past_deprecation": past, "past_date": dl["date"] if past else None,
+            "past_source": dl["source"] if past else None}
 
 
 def _pqc_is_loopback(host):
@@ -23586,13 +23691,14 @@ def _pqc_is_loopback(host):
 
 
 def pqc_load_catalog(path):
-    """The shipped catalog, overridden by `path` (pqc-catalog.json) when that file is valid."""
+    """The catalog in effect with `path` (pqc-catalog.json), when that file is there and readable."""
     try:
         with open(path, encoding="utf-8") as f:
             cat = json.load(f)
-        if isinstance(cat, dict) and isinstance(cat.get("stacks"), list):
-            return cat
-    except (OSError, ValueError):
+        if isinstance(cat, dict) and (isinstance(cat.get("stacks"), list) or isinstance(cat.get("deadlines"), list)):
+            cat.pop("effective", None)                     # only pqc_catalog() may say so
+            return pqc_catalog(cat)
+    except (OSError, ValueError, RecursionError):
         pass
     return PQC_CATALOG
 
@@ -23625,8 +23731,17 @@ for _i, _n in enumerate(("SHA2-128s", "SHA2-128f", "SHA2-192s", "SHA2-192f", "SH
     PQC_KEY_OIDS["2.16.840.1.101.3.4.3.%d" % (20 + _i)] = ("SLH-DSA-" + _n, "pq")   # FIPS 205
 PQC_CURVE_OIDS = {"1.2.840.10045.3.1.7": ("P-256", 256), "1.3.132.0.34": ("P-384", 384),
                   "1.3.132.0.35": ("P-521", 521), "1.3.132.0.10": ("secp256k1", 256),
-                  "1.3.132.0.33": ("P-224", 224), "1.2.840.10045.3.1.1": ("P-192", 192)}
-PQC_SIG_OIDS = {"1.2.840.113549.1.1.5": "sha1WithRSAEncryption", "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
+                  "1.3.132.0.33": ("P-224", 224), "1.2.840.10045.3.1.1": ("P-192", 192),
+                  "1.3.132.0.1": ("K-163", 163), "1.3.132.0.15": ("B-163", 163), "1.3.132.0.26": ("K-233", 233),
+                  "1.3.132.0.27": ("B-233", 233), "1.3.132.0.16": ("K-283", 283), "1.3.132.0.17": ("B-283", 283),
+                  "1.3.132.0.36": ("K-409", 409), "1.3.132.0.37": ("B-409", 409), "1.3.132.0.38": ("K-571", 571),
+                  "1.3.132.0.39": ("B-571", 571)}
+for _i, _n in enumerate((160, 192, 224, 256, 320, 384, 512)):                # RFC 5639
+    PQC_CURVE_OIDS["1.3.36.3.3.2.8.1.1.%d" % (2 * _i + 1)] = ("brainpoolP%dr1" % _n, _n)
+    PQC_CURVE_OIDS["1.3.36.3.3.2.8.1.1.%d" % (2 * _i + 2)] = ("brainpoolP%dt1" % _n, _n)
+PQC_SIG_OIDS = {"1.2.840.113549.1.1.4": "md5WithRSAEncryption", "1.2.840.10045.4.1": "ecdsa-with-SHA1",
+                "1.2.840.10040.4.3": "dsa-with-SHA1", "1.3.14.3.2.29": "sha1WithRSAEncryption",
+                "1.2.840.113549.1.1.5": "sha1WithRSAEncryption", "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
                 "1.2.840.113549.1.1.12": "sha384WithRSAEncryption", "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
                 "1.2.840.113549.1.1.10": "RSASSA-PSS", "1.2.840.10045.4.3.2": "ecdsa-with-SHA256",
                 "1.2.840.10045.4.3.3": "ecdsa-with-SHA384", "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
@@ -23635,9 +23750,9 @@ PQC_SIG_OIDS = {"1.2.840.113549.1.1.5": "sha1WithRSAEncryption", "1.2.840.113549
 PQC_NIST_STEPS = {
     "legacy": ("disallowed", ()),
     "early-curve": ("deprecated", (("nist-small-curves", "disallowed"),)),
+    "binary-curve": ("deprecated", (("nist-disallowed", "disallowed"),)),
     "classical": ("acceptable", (("nist-deprecated", "deprecated"), ("nist-disallowed", "disallowed"))),
 }
-PQC_NIST_DEADLINE = {"legacy": "nist-legacy", "early-curve": "nist-small-curves", "classical": "nist-deprecated"}
 PQC_IKE_NUMBERS = {"modp768": 1, "modp1024": 2, "modp1536": 5, "modp1024s160": 22, "modp2048s224": 23,
                    "modp2048s256": 24, "ecp192": 25}
 PQC_LIB_RE = re.compile(r"\b(OpenSSL|LibreSSL|BoringSSL|GnuTLS|NSS|wolfSSL)[ /_]v?(\d+(?:\.\d+){0,3}[a-z]?)")
@@ -23649,6 +23764,8 @@ PQC_SSH_CLASSICAL_DEFAULT = ["curve25519-sha256", "curve25519-sha256@libssh.org"
                              "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256",
                              "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
                              "diffie-hellman-group14-sha256"]
+PQC_SSH_SINCE = {"sntrup761x25519-sha512@openssh.com": (8, 5), "sntrup761x25519-sha512": (9, 9),
+                 "mlkem768x25519-sha256": (9, 9)}        # the OpenSSH release that added each
 PQC_GO_MAGIC = b"\xff Go buildinf:"
 PQC_SCAN_CHUNK = 4 * 1024 * 1024
 PQC_MAX_LISTENERS = 48
@@ -23737,6 +23854,28 @@ def _pqc_san_dns(b, tbs):
     return names
 
 
+PQC_DIGEST_INFO = {"md5": "3020300c06082a864886f70d020505000410", "sha1": "3021300906052b0e03021a05000414",
+                   "sha256": "3031300d060960864801650304020105000420", "sha384": "3041300d060960864801650304020205000430",
+                   "sha512": "3051300d060960864801650304020305000440"}
+
+
+def _pqc_signed_by_rsa(data, sig, sig_name, n, e):
+    """True if this RSA key made the PKCS #1 v1.5 signature `sig` over `data`, False if another key did, None if that
+    can't be told."""
+    m, size = re.match(r"(?i)(md5|sha1|sha256|sha384|sha512)WithRSA", sig_name or ""), (n.bit_length() + 7) // 8
+    if not m or not 64 <= size <= 2048 or not 1 < e < 1 << 64 or len(sig) != size:
+        return None
+    try:
+        digest = hashlib.new(m.group(1).lower(), data, usedforsecurity=False).digest()
+    except (ValueError, TypeError):                          # a build without MD5 or SHA-1
+        return None
+    made = pow(int.from_bytes(sig, "big"), e, n).to_bytes(size, "big")
+    end = b"\0" + bytes.fromhex(PQC_DIGEST_INFO[m.group(1).lower()]) + digest
+    if made == b"\0\1" + b"\xff" * (size - 2 - len(end)) + end:
+        return True
+    return None if made.startswith(b"\0\1" + b"\xff" * 8) else False       # our key's padding, but not what we expected in it
+
+
 def pqc_cert_summary(der):
     """Public facts about one X.509 certificate (DER): key algorithm and size, signature algorithm,
     validity, subject/issuer names, SHA-256 fingerprint, and its quantum status. Raises ValueError on
@@ -23766,15 +23905,16 @@ def pqc_cert_summary(der):
     except (IndexError, ValueError, struct.error) as e:
         raise ValueError("unparseable certificate: %s" % e)
     name, status = PQC_KEY_OIDS.get(key_oid, (key_oid, "unknown"))
-    bits, curve = None, None
+    bits, curve, rsa = None, None, None
     try:
         if name in ("RSA", "RSA-PSS"):
             bs, be = spki_kids[1][1] + 1, spki_kids[1][2]          # skip the unused-bits byte
             _t, ks, ke = _pqc_der(b, bs)
-            n_t, n_s, n_e = _pqc_der_children(b, ks, min(ke, be))[0]
-            bits = int.from_bytes(b[n_s:n_e], "big").bit_length()
+            nums = [int.from_bytes(b[x[1]:x[2]], "big") for x in _pqc_der_children(b, ks, min(ke, be))[:2]]
+            bits, rsa = nums[0].bit_length(), nums
         elif name == "EC" and len(alg) > 1 and alg[1][0] == 0x06:
-            curve, bits = PQC_CURVE_OIDS.get(_pqc_oid(b[alg[1][1]:alg[1][2]]), (None, None))
+            curve = _pqc_oid(b[alg[1][1]:alg[1][2]])
+            curve, bits = PQC_CURVE_OIDS.get(curve, (curve, None))      # an unknown curve keeps its identifier
         elif name in ("Ed25519", "X25519"):
             bits = 256
         elif name in ("Ed448", "X448"):
@@ -23784,9 +23924,28 @@ def pqc_cert_summary(der):
     subj, iss = _pqc_name(b, subject[1], subject[2]), _pqc_name(b, issuer[1], issuer[2])
     not_after = _pqc_der_time(times[1][0], b[times[1][1]:times[1][2]]) if len(times) > 1 else None
     sig_name = PQC_SIG_OIDS.get(sig_oid) or PQC_KEY_OIDS.get(sig_oid, (sig_oid,))[0]
+    sig_hash = "SHA-1" if re.search(r"(?i)sha1", sig_name) else "MD5" if "md5" in sig_name else None
+    if sig_name == "RSASSA-PSS":                     # the hash is a parameter; left out, it is SHA-1 (RFC 4055)
+        try:
+            prm = [k for k in (_pqc_der_children(b, sig_kids[1][1], sig_kids[1][2]) if len(sig_kids) > 1 else [])
+                   if k[0] == 0xA0]
+            oid = None
+            if prm:
+                seq = _pqc_der_children(b, prm[0][1], prm[0][2])[0]
+                kid = _pqc_der_children(b, seq[1], seq[2])[0]
+                oid = _pqc_oid(b[kid[1]:kid[2]])
+            sig_hash = "SHA-1" if oid in (None, "1.3.14.3.2.26") else None
+        except (IndexError, ValueError):
+            sig_hash = None
+    # The same name as issuer and subject doesn't yet mean that a certificate signed itself: a CA that changes its key can
+    # issue one to its own name (RFC 5280, 3.2). An RSA signature can be checked here; for others it stays open (None).
+    self_issued = b[subject[1]:subject[2]] == b[issuer[1]:issuer[2]]
+    self_signed = None if self_issued else False
+    if self_issued and name == "RSA" and len(rsa or []) == 2 and b[top[2][1]:top[2][1] + 1] == b"\0":
+        self_signed = _pqc_signed_by_rsa(b[s:top[0][2]], b[top[2][1] + 1:top[2][2]], sig_name, *rsa)
     out = {"subject": subj.get("cn") or subj.get("o") or "", "issuer": iss.get("cn") or iss.get("o") or "",
-           "self_signed": b[subject[1]:subject[2]] == b[issuer[1]:issuer[2]],
-           "key_alg": name, "key_bits": bits, "curve": curve, "sig_alg": sig_name,
+           "self_issued": self_issued, "self_signed": self_signed,
+           "key_alg": name, "key_bits": bits, "curve": curve, "sig_alg": sig_name, "sig_hash": sig_hash,
            "not_before": _pqc_der_time(times[0][0], b[times[0][1]:times[0][2]]) if times else None,
            "not_after": not_after, "quantum": status,
            "weak": bool(name in ("RSA", "RSA-PSS", "DSA") and bits and bits < 2048),
@@ -24274,20 +24433,41 @@ def pqc_ssh_version(text):
     return {"openssh": m.group(1) if m else None, "lib_stack": stack, "lib_version": ver}
 
 
-def pqc_ssh_default_kex(openssh_version):
-    """The post-quantum part of OpenSSH's default KexAlgorithms for a version, followed by the
-    classical defaults, in order of preference: 9.9 added ML-KEM after NTRU Prime, 10.0 put it first, and
-    10.7 prefers the larger classical curves."""
-    vk = pqc_version_key(openssh_version)
-    pq = []
-    if vk and vk >= (9, 0):
-        pq = ["sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"]
-    if vk and vk >= (9, 9):
-        pq.insert(0 if vk >= (10, 0) else len(pq), "mlkem768x25519-sha256")
-    classical = list(PQC_SSH_CLASSICAL_DEFAULT)
-    if vk and vk >= (10, 7):
-        classical.sort(key=lambda k: k not in ("ecdh-sha2-nistp384", "ecdh-sha2-nistp521"))
-    return pq + classical
+def pqc_ssh_default_kex(openssh_version, side="client", supported=None):
+    """OpenSSH's default KexAlgorithms for a version, in order of preference, with the exact names that
+    version has (KEX_CLIENT and KEX_SERVER in its myproposal.h):
+      8.9   the first NTRU Prime name, sntrup761x25519-sha512@openssh.com, after the elliptic curves
+      9.0   that name first. It is the only post-quantum one up to 9.8
+      9.9   adds sntrup761x25519-sha512 in front of it, and ML-KEM after both
+      10.0  ML-KEM first. The server's list no longer has finite-field Diffie-Hellman; the client's does
+      10.7  prefers the larger classical curves
+    `supported`, the names the same program gives for `ssh -Q kex`, drops what the build leaves out, as ssh does."""
+    vk = pqc_version_key(openssh_version) or (0,)
+    old, new, mlkem = "sntrup761x25519-sha512@openssh.com", "sntrup761x25519-sha512", "mlkem768x25519-sha256"
+    curves = [k for k in PQC_SSH_CLASSICAL_DEFAULT if not k.startswith("diffie-")]
+    finite = [k for k in PQC_SSH_CLASSICAL_DEFAULT if k.startswith("diffie-")]
+    if vk >= (10, 7):
+        curves.sort(key=lambda k: k not in ("ecdh-sha2-nistp384", "ecdh-sha2-nistp521"))
+    if vk >= (10, 0):
+        out = [mlkem, new, old] + curves + ([] if side == "server" else finite)
+    elif vk >= (9, 9):
+        out = [new, old, mlkem] + curves + finite
+    elif vk >= (9, 0):
+        out = [old] + curves + finite
+    elif vk >= (8, 9):
+        out = curves + [old] + finite
+    else:
+        out = curves + finite
+    return [k for k in out if k in supported] if supported else out
+
+
+def pqc_ssh_absent(name, version, supported=None):
+    """True when an OpenSSH program can't have this key exchange: it isn't in the program's own `ssh -Q kex`
+    list, or, without that list, the version is older than the method."""
+    if supported:
+        return name not in supported
+    since, vk = PQC_SSH_SINCE.get(name), pqc_version_key(version)
+    return bool(since and vk and vk < since)
 
 
 def _pqc_glob_match(pattern, name):
@@ -24446,10 +24626,11 @@ def _pqc_ssh_join_scope(outer, inner):
     return "%s → %s" % (outer, inner)
 
 
-def pqc_ssh_effective(lines, default, client=True, meta=None):
+def pqc_ssh_effective(lines, default, client=True, meta=None, supported=None):
     """From config lines: the effective global KexAlgorithms, where it came from, and per-Host/Match
     overrides (each with its own verdict). Client lists are judged by preference order, server lists
-    by what they offer (the client's preference decides the outcome)."""
+    by what they offer (the client's preference decides the outcome). `supported` is the same program's
+    `ssh -Q kex`: ssh refuses to start with a config that names a key exchange it doesn't have."""
     judge = pqc_ssh_client_verdict if client else pqc_ssh_verdict
     # `outer` is the condition of the Include that holds the current lines: ssh applies an included file
     # only when the block holding the Include matches, so a "Host *" inside it is conditional too.
@@ -24467,6 +24648,11 @@ def pqc_ssh_effective(lines, default, client=True, meta=None):
             continue
         cond = _pqc_ssh_join_scope(outer, scope)
         if key == "kexalgorithms":
+            lacks = [x for x in pqc_apply_kex(val.lstrip("+^"), []) if x not in supported] \
+                if supported and client and not val.startswith("-") else []
+            if lacks and not (meta or {}).get("invalid"):
+                meta = dict(meta or {}, invalid="%s line %d names %s, which this ssh doesn't have, so ssh refuses to run"
+                                                % (os.path.basename(path), n, ", ".join(lacks[:3])[:120]))
             if _pqc_ssh_global(cond):
                 if glob_val is None:
                     glob_val, glob_src = val, "%s:%d" % (path, n)
@@ -24540,13 +24726,13 @@ def _pqc_merge_counts(dst, src):
         dst[k] = dst.get(k, 0) + v
 
 
-def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
+def pqc_ssh_client_policy(homes, default, etc="/etc/ssh", supported=None):
     """The SSH CLIENT policy, read from the config files now: {"client": the system policy,
     "client_users": per-user policies, "client_config_mtime": {home: newest mtime}}. `default` is the
     OpenSSH version's default KexAlgorithms, so a different ssh binary gets its own reading."""
     sysmeta = {}
     system = pqc_ssh_config_lines(os.path.join(etc, "ssh_config"), etc, meta=sysmeta, conf="system")
-    out = {"client": dict(pqc_ssh_effective(system, default, meta=sysmeta), scope="system")}
+    out = {"client": dict(pqc_ssh_effective(system, default, meta=sysmeta, supported=supported), scope="system")}
     users, mtimes = [], {}
     fps = {"system": pqc_ssh_fp(sysmeta.get("files") or [])}
     for home in homes or []:
@@ -24570,7 +24756,7 @@ def pqc_ssh_client_policy(homes, default, etc="/etc/ssh"):
             both = {"incomplete": (umeta.get("incomplete") or []) + (sysmeta.get("incomplete") or []),
                     "mtime": max(int(umeta.get("mtime") or 0), int(sysmeta.get("mtime") or 0)),
                     "invalid": sysmeta.get("invalid")}
-            eff = pqc_ssh_effective(ulines + system, default, meta=both)
+            eff = pqc_ssh_effective(ulines + system, default, meta=both, supported=supported)
             if eff.get("configured") is not None or eff.get("overrides") or umeta.get("incomplete"):
                 users.append(dict(eff, home=home))
     # NOT capped: verdicts need every user's policy. pqc_ssh_display() caps what is stored and shown.
@@ -24672,21 +24858,26 @@ def pqc_ssh_binary_version(path, cache=None, cap=32 * 1024 * 1024):
     return ver
 
 
-def pqc_ssh_inv_for_exe(ssh_inv, exe_version, policy_fn):
+def pqc_ssh_inv_for_exe(ssh_inv, exe_version, policy_fn, exe=None):
     """The SSH inventory as the binary that made a connection sees it. The inventory's version is the
     `ssh` on the agent's PATH; another ssh (Homebrew, a vendored one) has its own defaults, so its policy
-    is read again with them (`policy_fn(default)` -> pqc_ssh_client_policy). An unreadable version is a
-    doubt the verdict carries."""
+    is read again with them (`policy_fn(default)` -> pqc_ssh_client_policy). Only the `ssh` on the PATH was
+    asked what it supports (`ssh -Q kex`): that answer never stands for another program, even of the same
+    version, and without one a post-quantum default isn't "verified". An unreadable version is a doubt the
+    verdict carries."""
     if not ssh_inv:
         return ssh_inv
     cur = (ssh_inv.get("version") or {}).get("openssh")
     if not exe_version:
         return dict(ssh_inv, binary_doubt="the OpenSSH version of the ssh program that made this connection "
                                           "couldn't be read, so its defaults are unknown")
-    default = pqc_ssh_default_kex(exe_version)
-    if default == pqc_ssh_default_kex(cur):
+    if "program" in ssh_inv:
+        if _pqc_same_exe(exe, ssh_inv.get("program")) and exe_version == cur:
+            return ssh_inv
+    elif pqc_ssh_default_kex(exe_version) == pqc_ssh_default_kex(cur):
         return ssh_inv
-    out = dict(ssh_inv, version=dict(ssh_inv.get("version") or {}, openssh=exe_version))
+    default = pqc_ssh_default_kex(exe_version)
+    out = dict(ssh_inv, version=dict(ssh_inv.get("version") or {}, openssh=exe_version), supported_kex=None)
     out.update(policy_fn(default))
     return out
 
@@ -24703,10 +24894,25 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh", display=Tr
     if not ver["openssh"]:
         inv["note"] = "OpenSSH client not found"
         return inv
-    default = pqc_ssh_default_kex(ver["openssh"])
     rc, out, _ = run_cmd(["ssh", "-Q", "kex"], timeout=6)
-    inv["supported_pq"] = [k for k in out.split() if k in PQC_SSH_KEX] if rc == 0 else []
-    inv.update(pqc_ssh_client_policy(homes, default, etc))
+    has = [k for k in (out or "").split() if re.fullmatch(r"[A-Za-z0-9@._-]{3,80}", k)][:80] if rc == 0 else []
+    has = has if any(k in has for k in PQC_SSH_CLASSICAL_DEFAULT) else []      # anything else isn't such a list
+    inv["program"] = shutil.which("ssh")
+    inv["supported_kex"] = has or None
+    inv["supported_pq"] = [k for k in has if k in PQC_SSH_KEX]
+    full = pqc_ssh_default_kex(ver["openssh"])
+    default = pqc_ssh_default_kex(ver["openssh"], supported=has)
+    odd = []
+    if len(default) < len(full):
+        odd.append("this build leaves out %s" % ", ".join(k for k in full if k not in default))
+    extra = [k for k in has if pqc_ssh_absent(k, ver["openssh"])]
+    if extra:
+        odd.append("this build has %s, which OpenSSH %s doesn't, so its defaults may differ too"
+                   % (", ".join(extra), ver["openssh"]))
+    if odd:
+        inv["build_note"] = "; ".join(odd)
+    inv["patched"] = bool(extra)
+    inv.update(pqc_ssh_client_policy(homes, default, etc, has or None))
     keys = {"authorized_keys": {}, "known_hosts": {}, "user_keys": {}, "host_keys": {}}
     for home in homes or []:
         for name, bucket in (("authorized_keys", "authorized_keys"), ("authorized_keys2", "authorized_keys"),
@@ -24728,8 +24934,15 @@ def pqc_ssh_inventory(homes, run_cmd=None, euid=None, etc="/etc/ssh", display=Tr
                     srv = dict(pqc_ssh_verdict(eff), kex=eff[:40], source="sshd -T", confidence="high")
     if srv is None and pqc_path_state(os.path.join(etc, "sshd_config")) != "absent":
         smeta = {}
+        default = pqc_ssh_default_kex(ver["openssh"], "server")
+        lacks = [k for k in default if has and k not in has]
+        default = [k for k in default if k not in lacks]
         eff = pqc_ssh_effective(pqc_ssh_config_lines(os.path.join(etc, "sshd_config"), etc, meta=smeta,
                                                      conf="server"), default, client=False, meta=smeta)
+        if lacks and (eff.get("configured") or "+")[:1] in "+-^":         # the defaults are part of the answer
+            # asked of ssh, not of sshd: most likely the same build, but not certainly
+            eff["incomplete"] = (eff.get("incomplete") or []) + [
+                "this host's ssh doesn't have %s, so its server is taken not to either" % ", ".join(lacks)]
         srv = dict(eff, confidence="low" if eff.get("incomplete") else "medium")
     inv["server"] = srv
     return pqc_ssh_display(inv) if display else inv
@@ -24985,7 +25198,8 @@ def pqc_inventory_summary(inv):
             "listeners": tally(inv.get("listeners"), "verdict"), "vpn": tally(inv.get("vpn")),
             "certificates": {"total": len(certs),
                              "quantum_vulnerable": sum(1 for c in certs if c.get("quantum") == "vulnerable"),
-                             "valid_past_nist_date": sum(1 for c in certs if c.get("past_deprecation"))},
+                             "valid_past_nist_date": sum(1 for c in certs if c.get("past_deprecation")
+                                                         and c.get("nist_status"))},
             "ssh_client": ((inv.get("ssh") or {}).get("client") or {}).get("verdict"),
             "ssh_server": ((inv.get("ssh") or {}).get("server") or {}).get("verdict"),
             "safe": len(inv.get("safe") or []), "errors": len(inv.get("errors") or [])}
@@ -25310,7 +25524,23 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
         return res
     ssh_inv = ssh_inv or {}
     out = dict(res)
-    default = pqc_ssh_default_kex(((ssh_inv.get("version") or {}).get("openssh")) or "")
+    ver = ((ssh_inv.get("version") or {}).get("openssh")) or ""
+    has = ssh_inv.get("supported_kex")
+    default = pqc_ssh_default_kex(ver, supported=has)
+    if "supported_kex" in ssh_inv and not has:
+        out["pq_doubt"] = ("which key exchanges the ssh program that made this connection was built with couldn't "
+                           "be checked")
+    elif ssh_inv.get("patched"):
+        out["pq_doubt"] = ssh_inv.get("build_note")
+
+    def real(kex, doubts):
+        """`kex` without what this ssh program can't have."""
+        gone = [k for k in kex or [] if k in PQC_SSH_KEX and pqc_ssh_absent(k, ver, has)]
+        if gone:
+            why = "its settings name %s, which this ssh (OpenSSH %s) doesn't have" % (", ".join(gone), ver or "?")
+            if why not in doubts:
+                doubts.append(why)
+        return [k for k in kex or [] if k not in gone]
     eff, via = ssh_inv.get("client") or {}, "system ssh config"
     users = ssh_inv.get("client_users") or []
     doubts = []
@@ -25342,7 +25572,7 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
     if cl["kex"] and bin_new and cl["kex"][:1] in "+-^":      # a plain list doesn't use the defaults
         cl["doubts"].append(bin_why)
     if cl["kex"]:
-        kex = pqc_apply_kex(cl["kex"], default)
+        kex = real(pqc_apply_kex(cl["kex"], default), cl["doubts"])
         v = pqc_ssh_client_verdict(kex)
         out.update(kex=kex[:40], status="pq-default" if v.get("verdict") == "pq" else v.get("verdict"),
                    via="ssh -o KexAlgorithms on the command line",
@@ -25374,20 +25604,23 @@ def pqc_ssh_client_refine(res, ssh_inv, user=None, cmdline=None, home_of=None, s
                       "this connection started, so the policy it used can't be established")
     if bin_new:
         doubts.append(bin_why)
-    gv = eff.get("verdict")
     kex_now = list(eff.get("kex") or out.get("kex") or [])
+    kept = real(kex_now, doubts)
+    gv = eff.get("verdict") if kept == kex_now else pqc_ssh_client_verdict(kept)["verdict"]
+    kex_now = kept
     live = [o for o in eff.get("overrides") or [] if not o.get("shadowed")]
     # each Host / Match block that could apply, with its own ordered list: pqc_outcome judges every one
     # against the server, so a block only costs 'verified' when it would negotiate something else
-    alts = [{"scope": o.get("scope"), "kex": list(o["kex"])} for o in live
-            if isinstance(o.get("kex"), list) and list(o["kex"]) != kex_now]
+    alts = [{"scope": o.get("scope"), "kex": real(o["kex"], doubts)} for o in live
+            if isinstance(o.get("kex"), list)]
+    alts = [a for a in alts if a["kex"] != kex_now]
     if any(not isinstance(o.get("kex"), list) and o.get("verdict") != gv for o in live):
         doubts.append("a Host or Match block sets a different key exchange for some hosts")
     if alts:
         out["alternatives"] = alts[:40]
     else:
         out.pop("alternatives", None)
-    out.update(kex=eff.get("kex") or out.get("kex") or [],
+    out.update(kex=kex_now,
                status="pq-default" if gv == "pq" else (gv or out.get("status") or "unknown"),
                via="%s (%s)" % (via, eff.get("source") or "default"),
                confidence="high" if not doubts else ("low" if custom else "medium"))
@@ -25552,6 +25785,8 @@ def pqc_outcome(dest, server, client):
                     "note": "the client's and the server's key exchange lists have nothing in common, so this "
                             "connection could not have used them as configured%s" % why}
         if neg in PQC_SSH_KEX:
+            if client.get("pq_doubt"):
+                conf, why = "expected", why + "; " + client["pq_doubt"]
             return {"outcome": "protected", "confidence": conf, "negotiated": neg,
                     "note": "negotiates %s%s" % (neg, why)}
         return {"outcome": "harvestable", "confidence": conf, "negotiated": neg,
@@ -25711,19 +25946,37 @@ PQC_DOWNGRADE_EXPLAIN = ("A configuration change removed post-quantum key exchan
 
 
 def _pqc_deadline(catalog, did):
-    """A deadline by id. A catalog file that doesn't have it, or has it without a date, gets the built-in one."""
-    for cat in (catalog, PQC_CATALOG):
-        for d in (cat or {}).get("deadlines") or []:
-            if isinstance(d, dict) and d.get("id") == did and re.fullmatch(r"\d{4}-\d\d-\d\d", str(d.get("date"))):
-                return {"id": did, "date": d["date"], "label": d.get("label")}
-    return None
+    """The deadline to work toward, by id: {id, date, label, source}. A local target brings it forward when it
+    is earlier than the published date; `published` then has that one. A later target hides nothing."""
+    rows = pqc_catalog(catalog)["deadlines"]
+    pub = next((d for d in rows if d["id"] == did), None)
+    if pub is None:
+        return None
+    own = min((d for d in rows if d.get("for") == did and d["date"] < pub["date"]), key=lambda d: d["date"], default=None)
+    d = own or pub
+    out = {"id": did, "date": d["date"], "label": d["label"], "source": d.get("source") or "published"}
+    if own:
+        out["published"] = pub["date"]
+    return out
 
 
-def _pqc_kex_deadline(*names):
-    """The NIST date for a classical key exchange: the earliest among the algorithms named, or the one that
-    covers all of them when none is known."""
+def _pqc_kex_deadline(catalog, today, *names):
+    """The id of the deadline for a classical key exchange: the earliest among the algorithms named, or the one
+    that covers all of them when none is known."""
     groups = [pqc_nist_group(n) for n in names]
-    return PQC_NIST_DEADLINE[next((g for g in ("legacy", "early-curve") if g in groups), "classical")]
+    return pqc_plan(next((g for g in ("legacy", "early-curve", "unlisted") if g in groups), "classical"),
+                    catalog, today)["id"]
+
+
+def pqc_classical_until(today=None):
+    """What NIST allows of a new RSA, P-384 or larger Diffie-Hellman key on a day, in words that follow "which",
+    or None once it allows none."""
+    st = pqc_nist_status("classical", None, today)
+    if st["status"] == "acceptable":
+        return "NIST accepts through %s" % st["date"][:4]
+    if st["status"] == "deprecated":
+        return "NIST has deprecated and still allows through %s" % st["date"][:4]
+    return None
 
 
 def _pqc_finding(key, severity, area, title, detail, remediation, deadline=None, catalog=None, **evidence):
@@ -25758,7 +26011,12 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
     inv = inv or {}
     rows = list((exposure or {}).get("rows") or [])
     out = []
-    cat = catalog
+    cat = pqc_catalog(catalog)
+    today = today or time.strftime("%Y-%m-%d")
+    until = pqc_classical_until(today)
+
+    def kex_deadline(*names):
+        return _pqc_kex_deadline(cat, today, *names)
 
     # 1) the host's own listeners
     for r in (inv.get("listeners") or [])[:PQC_MAX_LISTENERS]:
@@ -25775,7 +26033,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                 "listener:%s:%s" % (svc, port), "medium", "listener",
                 "%s on port %s is reachable off-host with classical-only key exchange" % (svc.upper(), port),
                 "%s (%s). %s" % (procs, ", ".join(r.get("addresses") or []), r.get("note") or ""),
-                fix, _pqc_kex_deadline(r.get("group")), cat, port=port, service=svc, processes=r.get("processes") or []))
+                fix, kex_deadline(r.get("group")), cat, port=port, service=svc, processes=r.get("processes") or []))
         elif v == "pre-standard":
             out.append(_pqc_finding(
                 "listener-kyber:%s" % port, "low", "listener",
@@ -25817,7 +26075,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
         out.append(_pqc_finding(
             "ssh-client", sev, "ssh", title,
             "%s (set by %s).%s" % (cli.get("note") or "", cli.get("source") or "the built-in default", extra),
-            fix, _pqc_kex_deadline((cli.get("kex") or [None])[0]), cat, source=cli.get("source"),
+            fix, kex_deadline((cli.get("kex") or [None])[0]), cat, source=cli.get("source"),
             preferred=(cli.get("kex") or [None])[0]))
     for u in users[:PQC_FINDING_CAP]:
         if u.get("verdict") in ("classical-preferred", "classical") and cli.get("verdict") not in (
@@ -25827,7 +26085,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                 "SSH config in %s prefers classical key exchange" % u.get("home"),
                 "%s (set by %s)." % (u.get("note") or "", u.get("source") or "?"),
                 "Put mlkem768x25519-sha256 first in that KexAlgorithms line.",
-                _pqc_kex_deadline((u.get("kex") or [None])[0]), cat, source=u.get("source")))
+                kex_deadline((u.get("kex") or [None])[0]), cat, source=u.get("source")))
 
     # 3) outbound SSH sessions that negotiate classical key exchange
     for e in [e for e in ssh_rows if e.get("outcome") == "harvestable"][:PQC_FINDING_CAP]:
@@ -25838,7 +26096,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
             "%s → %s:%s, %s." % (e.get("process"), e.get("dest"), e.get("port"), e.get("note")),
             "Fix the SSH client's preference order (see the SSH client finding)." if client_side else
             "Ask the server's owner to upgrade OpenSSH to 10.0+ (or 9.9+ with mlkem768x25519-sha256 enabled).",
-            _pqc_kex_deadline(e.get("negotiated")), cat, dest=e.get("dest"), port=e.get("port"),
+            kex_deadline(e.get("negotiated")), cat, dest=e.get("dest"), port=e.get("port"),
             process=e.get("process")))
 
     # 4) VPN tunnels
@@ -25852,7 +26110,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                 "%s. Without one, recorded tunnel traffic falls to anyone who can break Curve25519." % v.get("note", ""),
                 "Add a PresharedKey to every peer (generate it with `wg genpsk` and share it out of band). It mixes "
                 "a symmetric secret into the handshake, which a quantum computer can't recover.",
-                _pqc_kex_deadline("X25519"), cat, path=v.get("path")))
+                kex_deadline("X25519"), cat, path=v.get("path")))
         elif st == "classical":
             out.append(_pqc_finding(
                 "vpn:%s:%s" % (kind, name), "medium", "vpn",
@@ -25861,7 +26119,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                 v.get("note") or "", "Add an ML-KEM additional key exchange (RFC 9370; strongSwan 6.0+ "
                 "`ke1_mlkem768`) or move the tunnel to a post-quantum-capable VPN." if kind == "ipsec" else
                 "Move the tunnel to a VPN with post-quantum key exchange, or upgrade its crypto library.",
-                _pqc_kex_deadline(*[g for g in v.get("groups") or [] if g not in (v.get("legacy_groups") or [])]),
+                kex_deadline(*[g for g in v.get("groups") or [] if g not in (v.get("legacy_groups") or [])]),
                 cat, path=v.get("path")))
         elif st == "pre-standard":
             out.append(_pqc_finding(
@@ -25876,7 +26134,8 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                     "%s (IKE group %d)" % (g, PQC_IKE_NUMBERS[g]) if g in PQC_IKE_NUMBERS else g
                     for g in v["legacy_groups"]),
                 "Remove them from the proposals on both ends. Use ML-KEM with ecp384 (`ecp384-ke1_mlkem768`, strongSwan "
-                "6.0+), or ecp384 or modp3072 and larger until both ends support it.",
+                "6.0+)" + (", or until both ends support it, ecp384 or modp3072 and larger, which %s." % until
+                           if until else "."),
                 "nist-legacy", cat, path=v.get("path"), groups=v["legacy_groups"]))
 
     # 5) client crypto stacks: classical and used for external traffic (low) vs. installed but unused (info)
@@ -25900,7 +26159,7 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                                                     ", ".join(sorted({d.get("dest") for d in g["dests"]})[:4])),
             "Update the program (or the TLS library it bundles) to a version with ML-KEM: OpenSSL 3.5+, "
             "BoringSSL/Chromium 131+, Go 1.24+, GnuTLS 3.8.8+.",
-            "omb-key-establishment" if kyber else _pqc_kex_deadline(), cat,
+            "omb-key-establishment" if kyber else kex_deadline(), cat,
             client=k, destinations=len(g["dests"])))
     unused = []
     for r in (inv.get("libraries") or []) + (inv.get("runtimes") or []):
@@ -25944,49 +26203,81 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
                 "Enable TLS 1.3 on the server.", "omb-tls13", cat, dest=key[0], port=key[1]))
 
     # 7) certificates whose key NIST has withdrawn, or withdraws before they expire
-    today, soon, shown = today or time.strftime("%Y-%m-%d"), [], 0
-    until = _pqc_deadline(cat, "nist-deprecated")["date"][:4]
-    interim = ("Use a P-384 or RSA 3072-bit key, which NIST accepts through %s, and plan an ML-DSA (or hybrid) "
-               "replacement once your CA offers one." % until)
+    soon, sha1, shown = [], [], 0
+    newcert = ("Use a P-384 or RSA 3072-bit key, which %s, and plan an ML-DSA (or hybrid) replacement once your CA "
+               "offers one." % until) if until else (
+        "Use an ML-DSA key. NIST no longer allows new signatures with RSA or elliptic curves.")
     for c in inv.get("certificates") or []:
-        sch = pqc_cert_schedule(c, cat, today)
-        group, not_after = sch["nist_group"], c.get("not_after") or ""
-        if group not in PQC_NIST_DEADLINE or not_after < today:
+        not_after = c.get("not_after") or ""
+        if not_after < today:
             continue
         label = c.get("label") or c.get("subject") or "certificate"
+        if c.get("sig_hash") in ("SHA-1", "MD5") and not c.get("self_signed"):    # nobody checks a root's own
+            unsure = bool(c.get("self_issued")) and c.get("self_signed") is None
+            sha1.append((c.get("exposed") and not unsure, "%s (%s, issued by %s, expires %s)" % (
+                label, c["sig_hash"], "the same name, and maybe by itself" if unsure else c.get("issuer") or "?", not_after), unsure))
+        sch = pqc_cert_schedule(c, cat, today)
+        group, status, dl = sch["nist_group"], sch["nist_status"], pqc_plan(sch["nist_group"], cat, today)
+        if not dl:
+            continue
         kind = "%s%s" % (c.get("curve") or c.get("key_alg") or "?",
                          " %s" % c["key_bits"] if c.get("key_bits") and not c.get("curve") else "")
-        if group == "early-curve" and not sch["past_deprecation"]:
-            soon.append("%s (%s, expires %s)" % (label, kind, not_after))
+        mine = {"local": " %s is this host's own target." % dl["date"],
+                "scouter": " %s That date is Scouter's own, for planning." % (
+                    "NIST's schedule doesn't list this curve." if c.get("curve") or c.get("key_alg") != "EC" else
+                    "The curve couldn't be read, so its place on NIST's schedule isn't known.")
+                }.get(dl["source"], "")
+        past = sch["past_deprecation"]
+        if status != "disallowed" and not past:
+            if status != "acceptable":                       # an acceptable key that expires in time needs nothing
+                soon.append((dl["date"], dl["id"], "%s (%s, expires %s)" % (label, kind, not_after)))
             continue
-        if (group == "classical" and not sch["past_deprecation"]) or shown >= PQC_FINDING_CAP:
+        if shown >= PQC_FINDING_CAP:
             continue
         shown += 1
-        detail = "Expires %s; %s." % (not_after, c.get("source") or "on this host")
-        if group == "legacy":
+        detail, year = "Expires %s; %s." % (not_after, c.get("source") or "on this host"), dl["date"][:4]
+        if status == "disallowed":
             sev, title = "medium", "Certificate %s (%s) has a key that NIST disallows" % (label, kind)
-            fix = "Reissue it now. " + interim
-        elif group == "early-curve":
-            year = sch["past_date"][:4]
+            detail += " NIST disallows new signatures with this key type. Old ones may still be checked."
+            fix = "Reissue it now. " + newcert
+        elif status == "deprecated" or group == "unlisted":
             sev = "medium" if c.get("exposed") else "low"
             title = "Certificate %s (%s) is valid past %s" % (label, kind, year)
-            detail += " NIST has deprecated this key type, and disallows new signatures with it after %s." % year
-            fix = "Reissue it. " + interim
+            detail += (mine or " NIST has deprecated this key type, and disallows new signatures with it after %s." % year)
+            fix = "Reissue it. " + newcert
         else:
-            sev, title = "low", "Certificate %s (%s) is valid past %s" % (label, kind, sch["past_date"][:4])
+            sev, title = "low", "Certificate %s (%s) is valid past %s" % (label, kind, year)
+            detail += mine or " NIST deprecates this key type after %s." % year
             fix = ("Reissue it with a shorter lifetime now, and plan an ML-DSA (or hybrid) replacement once your CA "
                    "offers one.")
         out.append(_pqc_finding("cert:%s:%s" % (label, not_after), sev, "certificate", title, detail, fix,
-                                PQC_NIST_DEADLINE[group], cat, not_after=c.get("not_after"), source=c.get("source")))
-    if soon:
+                                dl["id"], cat, not_after=c.get("not_after"), source=c.get("source")))
+    for group, key, what in ((False, "cert-curves", "that NIST has deprecated"),
+                             (True, "cert-curves-unlisted", "that isn't on NIST's schedule")):
+        some = sorted(x for x in soon if (x[1] == "scouter-curves") == group)
+        if not some:
+            continue
+        names = [x[2] for x in some]
         out.append(_pqc_finding(
-            "cert-curves", "info", "certificate",
-            "%d certificate%s an elliptic curve that NIST has deprecated"
-            % (len(soon), " uses" if len(soon) == 1 else "s use"),
-            "; ".join(soon[:8]) + (" (+%d more)" % (len(soon) - 8) if len(soon) > 8 else ""),
-            "%s before the curves are disallowed. When you renew: %s" % (
-                "It expires" if len(soon) == 1 else "They expire", interim),
-            "nist-small-curves", cat, items=soon[:50]))
+            key, "info", "certificate",
+            "%d certificate%s a key type %s" % (len(names), " uses" if len(names) == 1 else "s use", what),
+            "; ".join(names[:8]) + (" (+%d more)" % (len(names) - 8) if len(names) > 8 else ""),
+            "%s before %s. When you renew: %s" % (
+                "It expires" if len(names) == 1 else "They expire",
+                "the date Scouter plans for" if group else "the key type is disallowed", newcert),
+            some[0][1], cat, items=names[:50]))
+    if sha1:
+        names = [x[1] for x in sha1]
+        out.append(_pqc_finding(
+            "cert-sha1", "medium" if any(x[0] for x in sha1) else "low", "certificate",
+            "%d certificate%s signed with SHA-1 or MD5" % (len(names), " is" if len(names) == 1 else "s are"),
+            "; ".join(names[:8]) + (" (+%d more)" % (len(names) - 8) if len(names) > 8 else "")
+            + ". These signatures can be forged without a quantum computer. NIST disallows making them, and current "
+              "browsers and TLS libraries reject them."
+            + (" Scouter couldn't check whether the certificates issued by the same name signed themselves. One that did "
+               "needs nothing, because nobody relies on its signature." if any(x[2] for x in sha1) else ""),
+            "Have the CA reissue %s with a SHA-256 (or stronger) signature." % ("it" if len(names) == 1 else "them"),
+            "nist-legacy", cat, items=names[:50]))
 
     # 8) Apple's post-quantum TLS fallback switch
     fb = (watch or {}).get("tls_fallback") or {}
@@ -25997,28 +26288,35 @@ def pqc_findings(inv, exposure, catalog=None, watch=None, today=None):
             "AllowPQTLSFallback is set in %s. It lets the system network stack fall back from quantum-secure "
             "TLS. Apple describes it as a temporary compatibility switch." % ", ".join(fb.get("where") or ["?"]),
             "Run `defaults delete com.apple.network.tls AllowPQTLSFallback` (with sudo for /Library/Preferences) "
-            "once the server or middlebox that needed it is fixed.", _pqc_kex_deadline(), cat,
+            "once the server or middlebox that needed it is fixed.", kex_deadline(), cat,
             where=fb.get("where") or []))
 
     # 9) SSH keys, by type (counts only)
-    held = {"legacy": [], "early-curve": []}
+    held = {}
     for bucket, where in (("host_keys", "host keys"), ("authorized_keys", "authorized_keys"), ("user_keys", "users' keys")):
         for ktype, n in sorted(((ssh.get("keys") or {}).get(bucket) or {}).items()):
-            if pqc_nist_group(ktype) in held:
-                held[pqc_nist_group(ktype)].append("%s in %s: %d" % (ktype, where, n))
+            group = pqc_nist_group(ktype)
+            if group in PQC_NIST_STEPS and pqc_nist_status(group, cat, today)["status"] != "acceptable":
+                held.setdefault(group, []).append("%s in %s: %d" % (ktype, where, n))
     new_key = ("`ssh-keygen -t mldsa44-ed25519` makes a post-quantum key, which both ends need OpenSSH 10.6 or later to "
-               "use. Until then, `ssh-keygen -t ecdsa -b 384` makes one that NIST accepts through %s." % until)
-    if held["legacy"]:
+               "use." + (" Until then, `ssh-keygen -t ecdsa -b 384` makes one that %s." % until if until else ""))
+    if held.get("legacy"):
         out.append(_pqc_finding(
             "ssh-keys-dsa", "medium", "ssh", "DSA keys are still set up for SSH", "; ".join(held["legacy"]) + ".",
             "Remove them, and replace any that are still needed. " + new_key, "nist-legacy", cat, keys=held["legacy"]))
-    if held["early-curve"]:
+    for group, key, title in (("early-curve", "ssh-keys-curves", "SSH keys use elliptic curves that NIST %s"),
+                              ("classical", "ssh-keys-classical", "SSH keys use key types that NIST %s")):
+        if not held.get(group):
+            continue
+        st, dl = pqc_nist_status(group, cat, today), pqc_plan(group, cat, today)
+        gone = st["status"] == "disallowed"
         out.append(_pqc_finding(
-            "ssh-keys-curves", "low", "ssh", "SSH keys use elliptic curves that NIST retires first",
-            "%s. NIST has deprecated these curves, and disallows new signatures with them after %s." % (
-                "; ".join(held["early-curve"]), _pqc_deadline(cat, "nist-small-curves")["date"][:4]),
-            new_key + " Clients have to accept a new host key, so plan that change.",
-            "nist-small-curves", cat, keys=held["early-curve"]))
+            key, "medium" if gone else "low", "ssh",
+            title % ("disallows" if gone else "retires first" if group == "early-curve" else "has deprecated"),
+            "%s. %s" % ("; ".join(held[group]),
+                        "NIST disallows new signatures with them." if gone else
+                        "NIST has deprecated them, and disallows new signatures with them after %s." % st["date"][:4]),
+            new_key + " Clients have to accept a new host key, so plan that change.", dl["id"], cat, keys=held[group]))
 
     # 10) SSH set up to allow Diffie-Hellman groups that NIST disallows
     for side, cfg in ([("client", cli), ("server", ssh.get("server") or {})]
@@ -26476,7 +26774,10 @@ PQC_CBOM_OIDS = {"ML-KEM-512": "2.16.840.1.101.3.4.4.1", "ML-KEM-768": "2.16.840
                  "ML-KEM-1024": "2.16.840.1.101.3.4.4.3", "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
                  "ML-DSA-65": "2.16.840.1.101.3.4.3.18", "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
                  "X25519": "1.3.101.110", "X448": "1.3.101.111", "Ed25519": "1.3.101.112", "Ed448": "1.3.101.113"}
-PQC_CBOM_CURVES = {"p256": ("secp256r1", 128), "p-256": ("secp256r1", 128), "secp256r1": ("secp256r1", 128),
+PQC_CBOM_CURVES = {"k-163": ("sect163k1", 80), "b-163": ("sect163r2", 80), "k-233": ("sect233k1", 112),
+                   "b-233": ("sect233r1", 112), "k-283": ("sect283k1", 128), "b-283": ("sect283r1", 128),
+                   "k-409": ("sect409k1", 192), "b-409": ("sect409r1", 192), "k-571": ("sect571k1", 256),
+                   "b-571": ("sect571r1", 256), "p-192": ("secp192r1", 80), "p-224": ("secp224r1", 112), "p256": ("secp256r1", 128), "p-256": ("secp256r1", 128), "secp256r1": ("secp256r1", 128),
                    "ecp256": ("secp256r1", 128), "ecp192": ("secp192r1", 80), "ecp224": ("secp224r1", 112), "p384": ("secp384r1", 192), "p-384": ("secp384r1", 192),
                    "secp384r1": ("secp384r1", 192), "ecp384": ("secp384r1", 192), "p521": ("secp521r1", 256),
                    "p-521": ("secp521r1", 256), "secp521r1": ("secp521r1", 256), "ecp521": ("secp521r1", 256),
@@ -26613,10 +26914,10 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
     Destinations (names and IPs this host connected to) are only
     included when `include_destinations` is set; otherwise the BOM carries their counts alone."""
     inv = inv or {}
-    catalog = catalog or PQC_CATALOG
+    catalog = pqc_catalog(catalog)
     now = now if now is not None else time.time()
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
-    comps, deps, algs = [], {}, {}
+    comps, deps, algs, uses = [], {}, {}, {}
 
     red = pqc_home_redactor(home)
 
@@ -26632,9 +26933,16 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         for k, v in kv.items():
             if v is None or v == "" or v == [] or v == {}:
                 continue
+            name, all_ = "scouter:" + k.replace("__", ":").replace("_", "-"), v
             if isinstance(v, (list, dict)):
-                v = json.dumps(v, sort_keys=True)
-            out.append({"name": "scouter:" + k.replace("__", ":").replace("_", "-"), "value": str(v)[:2000]})
+                v = json.dumps(all_, sort_keys=True)
+                keep = len(all_) if isinstance(all_, list) else 0
+                while len(v) > 2000 and keep:            # whole entries only, and say how many are missing
+                    keep -= 1
+                    v = json.dumps(all_[:keep], sort_keys=True)
+                if isinstance(all_, list) and keep < len(all_):
+                    out.append({"name": name + "-left-out", "value": str(len(all_) - keep)})
+            out.append({"name": name, "value": str(v)[:2000]})
         return out
 
     def dep(ref, depends=(), provides=()):
@@ -26651,14 +26959,27 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         if not name:
             return None
         ref = "crypto/algorithm/" + re.sub(r"[^A-Za-z0-9.@_-]+", "-", name)
-        if ref not in algs:
+        uses.setdefault(ref, {"name": name, "for": set()})["for"].add(use)
+        return ref
+
+    def algorithms():
+        """One component for each algorithm used, described by everything it is used for, whatever came first."""
+        for ref, u in uses.items():
+            name, use = u["name"], min(u["for"], key=str) if len(u["for"]) == 1 else None
             algs[ref] = {"type": "cryptographic-asset", "bom-ref": ref, "name": name,
                          "cryptoProperties": pqc_cbom_algorithm(name, use)}
-            st = pqc_nist_status(pqc_nist_group(name), catalog, today)
-            if st and ("rsa" not in name.lower() or re.search(r"rsa(?:-pss)?-\d{3,5}\b", name.lower())):  # RSA: size known
+            group, low = pqc_nist_group(name), name.lower()
+            st = pqc_nist_status(group, catalog, today)
+            if st and ("rsa" not in low or re.search(r"rsa(?:-pss)?-\d{3,5}\b", low) or group == "legacy"):  # size known
                 algs[ref]["properties"] = props(pqc__nist_status=st["status"], pqc__nist_change=(
-                    "%s after %s" % (st["next"], st["date"]) if st.get("next") else None))
-        return ref
+                    "%s after %s" % (st["next"], st["date"]) if st.get("next") else None),
+                    # The status is for new protection. Signatures made in time may still be checked. For key exchange
+                    # NIST ties later use to conditions that can't be seen from here, so nothing is said of it.
+                    pqc__nist_legacy_use="verification" if use == "sig" and st["status"] == "disallowed" and not re.search(
+                        r"rsa(?:-pss)?-(?:\d{3}|10[01]\d|102[0-3])\b|md5", low) else None)
+            elif group == "unlisted":                     # NIST says nothing: no status, and whose date it is
+                dl = pqc_plan(group, catalog, today)
+                algs[ref]["properties"] = props(pqc__planning_date=dl["date"], pqc__planning_source=dl["source"])
 
     def add(c):
         c["properties"] = [p for p in c.get("properties") or []]
@@ -26754,7 +27075,7 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
         add({"type": "cryptographic-asset", "bom-ref": kref, "name": "Public key of %s" % (c.get("subject") or sha[:16]),
              "cryptoProperties": {"assetType": "related-crypto-material",
                                   "relatedCryptoMaterialProperties": dict(
-                                      {"type": "public-key", "algorithmRef": alg(key_name, "sig")},
+                                      {"type": "public-key", "algorithmRef": alg(key_name, "kex" if key_name in ("X25519", "X448") else "sig")},
                                       **({"size": int(c["key_bits"])} if c.get("key_bits") else {}))}})
         cp = {"subjectName": str(c.get("subject") or ""), "issuerName": str(c.get("issuer") or ""),
               "certificateFormat": "X.509", "subjectPublicKeyRef": kref}
@@ -26764,11 +27085,14 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
             iso = _pqc_cbom_iso(c.get(src))
             if iso:
                 cp[k] = iso
+        sch = pqc_cert_schedule(c, catalog, today)
         comp = {"type": "cryptographic-asset", "bom-ref": cref, "name": str(c.get("subject") or "certificate " + sha[:16]),
                 "cryptoProperties": {"assetType": "certificate", "certificateProperties": cp},
                 "properties": props(source=c.get("source"), label=c.get("label"), pqc__quantum=c.get("quantum"),
-                                    pqc__valid_past=pqc_cert_schedule(c, catalog, today)["past_date"], weak=c.get("weak") or None,
-                                    self_signed=c.get("self_signed") or None, exposed=c.get("exposed"),
+                                    pqc__valid_past=sch["past_date"], pqc__valid_past_source=sch["past_source"],
+                                    signature_hash=c.get("sig_hash"), weak=c.get("weak") or None,
+                                    self_issued=c.get("self_issued") or None, exposed=c.get("exposed"),
+                                    self_signed=c.get("self_signed") or ("unknown" if c.get("self_issued") and c.get("self_signed") is None else None),
                                     dns_names=(c.get("dns_names") or [])[:20])}
         if re.match(r"^[0-9a-fA-F]{64}$", sha):
             comp["hashes"] = [{"alg": "SHA-256", "content": sha.lower()}]
@@ -26852,15 +27176,19 @@ def pqc_cbom(inv, exposure=None, catalog=None, host=None, os_name=None, agent_ve
             if srv.get("group"):
                 alg(srv["group"], "kex")
 
+    algorithms()
     comps.extend(sorted(algs.values(), key=lambda c: c["bom-ref"]))
     dep(host_ref, depends=software)
     meta_props = props(pqc__catalog_version=catalog.get("version"),
+                       pqc__deadline_count=len(catalog["deadlines"]),       # each has a property of its own, below
                        pqc__inventory_collected=_pqc_cbom_iso(inv.get("collected_at")),
                        pqc__exposure_generated=_pqc_cbom_iso(exp.get("generated")),
                        pqc__exposure_headline=exp.get("headline"), pqc__exposure_counts=exp.get("counts"),
                        pqc__exposure_destinations=exp.get("destinations"),
                        pqc__destinations_included="true" if include_destinations else "false",
                        pqc__inventory_errors=len(inv.get("errors") or []) or None)
+    meta_props += [{"name": "scouter:pqc:deadline", "value": "%s=%s (%s)" % (d["id"], d["date"], d.get("source") or "published")}
+                   for d in catalog["deadlines"]]
     host_comp = {"type": "device", "bom-ref": host_ref, "name": str(host or "host")}
     if os_name:
         host_comp["properties"] = props(os=os_name)
@@ -27033,7 +27361,7 @@ class PQCCollector:
                                     collector._client_cache)
 
         def ssh_refine(res, exe, sessions):
-            inv = pqc_ssh_inv_for_exe(ssh_now, exe_version(exe), policy_for) if ssh_now else ssh_now
+            inv = pqc_ssh_inv_for_exe(ssh_now, exe_version(exe), policy_for, exe) if ssh_now else ssh_now
             fp = collector._ssh_binary_fp_fn(exe)
             if inv and fp is not None:
                 key = "bin:%s" % exe
@@ -27392,9 +27720,8 @@ class PQCCollector:
                 "findings_tally": pqc_findings_tally(self.findings if self.enabled else []),
                 "downgrades": self.downgrades if self.enabled else [],
                 "watch": self.watch if self.enabled else None,
-                "catalog": {"version": self.catalog.get("version"),
-                            "stacks": self.catalog.get("stacks", []),
-                            "deadlines": self.catalog.get("deadlines", [])}}
+                "catalog": {k: pqc_catalog(self.catalog).get(k) or [] for k in
+                            ("version", "stacks", "deadlines", "notes")}}
 
     def snapshot(self):
         """Alert nodes: active downgrades only. Findings are posture and never become nodes."""
@@ -43078,9 +43405,11 @@ class MeshReporter:
         self._cmd_outcomes = collections.OrderedDict()
         self._cmd_inflight = collections.OrderedDict()   # id -> {action,target,ts}: started, outcome unrecorded
         self._cmd_extra = {}                               # id -> structured outcome extras (update evidence)
-        self._order_seen = collections.OrderedDict()       # what a job concerns -> number of the newest one begun
+        self._line, self._line_at = {"id": os.urandom(8).hex(), "mesh": ""}, float("-inf")     # see _order_of
+        self._order_seen = collections.OrderedDict()       # what a job concerns -> number of the newest one begun in this line
+        self._order_done = collections.OrderedDict()       # what a job concerns -> the id of the newest one we did
         self._turns = collections.defaultdict(threading.RLock)   # what a job concerns -> one at a time
-        self._unfinished = None                            # set while a change outlives the wait for its answer
+        self._unfinished = []                              # (what it concerns, event): changes that outlived the wait for their answer
         self._cmd_ledger_file = os.path.join(                # beside the mesh settings (tests isolate it)
             os.path.dirname(os.path.abspath(self.settings_file)), MESH_CMD_LEDGER_NAME)
         self._load_cmd_ledger()
@@ -43281,7 +43610,8 @@ class MeshReporter:
                 time.sleep(5)
 
     def _poll_once(self):
-        body = json.dumps({"host_id": self.host_id, "ordered": 1}).encode("utf-8")
+        line = self._line_says()
+        body = json.dumps({"host_id": self.host_id, "line": line}).encode("utf-8")
         req = urllib.request.Request(
             self.url + "/api/poll", data=body, method="POST",
             headers=self._mesh_headers())
@@ -43301,6 +43631,7 @@ class MeshReporter:
         self._maybe_sync_rules(d)
         self._maybe_sync_playbook(d)
         self._maybe_sync_bait(d)
+        self._line_join(d, line)
         return {"commands": d.get("commands") or [], "hunts": d.get("hunts") or []}
 
     def _maybe_settoken(self, resp):
@@ -43476,53 +43807,133 @@ class MeshReporter:
             pass
 
     def _process_jobs(self, jobs):
-        for cmd in (jobs or {}).get("commands") or []:
-            with self._turn(cmd):
-                self._run_command(cmd)               # reversible containment (opt-in enforced downstream)
-        for hunt in (jobs or {}).get("hunts") or []:
-            self._run_hunt(hunt)                     # federated hunt — always answers, read-only
+        """Commands and hunts come in two lists. Those with an order run first, merged by it: two that undo each other can
+        come one in each list."""
+        cmds, hunts = (jobs or {}).get("commands") or [], (jobs or {}).get("hunts") or []
+        work = [(j, self._do_command) for j in cmds] + [(j, self._run_hunt) for j in hunts]
+        place, first, rest, held = (lambda w: self._order_of(w[0])), [], [], set()
+        for w in sorted((w for w in work if place(w)), key=lambda w: place(w)[0]):
+            concerns = set(place(w)[1])
+            if w[0] in cmds and not concerns & held:             # containment doesn't wait for a slow change to something else
+                first.append(w)
+            else:
+                rest.append(w)
+                held |= concerns
+        for job, do in first + rest + [w for w in work if not place(w)]:
+            do(job)
+
+    def _do_command(self, cmd):
+        with self._turn(cmd):
+            self._run_command(cmd)                   # reversible containment (opt-in enforced downstream)
 
     # Jobs that can undo each other take effect in the order they were made on the mesh. The mesh hands a job out again
     # when it has seen no result, and two threads here take jobs, so an older one can turn up after a newer one is done.
-    # "order" on a job says where it stands: [the mesh's run, a number that only goes up, what the job concerns].
-    ORDER_KEPT = 64
+    # "order" on a job says where it stands: [a number that only goes up, what the job concerns, our line].
+    #
+    # A line is the time in which those numbers can be compared. We start one with a random name whenever this agent starts
+    # or finds that the mesh has, and say its name whenever we ask for jobs. The mesh hands out nothing that we may have to
+    # put in order until we have named a line for its own present run. So a job with another line's name was sent before
+    # something started again, whatever its number is, and we leave it. This needs no file on either side, so no lost or
+    # restored file and no clock can make an old job look new.
+    #
+    # One thing is left: a job that was made before our line began can still be sent in it, such as a command from the file
+    # the mesh keeps, which may be an older copy. What we did in earlier lines may be newer. So we write down the id of the
+    # newest job of each kind that we did, and say it with our line. And such a job says what it was made "after": the ids
+    # of the jobs of its kinds that the mesh knew of then. If the newest one we did is among them, the job is newer still.
+    # If not, nobody can tell, and the job isn't done. That needs no clock, and no memory of earlier mesh runs. A job
+    # without "after" was made after we named this line, so it is newer than all we did before.
+    ORDER_KEPT, OLD_LINE = 64, "sent before this agent or the mesh last started"
+    LATE = "not done: it arrived after a newer one had already been carried out on this host"
+    UNSURE = ("not done: this host has since carried out something of the same kind that may be newer. Send it again if it is "
+              "still wanted")
 
     @staticmethod
     def _order_of(job):
         o = (job or {}).get("order")
-        ok = isinstance(o, list) and len(o) == 3 and type(o[1]) is int and all(isinstance(x, str) and len(x) <= 64 for x in o[::2])
+        ok = (isinstance(o, list) and len(o) == 3 and type(o[0]) is int and 0 < o[0] < 2 ** 53 and isinstance(o[1], list)
+              and 0 < len(o[1]) <= 16 and all(isinstance(x, str) and 0 < len(x) <= 64 for x in o[1]) and isinstance(o[2], str))
         return o if ok else None
 
-    def _turn(self, job, concerns=None):
+    def _line_says(self):
+        with self._cmd_lock:
+            return {**self._line, "done": dict(self._order_done)}
+
+    def _line_join(self, resp, asked):
+        """Every answer of the mesh names its present run. If that isn't the one our line is for, start a new line.
+        `asked`: what our request said of the line. An answer to a request from an earlier line comes late, and may be from a
+        mesh run that is over. It changes nothing."""
+        run = (resp or {}).get("mesh_run")
+        if not (isinstance(run, str) and 0 < len(run) <= 64):
+            return                                   # a mesh that doesn't number its jobs
+        with self._cmd_lock:
+            if run == self._line["mesh"] or asked["id"] != self._line["id"]:
+                return
+            self._line = {"id": os.urandom(8).hex(), "mesh": run}
+            self._order_seen.clear()
+            now = time.monotonic()
+            often, self._line_at = now - self._line_at < 5, now
+        if often:                                    # e.g. two meshes behind one address: don't ask without a pause
+            time.sleep(5)
+
+    @contextlib.contextmanager
+    def _turn(self, job, concerns=()):
         """Held while the job runs, so that the other thread can't overtake it with a newer one."""
         o = self._order_of(job)
-        concerns = o[2] if o else concerns
-        if concerns is None:
-            return contextlib.nullcontext()
         with self._cmd_lock:
-            return self._turns[concerns]
+            locks = [self._turns[c] for c in sorted(set(o[1] if o else concerns))]      # sorted: no two wait for each other
+        for t in locks:
+            t.acquire()
+        try:
+            yield
+        finally:
+            for t in reversed(locks):
+                t.release()
 
     def _too_late(self, job):
-        """Why a job that hasn't run here must not run any more, or None: it is now the newest of its kind, which the
-        next save of the ledger records."""
+        """Why a job that hasn't run here must not run any more, or None: it is now the newest of its kind."""
         o = self._order_of(job)
         if o is None:
             return None
-        key = o[0] + " " + o[2]
         with self._cmd_lock:
-            if o[1] <= self._order_seen.get(key, 0):
-                return "not done: it arrived after a newer one had already been carried out on this host"
-            self._order_seen[key] = o[1]
-            self._order_seen.move_to_end(key)
-            while len(self._order_seen) > self.ORDER_KEPT:
-                self._order_seen.popitem(last=False)
-        return None
+            if o[2] != self._line["id"]:
+                return self.OLD_LINE
+            if any(o[0] <= self._order_seen.get(c, 0) for c in o[1]):
+                return self.LATE
+            if "after" in job:
+                after = job["after"] if isinstance(job["after"], list) else []
+                if any(self._order_done.get(c, job.get("id")) not in after + [job.get("id")] for c in o[1]):
+                    return self.UNSURE
+            for d, v in ((self._order_seen, o[0]), (self._order_done, job.get("id"))):
+                for c in o[1]:
+                    d[c] = v
+                    d.move_to_end(c)
+                while len(d) > self.ORDER_KEPT:
+                    d.popitem(last=False)
+        return None                                  # _order_done is written with the job itself, before that begins
+
+    def _leave(self, cid):
+        """A job from another line isn't done and isn't answered: if the mesh still wants it, it sends it again in this one."""
+        with self._cmd_lock:
+            if self._cmd_ledger().get(cid) == _CMD_RUNNING:
+                del self._cmd_ledger()[cid]
+
+    def _still_busy(self, concerns):
+        """Why a job can't run yet, or None: a change to the same things outlived the wait for its answer and goes on."""
+        with self._cmd_lock:
+            self._unfinished = [x for x in self._unfinished if not x[1].is_set()]
+            busy = [x[1] for x in self._unfinished if x[0] & set(concerns)]
+        end = time.monotonic() + 20
+        if all(ev.wait(max(0, end - time.monotonic())) for ev in busy):
+            return None
+        return "not done: an earlier change is still being made on this host"
 
     def _run_change(self, job):
-        """Make one change the mesh sent, once: a job that was handed out again gets the answer of the first time."""
+        """Make one change the mesh sent, once: a job that was handed out again gets the answer of the first time.
+        None if it was left alone (see _leave)."""
         cid = (job or {}).get("id")
         params = (job or {}).get("params") or {}
-        with self._turn(job, "change"):
+        concerns = (self._order_of(job) or [0, ["change"]])[1]
+        with self._turn(job, concerns):
             claim, prior = self._cmd_reserve(cid)
             if claim == "done":
                 ok, _, error = prior
@@ -43531,17 +43942,16 @@ class MeshReporter:
                 res = {"ok": False, "error": "the agent restarted while it was making this change, so it isn't known "
                                              "whether it was made"}
             else:
-                before, late = self._unfinished, self._too_late(job)
-                if late:
-                    res = {"ok": False, "error": late}
-                elif before is not None and not before.wait(20):
-                    res = {"ok": False, "error": "not done: an earlier change is still being made on this host"}
+                no = self._too_late(job) or self._still_busy(concerns)
+                if no == self.OLD_LINE:
+                    return self._leave(cid)
+                if no:
+                    res = {"ok": False, "error": no}
                 elif cid is not None and not self._cmd_begin(cid, "apipost", {"path": str(params.get("path") or "").split("?", 1)[0]}):
                     res = {"ok": False, "error": "could not durably record this change before making it (check disk space "
                                                  "/ permissions on the agent directory) — not done"}
                 else:
-                    self._unfinished = None
-                    res = self._run_apipost(params)
+                    res = self._run_apipost(params, concerns)
             view = res.get("view")
             if isinstance(view, dict) and len(json.dumps(view)) > 2000:       # enough to say how it went
                 view = {k: v for k, v in view.items() if v is None or isinstance(v, (bool, int, float)) or isinstance(v, str) and len(v) <= 300}
@@ -43652,7 +44062,7 @@ class MeshReporter:
         alerts = alerts[: (self.FEED_ALERTS_MAX if full else self.TOP_ALERTS)]
         iso = meta.get("isolation") or {}
         return {
-            "host_id": self.host_id, "ordered": 1,
+            "host_id": self.host_id, "line": self._line_says(),
             "hostname": self.host_label or meta.get("hostname") or socket.gethostname(),
             "ts": time.time(),
             "agent": "linux-scouter",
@@ -43845,7 +44255,8 @@ class MeshReporter:
 
     def _push_once(self):
         gz = self._mesh_accepts_gzip()
-        body = json.dumps(self._payload(full=gz)).encode("utf-8")
+        said = self._payload(full=gz)
+        body = json.dumps(said).encode("utf-8")
         headers = self._mesh_headers()
         if gz:
             # The full open queue is repetitive JSON — hundreds of alerts compress about 20x — which is
@@ -43875,6 +44286,7 @@ class MeshReporter:
             self._maybe_sync_rules(d)
             self._maybe_sync_playbook(d)
             self._maybe_sync_bait(d)
+            self._line_join(d, said["line"])
             self._process_jobs(d)                                        # fallback delivery via ingest
         except (ValueError, UnicodeDecodeError):
             pass
@@ -44117,7 +44529,9 @@ class MeshReporter:
         if _claim == "interrupted":
             self._reconcile_interrupted(cid, _prior)    # reconcile against endpoint state — never re-run blindly
             return
-        late = self._too_late(cmd)
+        late = self._too_late(cmd) or self._still_busy((self._order_of(cmd) or [0, []])[1])
+        if late == self.OLD_LINE:
+            return self._leave(cid)
         if late:
             self._report_result(cid, False, None, late)
             self.counts["cmd_err"] = self.counts.get("cmd_err", 0) + 1
@@ -44214,6 +44628,10 @@ class MeshReporter:
                 data = json.load(f)
         except (OSError, ValueError):
             return
+        done = data.get("order_done")
+        for c, v in list(done.items())[-self.ORDER_KEPT:] if isinstance(done, dict) else []:
+            if isinstance(v, str):
+                self._order_done[c] = v
         led = self._cmd_ledger()
         for e in (data.get("outcomes") or []):
             if isinstance(e, dict) and e.get("id") is not None:
@@ -44229,9 +44647,6 @@ class MeshReporter:
                 self._cmd_inflight[e["id"]] = {"action": e.get("action"),
                                               "target": e.get("target") if isinstance(e.get("target"), dict) else {},
                                               "ts": e.get("ts")}
-        for e in (data.get("order") or [])[-self.ORDER_KEPT:]:
-            if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and type(e[1]) is int:
-                self._order_seen[e[0]] = e[1]
 
     def _save_cmd_ledger_locked(self):
         """Persist completed outcomes atomically (temp + fsync + os.replace). Holds self._cmd_lock."""
@@ -44245,7 +44660,7 @@ class MeshReporter:
             fd, tmp = tempfile.mkstemp(prefix=".cmdledger-",
                                        dir=os.path.dirname(self._cmd_ledger_file) or ".")
             with os.fdopen(fd, "w") as f:
-                json.dump({"outcomes": out, "inflight": infl, "order": [list(x) for x in self._order_seen.items()]}, f)
+                json.dump({"outcomes": out, "inflight": infl, "order_done": self._order_done}, f)
                 f.flush()
                 _fsync_file(f.fileno())
             os.replace(tmp, self._cmd_ledger_file)
@@ -44525,6 +44940,8 @@ class MeshReporter:
             # incident status, config). Gated by _accepts_remote(): a mesh a host reports to is its
             # authority (the connection is the consent); the --no-response lock still blocks it.
             res = self._run_change(hunt)
+            if res is None:
+                return
             self.counts["cmd_ok" if res.get("ok") else "cmd_err"] += 1
             if hid:
                 self._report_hunt_result(hid, res, self.HUNT_ROW_CAP)
@@ -44584,7 +45001,7 @@ class MeshReporter:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"could not read local endpoint: {str(e)[:120]}"}
 
-    def _run_apipost(self, params):
+    def _run_apipost(self, params, concerns=("change",)):
         """Drive ONE whitelisted local POST endpoint over loopback (remote management: triage / incident
         status / config). Gated by _accepts_remote(): a host CONNECTED to a mesh treats that mesh as its
         authority — the enrollment itself is the consent, matching the fleet-wide 'configure once at the
@@ -44617,7 +45034,8 @@ class MeshReporter:
             return {"ok": bool(out.get("ok", True)), "columns": [], "rows": [], "view": self.fleet.relay(base, out)}
         except socket.timeout:
             self._audit_apipost(base, False)
-            self._unfinished = ended                 # the next change waits for it
+            with self._cmd_lock:
+                self._unfinished.append((set(concerns), ended))      # the next one that concerns the same waits for it
             return {"ok": False, "error": "the host hasn't finished this change after 20 seconds, so it isn't known "
                                           "whether it was made"}
         except Exception as e:  # noqa: BLE001

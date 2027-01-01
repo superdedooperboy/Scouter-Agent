@@ -328,7 +328,7 @@ class SSHConfig(unittest.TestCase):
         v = agent.pqc_ssh_version("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024")
         self.assertEqual(v, {"openssh": "9.6p1", "lib_stack": "openssl", "lib_version": "3.0.13"})
         self.assertEqual(agent.pqc_ssh_default_kex("10.2p1")[0], "mlkem768x25519-sha256")
-        self.assertEqual(agent.pqc_ssh_default_kex("9.6p1")[0], "sntrup761x25519-sha512")
+        self.assertEqual(agent.pqc_ssh_default_kex("9.6p1")[0], "sntrup761x25519-sha512@openssh.com")
         self.assertEqual(agent.pqc_ssh_default_kex("8.4p1")[0], "curve25519-sha256")
 
     def test_kex_operators(self):
@@ -410,7 +410,8 @@ class SSHInventory(unittest.TestCase):
                 opened.append(path)
                 return real(path, *a, **k)
             fake = FakeRun({"ssh -V": (0, "", "OpenSSH_10.2p1, OpenSSL 3.5.7 9 Jun 2026\n"),
-                            "ssh -Q": (0, "curve25519-sha256\nmlkem768x25519-sha256\n", "")})
+                            "ssh -Q": (0, "\n".join(["ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "curve25519-sha256",
+                                                   "curve25519-sha256@libssh.org", "mlkem768x25519-sha256"]), "")})
             with mock.patch.object(agent, "_pqc_read_small", spy):
                 inv = agent.pqc_ssh_inventory([home], run_cmd=fake, euid=501, etc=etc)
         self.assertEqual(inv["status"], "pq-default")

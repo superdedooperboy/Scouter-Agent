@@ -42,7 +42,8 @@ What Scouter does and doesn't touch, what can leave the host, and how the local 
   package name and version to npm or PyPI (publish time, provenance attestation, publisher), ask the
   MCP Registry for trusted publishers' names, and read a remote MCP server's certificate; private
   packages are never looked up (`--no-supply-chain-lookups` turns them off). The MCP code scan reads
-  package files locally; its code excerpts stay on the host and are never sent to a managing server. The most common is VirusTotal enrichment: when `VT_API_KEY` is
+  package files locally; its code excerpts stay on the host and are never sent to a managing server. A managing
+  server can read the MCP policy itself: the allowlist's lines, who set it, and its revision. The most common is VirusTotal enrichment: when `VT_API_KEY` is
   set, the agent sends the SHA-256 of newly-seen binaries and newly-seen public
   IPs to VirusTotal (a third party) to fetch reputation. It's off unless you provide a
   key, it queries only new items, and it never uploads file *contents* — just hashes.

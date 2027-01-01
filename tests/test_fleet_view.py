@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.parse
 from unittest import mock
@@ -168,7 +169,7 @@ class Boundary(unittest.TestCase):
                 return None
         m = agent.MeshReporter.__new__(agent.MeshReporter)
         m.cache, m.fleet, m.host_id, m.host_label = Cache(), agent.FleetView(homes=self.homes), "id", "h"
-        m.counts = {}
+        m.counts, m._cmd_lock, m._order_seen, m._unfinished, m._order_done, m._line = {}, threading.Lock(), {}, [], {}, {"id": "line", "mesh": "run"}
         return m
 
     def clean(self, sent, also=()):

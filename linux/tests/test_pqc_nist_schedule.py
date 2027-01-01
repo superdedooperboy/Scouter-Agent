@@ -43,11 +43,15 @@ class Schedule(unittest.TestCase):
     def test_every_algorithm_lands_in_its_group(self):
         want = {
             "legacy": ["DSA", "ssh-dss", ("RSA", 1024), "rsa-1024", "P-192", "ecp192", "modp1024", "modp1536",
+                       "K-163", "B-163", "sha1WithRSAEncryption", "ecdsa-with-SHA1",
                        "modp1024s160", "modp2048s224", "modp2048s256", "diffie-hellman-group1-sha1"],
             "early-curve": ["P-256", "nistp256", "ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp256@openssh.com",
-                            "secp256r1", "secp256k1", "ecp256", "ecp224", "Ed25519", "ssh-ed25519",
-                            "sk-ssh-ed25519@openssh.com", "ssh-ed25519-cert-v01@openssh.com", "X25519", "X448",
-                            "curve25519-sha256", "ecdh-sha2-nistp256", "ecp384bp", "brainpoolP384r1", "EC"],
+                            "secp256r1", "ecp256", "ecp224", "Ed25519", "ssh-ed25519",
+                            "sk-ssh-ed25519@openssh.com", "ssh-ed25519-cert-v01@openssh.com",
+                            "ecdh-sha2-nistp256", "K-233", "sect233r1", "B-283", ("EC", 233, "K-233"), "prime256v1"],
+            "binary-curve": ["K-409", "B-409", "K-571", "sect571r1", ("EC", 409, "B-409"), "EC K-409"],
+            "unlisted": ["X25519", "X448", "curve25519-sha256", "ecp384bp", "brainpoolP384r1", "secp256k1", "secp160r1",
+                         "EC", "EC unknown curve", "EC 1.2.3.4", ("EC", None, "1.2.3.4"), "sect239k1", "sect163r1"],
             "classical": ["RSA", ("RSA", 2048), "ssh-rsa", "P-384", "P-521", "ecdsa-sha2-nistp384", "secp384r1",
                           "ecp384", "ecp521", "Ed448", "modp2048", "modp3072", "ffdhe3072",
                           "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512",
@@ -65,11 +69,15 @@ class Schedule(unittest.TestCase):
         def st(group, day):
             return agent.pqc_nist_status(group, None, day)
         self.assertEqual(st("early-curve", "2027-12-31"),
-                         {"status": "deprecated", "next": "disallowed", "date": "2027-12-31"})
+                         {"status": "deprecated", "next": "disallowed", "date": "2027-12-31", "id": "nist-small-curves"})
         self.assertEqual(st("early-curve", "2028-01-01"), {"status": "disallowed"})
         self.assertEqual(st("classical", "2028-12-31")["status"], "acceptable")
         self.assertEqual(st("classical", "2029-01-01"),
-                         {"status": "deprecated", "next": "disallowed", "date": "2032-12-31"})
+                         {"status": "deprecated", "next": "disallowed", "date": "2032-12-31", "id": "nist-disallowed"})
+        for day in (DAY, "2029-01-01", "2032-12-31"):
+            self.assertEqual(st("binary-curve", day)["status"], "deprecated")
+        self.assertEqual(st("binary-curve", "2033-01-01"), {"status": "disallowed"})
+        self.assertEqual(st("unlisted", DAY), {})
         self.assertEqual(st("classical", "2033-01-01"), {"status": "disallowed"})
         self.assertEqual(st("legacy", DAY), {"status": "disallowed"})
         self.assertEqual(st(None, DAY), {})
@@ -77,10 +85,10 @@ class Schedule(unittest.TestCase):
     def test_an_older_catalog_file_still_gets_the_dates_it_lacks(self):
         old = {"deadlines": [{"id": "nist-deprecated", "date": "2030-12-31", "label": "x"}, {"id": "nist-legacy"},
                              "junk"]}
-        self.assertEqual(agent._pqc_deadline(old, "nist-deprecated")["date"], "2030-12-31")   # the operator's own
+        self.assertEqual(agent._pqc_deadline(old, "nist-deprecated")["date"], "2028-12-31")   # replaced by NIST since
         self.assertEqual(agent._pqc_deadline(old, "nist-small-curves")["date"], "2027-12-31")
         self.assertEqual(agent._pqc_deadline(old, "nist-legacy")["date"], "2026-12-30")
-        self.assertEqual(agent.pqc_cert_schedule(cert("a", "RSA", "2030-01-01", 2048), old, DAY)["past_date"], None)
+        self.assertEqual(agent.pqc_cert_schedule(cert("a", "RSA", "2030-01-01", 2048), old, DAY)["past_date"], "2028-12-31")
         self.assertIsNone(agent._pqc_deadline(old, "nope"))
 
 
@@ -136,7 +144,7 @@ class Ssh(unittest.TestCase):
 
     def test_default_order_follows_the_version(self):
         first = {v: agent.pqc_ssh_default_kex(v)[0] for v in ("8.9", "9.0", "9.9", "10.0", "10.7")}
-        self.assertEqual(first["9.0"], "sntrup761x25519-sha512")
+        self.assertEqual(first["9.0"], "sntrup761x25519-sha512@openssh.com")
         self.assertEqual(first["9.9"], "sntrup761x25519-sha512")          # ML-KEM was added behind NTRU Prime
         self.assertEqual(first["10.0"], "mlkem768x25519-sha256")
         self.assertFalse(first["8.9"].startswith(("sntrup", "mlkem")))
@@ -189,7 +197,7 @@ class Order(unittest.TestCase):
                                   "group": group}]}
             return findings(inv)["listener:tls:443"]["deadline"]["id"]
         self.assertEqual([of(g) for g in ("X25519", "secp256r1", "secp384r1", None)],
-                         ["nist-small-curves", "nist-small-curves", "nist-deprecated", "nist-deprecated"])
+                         ["scouter-curves", "nist-small-curves", "nist-deprecated", "nist-deprecated"])
 
 
     def test_each_finding_about_key_exchange_uses_its_own_group(self):
@@ -203,9 +211,9 @@ class Order(unittest.TestCase):
         got = {k: v["deadline"]["id"] for k, v in f.items() if v["deadline"]}
         ids = {k: [d for x, d in sorted(got.items()) if k in x and not x.startswith("vpn-dh")]
                for k in ("ssh-client", "wg", "mixed", "g:22", "h:22")}
-        self.assertEqual(ids, {"ssh-client": ["nist-small-curves"], "wg": ["nist-small-curves"],
+        self.assertEqual(ids, {"ssh-client": ["nist-small-curves"], "wg": ["scouter-curves"],
                                "mixed": ["nist-deprecated"],        # its old group has a finding of its own
-                               "g:22": ["nist-small-curves"], "h:22": ["nist-deprecated"]}, got)
+                               "g:22": ["scouter-curves"], "h:22": ["nist-deprecated"]}, got)
 
 
 class Traffic(unittest.TestCase):
@@ -237,7 +245,7 @@ class Traffic(unittest.TestCase):
         with mock.patch.object(agent, "pqc_ssh_inventory", return_value=None):
             past = [agent.pqc_collect_inventory({}, {}, platform=plat, run_cmd=lambda *a, **k: None, catalog=c)[
                 "certificates"][0]["past_deprecation"] for c in (None, cat)]
-        self.assertEqual(past, [True, False])
+        self.assertEqual(past, [True, True])            # a later local date hides nothing
 
 
 class Cbom(unittest.TestCase):
@@ -249,9 +257,9 @@ class Cbom(unittest.TestCase):
         got = {x["name"]: {p["name"].split(":")[-1]: p["value"] for p in x.get("properties") or []}
                for x in bom["components"] if x["bom-ref"].startswith("crypto/algorithm/")}
         for g in ("modp2048s256", "modp1024s160"):
-            self.assertEqual(got[g], {"nist-status": "disallowed"}, sorted(got))
+            self.assertEqual(got[g], {"nist-status": "disallowed"}, sorted(got))      # later use is said of signatures only
         self.assertEqual(got["ecp256"], {"nist-status": "deprecated", "nist-change": "disallowed after 2027-12-31"})
-        self.assertEqual(got["ecp384bp"]["nist-status"], "deprecated")
+        self.assertEqual(got["ecp384bp"], {"planning-date": "2027-12-31", "planning-source": "scouter"})
         self.assertEqual(got["ML-KEM-768"], {"nist-status": "approved"})
         self.assertNotIn("nist-status", got["sha256WithRSAEncryption"])       # the signer's key size isn't known
 

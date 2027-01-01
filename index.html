@@ -4988,6 +4988,7 @@ var PQC_SEVCOL={'medium':'var(--sev-medium)','low':'var(--sev-low)','info':'var(
 function pqcChip(s){ s=s||'unknown'; return aiChip(PQC_LBL[s]||s, PQC_COL[s]||'var(--muted)'); }
 // Post-quantum, but not a NIST standard (NTRU Prime): said wherever the key exchange is shown.
 function pqcKexChip(x){ x=x||{}; const v=x.verdict; return pqcChip(v)+((v==='pq'||v==='pq-default')&&(x.family==='sntrup'||/sntrup/.test(x.group||''))?' '+aiChip('not NIST-approved','var(--sev-low)'):''); }
+function pqcWhose(s){ return s==='scouter'?' (Scouter’s date)':s==='local'?' (local target)':''; }
 function pqcNist(s){ return s==='disallowed'?' '+aiChip('NIST: disallowed','var(--sev-high)'):s==='deprecated'?' '+aiChip('NIST: deprecated','var(--sev-medium)'):''; }
 function pqcOutChip(o){ const x=PQC_OUT[o]||[o||'unknown','var(--muted)']; return aiChip(x[0],x[1]); }
 function pqcTile(n,of,label,tone){
@@ -5179,7 +5180,7 @@ function pqcDraw(){
      rts, r=>'<td>'+esc(r.name)+'</td><td class="hint">'+esc(r.lib||'')+'</td><td>'+pqcChip(r.status)+'</td><td class="hint" style="word-break:break-all"><code>'+esc(r.path||'')+'</code>'+((r.also||[]).length?' <span class="hint">+'+r.also.length+' more</span>':'')+'</td>',
      ['Runtime','TLS library','Status','Path']);
   h+=aiSurfSection('Certificates','Certificates with a private key on this host, and those its listeners serve. RSA and ECC are quantum-vulnerable. NIST retires most elliptic curves first (P-256 and Ed25519 among them), then P-384, P-521 and RSA. The dates are under Deadlines.',
-     certs, c=>'<td>'+esc(c.label||c.subject||'—')+'</td><td>'+esc((c.key_alg||'?')+(c.key_bits?' '+c.key_bits:'')+(c.curve?' ('+c.curve+')':''))+'</td><td>'+(c.quantum==='pq'?aiChip('post-quantum','var(--good)'):aiChip('quantum-vulnerable','var(--sev-medium)')+pqcNist(c.nist_status))+'</td><td style="font-variant-numeric:tabular-nums">'+esc(c.not_after||'')+(c.past_deprecation&&c.nist_status!=='disallowed'?' '+aiChip('past '+String(c.past_date||'').slice(0,4),'var(--sev-medium)'):'')+'</td><td class="hint">'+esc(c.source||'')+'</td>',
+     certs, c=>'<td>'+esc(c.label||c.subject||'—')+'</td><td>'+esc((c.key_alg||'?')+(c.key_bits?' '+c.key_bits:'')+(c.curve?' ('+c.curve+')':''))+'</td><td>'+(c.quantum==='pq'?aiChip('post-quantum','var(--good)'):aiChip('quantum-vulnerable','var(--sev-medium)')+pqcNist(c.nist_status))+'</td><td style="font-variant-numeric:tabular-nums">'+esc(c.not_after||'')+(c.past_deprecation&&c.nist_status!=='disallowed'?' '+aiChip('past '+String(c.past_date||'').slice(0,4)+pqcWhose(c.past_source),'var(--sev-medium)'):'')+'</td><td class="hint">'+esc(c.source||'')+'</td>',
      ['Certificate','Key','Quantum','Expires','Source']);
   h+=aiSurfSection('VPN','Configured VPN services and tunnels.',
      inv.vpn||[], v=>'<td>'+esc(v.name)+'</td><td class="hint">'+esc(v.kind||'')+'</td><td>'+pqcChip(v.status)+'</td><td class="hint">'+esc(v.note||'')+'</td>',
@@ -5187,9 +5188,11 @@ function pqcDraw(){
   h+=aiSurfSection('Already safe','Symmetric encryption at AES-128 and stronger stays safe: Grover’s algorithm at most halves effective key strength.',
      inv.safe||[], s=>'<td>'+esc(s.name)+'</td><td>'+pqcChip(s.status)+'</td><td class="hint">'+esc(s.detail||'')+'</td>',
      ['Item','Status','Detail']);
-  h+=aiSurfSection('Deadlines','Migration dates from the capability catalog, each with its source.',
-     deadlines, x=>'<td style="font-variant-numeric:tabular-nums">'+esc(x.date)+(x.date<today?' <span class="hint">in effect</span>':'')+'</td><td>'+esc(x.label)+'</td><td class="hint">'+esc(x.scope||'')+'</td>',
-     ['Date','Milestone','Applies to']);
+  const whose=x=>({scouter:'Scouter’s own planning date',local:'Local target on this host'})[x.source]||'Published'+(x.basis==='secondary'?' (secondary report)':'');
+  h+=aiSurfSection('Deadlines','Migration dates, each with its source. The findings and the CBOM use the same ones. An earlier local target brings a finding’s date forward; it never changes what NIST says.',
+     deadlines, x=>'<td style="font-variant-numeric:tabular-nums"><span style="white-space:nowrap">'+esc(x.date)+'</span>'+(x.date<today?' <span class="hint">in effect</span>':'')+'</td><td>'+esc(x.label)+'</td><td class="hint">'+esc(x.scope||'')+'</td><td class="hint">'+esc(whose(x))+'</td>',
+     ['Date','Milestone','Applies to','Source'],
+     ((d.catalog||{}).notes||[]).map(n=>'<div class="hint pqccat" style="margin:0 0 6px;color:var(--sev-medium)">'+esc(n)+'</div>').join(''));
   if((inv.errors||[]).length) h+='<div class="hint" style="margin-top:10px">Sections that could not be read: '+esc(inv.errors.map(e=>e.section+' ('+e.error+')').join('; '))+'</div>';
   if(st.watch_error) h+='<div class="hint" style="margin-top:6px">Downgrade watch error: '+esc(st.watch_error)+'</div>';
   if(st.exposure_error) h+='<div class="hint" style="margin-top:6px">Exposure map error (the previous map is shown): '+esc(st.exposure_error)+'</div>';

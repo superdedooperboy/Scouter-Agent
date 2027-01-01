@@ -157,8 +157,9 @@ Each malicious-package, lookalike, republish, rewrite, poisoning, provenance, in
 risky-code finding recommends `quarantine_mcp`, which pulls the server's entry from its config
 (reversibly) until it is vetted. Baselines, the change history, cached lookups and scan results live
 in `mcp-supply-chain.json`; raw server definitions, which can hold tokens in their arguments, are
-used in memory and never written down. `/api/mcp-supply-chain` returns the settings and counts; the
-per-server detail rides on `/api/ai-surface`, with scan results as counts and file locations only.
+used in memory and never written down. `/api/mcp-supply-chain` returns the settings, the counts and the policy:
+the allowlist's lines, who set it and when, and its revision. A managing server can read it too, so everyone who
+may open this host there sees those details. The per-server detail rides on `/api/ai-surface`, with scan results as counts and file locations only.
 The code excerpts behind each match are served by `/api/mcp-supply-chain/scan` to the local console
 alone; a managing server can't fetch it. What a managing server does get is a fixed list of fields,
 without project folders, config paths or install commands. It names servers by references that only this

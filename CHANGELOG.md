@@ -40,7 +40,7 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
 
 - **New dates:** RSA, P-384 and P-521 are deprecated after 2028 and planned to be disallowed after 2032. P-256, Ed25519 and the
   other small curves are disallowed after 2027. DSA, RSA under 2048 bits and old Diffie-Hellman groups are disallowed
-  already. The UK NCSC's date is now January 1, 2031.
+  already, most of them since before this schedule. The UK NCSC's date is now January 1, 2031.
 - **Certificates are held to the date for their key.** A P-256 certificate that expires in 2029 raised nothing before.
 - **The smaller curves come first.** Findings of the same severity are sorted by date, so P-256, Ed25519 and X25519 rank ahead
   of RSA and P-384.
@@ -50,14 +50,30 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
 - **SSH's `sntrup761` is labeled "not NIST-approved".** It still counts as protected: It is post-quantum, but not a NIST standard.
 - **The CBOM says where each algorithm stands** on NIST's schedule. The certificate property `scouter:pqc:valid-past-2030` is now
   `scouter:pqc:valid-past`, with the date.
-- OpenSSH's default order is now read by version: 9.9 still prefers `sntrup761`, and 10.7 puts P-384 ahead of X25519.
+- **NIST's dates are NIST's only.** Curves its schedule doesn't list, such as X25519 and brainpool, get a planning date that is
+  marked as Scouter's own, and no NIST status. The larger binary curves (K-409, B-409, K-571, B-571) follow their own dates.
+- **A `pqc-catalog.json` can't hide or relabel a published date.** Your own dates are shown next to them as local targets. The
+  findings, the page and the CBOM use the same dates, and a file with replaced dates is pointed out. The CBOM has one
+  `scouter:pqc:deadline` property for each date, and their number.
+- **The advice fits the day.** It stops suggesting P-384 or RSA 3072 once NIST no longer allows them.
+- **Certificates signed with SHA-1 or MD5 raise a finding** (low, or medium when one of the host's listeners serves it). Only a
+  certificate that is shown to have signed itself is left out. The same name as issuer and subject isn't enough for that.
+- **SSH is judged by the exact method names of each OpenSSH version and of the program itself.** 9.0 to 9.8 know only the older
+  name of `sntrup761`, 9.9 still prefers it over ML-KEM, and 10.7 puts P-384 ahead of X25519. Some connections that were
+  called protected could not have been. A program that Scouter can't ask for its list is no longer "verified" as post-quantum.
+- The first scan after this update can report post-quantum keys in `authorized_keys` that were there before. They weren't
+  recognized until now.
 
 ### Fixed
 
 - **A change or command from your managing server takes effect once, and in the order it was made.** The server sends a job again
   when it sees no answer. So a "close" that got lost on the way could close an alert again after you had reopened it, and a lost
   "isolate" could cut a host off after the isolation was lifted. Now a repeated job is only answered again, and one that arrives
-  after a newer one is refused. This also holds after a restart. Older agents get one change at a time from an updated server.
+  after a newer one is left alone, also when one was a command and the other a change. What was sent before the agent or the
+  server last started is never carried out late. The server sends it again, in the right order, if it is still wanted. If the
+  server was restored from a backup, a command in it runs only if it is clear that this host hasn't done something newer of the same
+  kind. Otherwise the server shows it as not done and says why, and you can send it again. Older agents get one change at a time
+  from an updated server.
 - **A bulk change could reach alerts you couldn't see.** Alerts stayed selected after a filter, a status change or a new sort order took
   them out of the list, and the box in the header also took the ones further down. Now only the rows shown are changed. Selecting
   everything that matches is a separate, counted choice, and if the list changes while a menu or dialog is open, Scouter

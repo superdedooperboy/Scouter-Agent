@@ -72,13 +72,18 @@ December 30, 2026, and Scouter follows it:
 
 | Algorithms | Now | What changes |
 |---|---|---|
-| DSA, RSA under 2048 bits, P-192, Diffie-Hellman under 2048 bits, IKE groups 22, 23 and 24 | Disallowed | |
-| P-256, Ed25519 and the other curves under 384 bits | Deprecated | Disallowed after 2027 |
+| DSA, RSA under 2048 bits, P-192, K-163, B-163, SHA-1 signatures, Diffie-Hellman under 2048 bits, IKE groups 22, 23 and 24 | Disallowed (most of them before this schedule) | |
+| P-224, P-256, Ed25519, K-233, B-233, K-283, B-283 | Deprecated | Disallowed after 2027 |
+| K-409, B-409, K-571, B-571 | Deprecated | Planned to be disallowed after 2032 |
 | RSA of 2048 bits and more, P-384, P-521, Ed448, larger Diffie-Hellman groups | Acceptable | Deprecated after 2028, planned to be disallowed after 2032 |
 | ML-KEM, ML-DSA, SLH-DSA, alone or in a hybrid | Approved | |
 
-NIST's schedule doesn't list X25519, X448 or the brainpool curves. Scouter holds them to the same date as P-256.
-(NIST lists a few binary curves separately, with later dates; Scouter treats them like P-256 too.)
+These dates are about new signatures and new keys. Checking an old signature, or reading something that was
+protected in time, stays allowed ("legacy use") under NIST's conditions.
+
+NIST's schedule doesn't list X25519, X448, secp256k1 or the brainpool curves. Scouter plans for them, and for a
+curve it can't read, as it does for P-256: by the end of 2027. That is **Scouter's own planning date**. The
+findings, the Deadlines table and the CBOM say so, and none of them gives these curves a NIST status.
 
 - **Summary strip:** Destinations protected, destinations harvestable today, the host's own
   listeners, the SSH client's verdict and the next deadline.
@@ -87,9 +92,10 @@ NIST's schedule doesn't list X25519, X448 or the brainpool curves. Scouter holds
   side comes from a handshake probe and the client side from the crypto stack the program uses. Each
   destination is **protected** (both sides agree a post-quantum method), **harvestable**, unknown or
   pending. OpenSSH's older method, `sntrup761`, counts as protected and is labeled **not NIST-approved**,
-  because it isn't a NIST standard. SSH and
-  VPN rank first, then internal hosts, then volume. Plaintext HTTP, FTP and Telnet are listed as
-  unencrypted.
+  because it isn't a NIST standard. An SSH destination is **verified** only when Scouter knows what the `ssh`
+  program that made the connection supports. It asks the system's `ssh`; for another copy it goes by the version
+  and says "expected". SSH and VPN rank first, then internal hosts, then volume. Plaintext HTTP, FTP and Telnet
+  are listed as unencrypted.
 - **Host crypto inventory:** Crypto libraries (system, Homebrew, MacPorts and bundled copies on macOS;
   OpenSSL, GnuTLS and NSS on Linux), runtimes (Python, Node.js, Java, curl, running Go programs), SSH
   client and server settings, key types, certificates, VPN configurations and disk encryption. Key
@@ -109,10 +115,13 @@ a PresharedKey or another VPN without ML-KEM, VPN or SSH settings that allow a D
 disallows, DSA keys set up for SSH, a certificate whose key NIST disallows, a P-256 or Ed25519
 certificate served off-host and valid past 2027, and Apple's `AllowPQTLSFallback` turned on. Low: a
 program whose crypto stack can't do ML-KEM talking to external servers, pre-standard Kyber, any other
-certificate that outlives NIST's date for its key (2027 for the smaller curves, 2028 for RSA, P-384 and
-P-521), SSH keys on Ed25519 or P-256, TLS 1.2-only listeners, and an SSH client that prefers classical key
+certificate that outlives the date for its key (2027 for the smaller curves, 2028 for RSA, P-384 and
+P-521), a certificate signed with SHA-1 or MD5 (medium when one of the host's listeners serves it; a root that
+signed itself is left out, and if Scouter can't tell whether one did, the finding says so and stays low), SSH keys
+on Ed25519 or P-256, TLS 1.2-only listeners, and an SSH client that prefers classical key
 exchange. (macOS 26 ships that way: `/etc/ssh/crypto.conf` puts `ecdh-sha2-nistp256` first.) For
-information: smaller-curve certificates that expire in time, and SSH that uses `sntrup761`.
+information: smaller-curve certificates that expire in time, and SSH that uses `sntrup761`. The advice changes with
+the date: a stopgap such as P-384 is only suggested while NIST still allows it.
 
 Scouter reads only the type of an SSH key. Keys in `known_hosts` belong to other hosts, so they raise nothing.
 
@@ -125,7 +134,10 @@ preferring them, or when `AllowPQTLSFallback` is turned on. It stays live until 
 **Export CBOM** on the PQC Coverage tab downloads the host's crypto inventory as a CycloneDX 1.6 CBOM
 (`scouter-cbom-<host>-<date>.cdx.json`), the format OMB M-26-15 asks agencies to inventory in. Each
 algorithm carries its NIST quantum security level so other CBOM tools can rank it, and its place on
-NIST's schedule (`scouter:pqc:nist-status` and `nist-change`). Outbound
+NIST's schedule (`scouter:pqc:nist-status` and `nist-change`, both about new use). A curve NIST doesn't list has
+`planning-date` and `planning-source` in place of them. `nist-legacy-use` is given for signatures
+only. The file also lists every deadline with its source, one `scouter:pqc:deadline` property each, with their number in
+`scouter:pqc:deadline-count`. Outbound
 destinations are left out unless you tick the checkbox; think before sharing a file that lists the
 servers this host talks to. Also available at `GET /api/cbom`.
 
@@ -144,8 +156,11 @@ current one.
 | `--no-pqc-probe` | off | No outbound probes; the agent still probes its own listeners over loopback. |
 
 A `pqc-catalog.json` next to the agent overrides the built-in catalog of which crypto stacks
-negotiate post-quantum key exchange by default, and of the deadlines. A deadline missing from that file
-keeps its built-in date.
+negotiate post-quantum key exchange by default, and can add deadlines of your own. Stacks missing from that file
+keep their built-in rows. A published date can't be changed: a different date for one is kept beside it as a
+**local target**. An earlier target brings a finding's date forward, a later one hides nothing. Dates from
+before a schedule changed are left out, and the Deadlines section says so. Scouter uses up to 50 local targets
+and says there how many more the file has.
 
 ---
 

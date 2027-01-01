@@ -4,7 +4,7 @@ All notable changes to Scouter are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This repository ships the macOS and Linux
 agents, versioned independently.
 
-## [1.19.0] - Unreleased
+## [1.19.0] — 2027-01-01
 
 A home page for the console, a cleaner look throughout, and NIST's new post-quantum dates.
 
@@ -72,7 +72,7 @@ NIST published new dates on December 30, 2026. They replace the 2030 and 2035 da
   after a newer one is left alone, also when one was a command and the other a change. What was sent before the agent or the
   server last started is never carried out late. The server sends it again, in the right order, if it is still wanted. If the
   server was put back to an earlier moment, with its file or as a whole running machine, nothing from back then can undo
-  something newer: a job runs only if it is clear that this host hasn't done something newer of the same kind. Otherwise the
+  something newer: A job runs only if it is clear that this host hasn't done something newer of the same kind. Otherwise the
   server shows it as not done and says why, and you can send it again. Older agents get one change at a time
   from an updated server.
 - **A bulk change could reach alerts you couldn't see.** Alerts stayed selected after a filter, a status change or a new sort order took
